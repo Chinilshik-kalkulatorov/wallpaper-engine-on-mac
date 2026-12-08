@@ -1,0 +1,137 @@
+diff --git a/Renderer/Engine/src/Scripting/ScriptEngine.cpp b/Renderer/Engine/src/Scripting/ScriptEngine.cpp
+index b3c7cc0..2ed48ec 100644
+--- a/Renderer/Engine/src/Scripting/ScriptEngine.cpp
++++ b/Renderer/Engine/src/Scripting/ScriptEngine.cpp
+@@ -16,6 +16,11 @@
+ #if defined(__APPLE__)
+ #include <pthread.h>
+ #include <time.h> // Driftglass patch 0005: the processor time of a script call
++// Driftglass patch 0006: the script heap's large blocks.
++#include <malloc/malloc.h>
++#include <sys/mman.h>
++#include <unistd.h>
++#include <mutex>
+ #endif
+ 
+ #include <algorithm>
+@@ -1313,10 +1318,119 @@ JSValue NativeThunk(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv,
+ 
+ } // namespace
+ 
++// ---- Driftglass patch 0006: where the script runtime's memory comes from --------------------------
++//
++// The runtime's memory limit bounds what a script holds at one time, not what the process pays
++// for it. A script that builds and drops a large array on every frame (nothing unusual: a few
++// megabytes of numbers) makes the runtime grow one block by `realloc` step by step and free it
++// again, thirty times a second. The system allocator keeps freed large blocks in a cache with
++// their pages still dirty, and hands them back only when the system's memory pressure changes.
++// Measured in the Driftglass host on a Mac that is always under pressure: one such script took
++// the process from 60 MB to 0.7 to 1.0 GB of physical footprint, most of it compressed pages of
++// blocks nobody owned any more.
++//
++// So blocks of `kDgLargeBlock` bytes and more do not go through the allocator: each is its own
++// anonymous mapping, returned to the kernel the moment the runtime frees it. Smaller blocks use
++// malloc as before. Large blocks are few (the limit divided by the block size at most), so the
++// table that tells them from malloc blocks is small; it is consulted only for a pointer that
++// sits exactly `kDgBlockHeader` bytes into a page, which no other block of the runtime needs to.
++// The table, not anything stored in the block, says which pointer is a mapping: a script can
++// write any bytes it likes into its own memory.
++namespace
++{
++constexpr std::size_t kDgLargeBlock  = 1u << 20;
++constexpr std::size_t kDgBlockHeader = 16; // keeps the 16-byte alignment malloc gives
++
++struct DgLargeBlocks {
++    std::mutex                                    lock;
++    std::unordered_map<const void*, std::size_t> mapped; // pointer handed out -> bytes mapped
++};
++DgLargeBlocks& DgBlocks() {
++    static auto* blocks = new DgLargeBlocks; // never destroyed: runtimes may be freed at exit
++    return *blocks;
++}
++std::size_t DgPageSize() {
++    static const std::size_t size = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
++    return size;
++}
++bool DgMayBeLarge(const void* ptr) {
++    return (reinterpret_cast<std::uintptr_t>(ptr) & (DgPageSize() - 1)) == kDgBlockHeader;
++}
++// Bytes mapped for `ptr`, or 0 when it is a malloc block. `take` also forgets it.
++std::size_t DgLargeLookup(const void* ptr, bool take) {
++    if (! DgMayBeLarge(ptr)) return 0;
++    auto&                 blocks = DgBlocks();
++    const std::lock_guard guard { blocks.lock };
++    const auto            found = blocks.mapped.find(ptr);
++    if (found == blocks.mapped.end()) return 0;
++    const std::size_t bytes = found->second;
++    if (take) blocks.mapped.erase(found);
++    return bytes;
++}
++void* DgLargeAllocate(std::size_t size) {
++    const std::size_t page = DgPageSize();
++    if (size > SIZE_MAX - kDgBlockHeader - page) return nullptr;
++    const std::size_t bytes = (size + kDgBlockHeader + page - 1) & ~(page - 1);
++    void* base = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
++    if (base == MAP_FAILED) return nullptr;
++    void* ptr = static_cast<char*>(base) + kDgBlockHeader;
++    {
++        auto&                 blocks = DgBlocks();
++        const std::lock_guard guard { blocks.lock };
++        blocks.mapped[ptr] = bytes;
++    }
++    return ptr;
++}
++void DgLargeRelease(void* ptr, std::size_t bytes) { munmap(static_cast<char*>(ptr) - kDgBlockHeader, bytes); }
++
++void* DgScriptMalloc(void*, std::size_t size) {
++    return size >= kDgLargeBlock ? DgLargeAllocate(size) : malloc(size);
++}
++void* DgScriptCalloc(void*, std::size_t count, std::size_t size) {
++    std::size_t total = 0;
++    if (__builtin_mul_overflow(count, size, &total)) return nullptr;
++    // A fresh anonymous mapping is zero.
++    return total >= kDgLargeBlock ? DgLargeAllocate(total) : calloc(count, size);
++}
++void DgScriptFree(void*, void* ptr) {
++    if (ptr == nullptr) return;
++    if (const std::size_t bytes = DgLargeLookup(ptr, true); bytes != 0) {
++        DgLargeRelease(ptr, bytes);
++        return;
++    }
++    free(ptr);
++}
++void* DgScriptRealloc(void* opaque, void* ptr, std::size_t size) {
++    if (ptr == nullptr) return DgScriptMalloc(opaque, size);
++    if (size == 0) {
++        DgScriptFree(opaque, ptr);
++        return nullptr;
++    }
++    const std::size_t mapped = DgLargeLookup(ptr, false);
++    if (mapped == 0 && size < kDgLargeBlock) return realloc(ptr, size);
++    const std::size_t usable = mapped != 0 ? mapped - kDgBlockHeader : malloc_size(ptr);
++    // A mapping that still fits and is not mostly unused stays where it is.
++    if (mapped != 0 && size >= kDgLargeBlock && size <= usable && size >= usable / 2) return ptr;
++    void* fresh = DgScriptMalloc(opaque, size);
++    if (fresh == nullptr) return nullptr; // the old block stays valid, as with realloc
++    std::memcpy(fresh, ptr, std::min(usable, size));
++    DgScriptFree(opaque, ptr);
++    return fresh;
++}
++std::size_t DgScriptUsableSize(const void* ptr) {
++    if (ptr == nullptr) return 0;
++    if (const std::size_t bytes = DgLargeLookup(ptr, false); bytes != 0) return bytes - kDgBlockHeader;
++    return malloc_size(ptr);
++}
++const JSMallocFunctions kDgScriptMemory = { DgScriptCalloc, DgScriptMalloc, DgScriptFree, DgScriptRealloc,
++                                            DgScriptUsableSize };
++} // namespace
++// ---- end of the Driftglass patch block ----------------------------------------------------------
++
+ ScriptEngineContext::ScriptEngineContext(const ScriptLimits& configured) : limits(configured) {
+     for (auto& entry : lib) entry = JS_UNDEFINED;
+     for (auto& entry : vector_classes) entry = JS_UNDEFINED;
+-    rt = JS_NewRuntime();
++    rt = JS_NewRuntime2(&kDgScriptMemory, nullptr); // Driftglass patch 0006 (was JS_NewRuntime())
+     if (rt == nullptr) {
+         broken = true;
+         return;

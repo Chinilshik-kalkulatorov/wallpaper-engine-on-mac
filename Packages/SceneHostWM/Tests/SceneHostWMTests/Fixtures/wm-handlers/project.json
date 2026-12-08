@@ -1,0 +1,12 @@
+{
+	"title": "Driftglass test fixture (written for the tests, not Wallpaper Engine content)",
+	"type": "scene",
+	"file": "scene.json",
+	"general": {
+		"properties": {
+			"choice": { "order": 1, "text": "Mode", "type": "combo", "value": "0",
+				"options": [ { "label": "Red", "value": "0" }, { "label": "Green", "value": "1" }, { "label": "Blue", "value": "2" } ] },
+			"sky": { "order": 2, "text": "Sky", "type": "color", "value": "0 0 1" }
+		}
+	}
+}

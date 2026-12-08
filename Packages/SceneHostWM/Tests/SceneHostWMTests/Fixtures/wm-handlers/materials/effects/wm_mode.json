@@ -1,0 +1,1 @@
+{ "passes": [ { "shader": "effects/wm_mode", "blending": "normal", "cullmode": "nocull", "depthtest": "disabled", "depthwrite": "disabled" } ] }

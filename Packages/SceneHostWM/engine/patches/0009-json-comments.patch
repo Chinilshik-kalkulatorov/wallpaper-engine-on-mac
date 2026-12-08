@@ -1,0 +1,210 @@
+Driftglass patch 0009: JSON as Wallpaper Engine writes it, comments included.
+
+The engine's reader of package documents (the scene, models, materials, effects, particle
+systems) already accepted a comma before a closing bracket. Wallpaper Engine also writes, and
+reads, `//` and `/* */` comments: one material of a stock scene has a member commented out
+(the load then ended with "a layer has no shader"), and thirty preview documents of the stock
+effects and presets have comments. With this patch a document strict parsing rejects is read
+again without its comments and trailing commas (strings are left alone), the nesting limit is
+checked on the text the parser will see, and the three readers that used the strict parser
+directly follow the same rule: the project manifest, the project's properties, and the scene
+traits.
+
+Not from upstream: efd8723 has the trailing-comma pass only. Licence: GPL-3.0-only.
+
+diff --git a/Renderer/Engine/src/Platform/Apple/SceneWallpaperBindings.mm b/Renderer/Engine/src/Platform/Apple/SceneWallpaperBindings.mm
+index 6ee9aa6..ece11d0 100644
+--- a/Renderer/Engine/src/Platform/Apple/SceneWallpaperBindings.mm
++++ b/Renderer/Engine/src/Platform/Apple/SceneWallpaperBindings.mm
+@@ -10,6 +10,7 @@
+ #include "Fs/VFS.h"
+ #include "Scene/Parse/WPTexImageParser.hpp"
+ #include "Scene/SceneCapabilityProbe.hpp"
++#include "Scene/WPJson.hpp"
+ #include "Runtime/MediaArtwork.hpp"
+ #include "SceneWallpaperSurface.hpp"
+ #include "Utils/Logging.h"
+@@ -920,7 +921,11 @@ bool in_range(float value, float low, float high)
+         }
+         const std::string text =
+             wallpaper::fs::GetFileContent(vfs, "/assets/" + resolved.scene_source.pkg_entry);
+-        const auto document = nlohmann::json::parse(text, nullptr, false);
++        // Driftglass patch 0009: the scene file is read as the parser reads it, comments and all.
++        nlohmann::json document = nlohmann::json::value_t::discarded;
++        if (! wallpaper::ParseJsonAsWallpaperEngineWritesIt(text, document)) {
++            document = nlohmann::json::value_t::discarded;
++        }
+         if (document.is_discarded() || ! document.is_object()) return fail("the scene file is not a JSON object");
+         bool offered = false;
+         if (const auto general = document.find("general"); general != document.end() && general->is_object()) {
+diff --git a/Renderer/Engine/src/Project/ProjectManifest.cpp b/Renderer/Engine/src/Project/ProjectManifest.cpp
+index a0cecf4..774ebe2 100644
+--- a/Renderer/Engine/src/Project/ProjectManifest.cpp
++++ b/Renderer/Engine/src/Project/ProjectManifest.cpp
+@@ -10,6 +10,7 @@
+ #include <nlohmann/json.hpp>
+ #include <string_view>
+ 
++#include "Scene/WPJson.hpp"
+ #include "Utils/Logging.h"
+ 
+ namespace wallpaper
+@@ -143,7 +144,9 @@ bool ParseProjectManifest(const std::string& project_path,
+         return Fail(error, "can't read project file: " + project_path);
+ 
+     // The parser skips a leading UTF-8 byte-order mark by itself.
+-    const nlohmann::json root = nlohmann::json::parse(text, nullptr, false);
++    // Driftglass patch 0009: comments and a trailing comma do not make the file unreadable.
++    nlohmann::json root = nlohmann::json::value_t::discarded;
++    if (! ParseJsonAsWallpaperEngineWritesIt(text, root)) root = nlohmann::json::value_t::discarded;
+     if (root.is_discarded()) {
+         std::string reason = "project file is not valid JSON";
+         try {
+diff --git a/Renderer/Engine/src/Project/ProjectProperties.cpp b/Renderer/Engine/src/Project/ProjectProperties.cpp
+index b4c4cb3..0c014e5 100644
+--- a/Renderer/Engine/src/Project/ProjectProperties.cpp
++++ b/Renderer/Engine/src/Project/ProjectProperties.cpp
+@@ -12,6 +12,7 @@
+ #include <limits>
+ #include <nlohmann/json.hpp>
+ 
++#include "Scene/WPJson.hpp"
+ #include "Utils/Logging.h"
+ 
+ namespace wallpaper
+@@ -80,8 +81,9 @@ RuntimeScalarValue ValueFromJson(const nlohmann::json& node)
+ // Strict parse; on failure the library's own message, when there is one.
+ bool ParseDocument(const std::string& text, nlohmann::json* root, std::string* reason)
+ {
+-    *root = nlohmann::json::parse(text, nullptr, false);
+-    if (! root->is_discarded()) return true;
++    // Driftglass patch 0009: comments and a trailing comma do not make the document unreadable.
++    if (ParseJsonAsWallpaperEngineWritesIt(text, *root)) return true;
++    *root = nlohmann::json::value_t::discarded;
+     *reason = "not valid JSON";
+     try {
+         (void)nlohmann::json::parse(text);
+diff --git a/Renderer/Engine/src/Scene/Parse/wpscene/WPObjectSchema.hpp b/Renderer/Engine/src/Scene/Parse/wpscene/WPObjectSchema.hpp
+index 19b3855..3e5d19f 100644
+--- a/Renderer/Engine/src/Scene/Parse/wpscene/WPObjectSchema.hpp
++++ b/Renderer/Engine/src/Scene/Parse/wpscene/WPObjectSchema.hpp
+@@ -218,7 +218,12 @@ inline bool JsonNestsDeeperThan(std::string_view text, std::size_t limit) {
+ /// Reads a document of the package (the scene, a model, a material, an effect)
+ /// with the engine's lenient reader, refusing one that nests too deeply.
+ inline bool ParseBoundedJson(const std::string& text, nlohmann::json& out) {
+-    if (JsonNestsDeeperThan(text, kMaxJsonNesting)) {
++    // Driftglass patch 0009: a comment may hold a lone quote, which would make the count below
++    // take what follows for the inside of a string; a document with comments is therefore
++    // counted again as the parser will see it, without them.
++    const bool commented = text.find("//") != std::string::npos || text.find("/*") != std::string::npos;
++    if (JsonNestsDeeperThan(text, kMaxJsonNesting) ||
++        (commented && JsonNestsDeeperThan(JsonWithoutComments(text), kMaxJsonNesting))) {
+         LOG_ERROR("json document nests deeper than %zu levels, refusing it", kMaxJsonNesting);
+         return false;
+     }
+diff --git a/Renderer/Engine/src/Scene/WPJson.cpp b/Renderer/Engine/src/Scene/WPJson.cpp
+index 02c3d5a..e37774c 100644
+--- a/Renderer/Engine/src/Scene/WPJson.cpp
++++ b/Renderer/Engine/src/Scene/WPJson.cpp
+@@ -24,6 +24,45 @@ namespace
+ // effect is one, and workshop packages copy it. Strict parsing dropped every
+ // such effect. This removes those commas, leaving strings untouched, so the
+ // document reads as Wallpaper Engine reads it.
++//
++// Driftglass patch 0009: it accepts comments too, `//` to the end of the line and
++// `/* ... */`, and ships documents with them (a material of a stock scene has a
++// member commented out; thirty preview documents of the stock effects and presets
++// have). A comment is dropped first, a block comment leaving one blank so that it
++// still separates what stood on either side; then a comma that is followed only by
++// blanks, and now by what a comment left, before the closing bracket goes as before.
++std::string WithoutComments(const std::string& source) {
++    std::string out;
++    out.reserve(source.size());
++    bool in_string = false;
++    bool escaped   = false;
++    for (std::size_t i = 0; i < source.size(); ++i) {
++        const char c = source[i];
++        if (in_string) {
++            out.push_back(c);
++            if (escaped) escaped = false;
++            else if (c == '\\') escaped = true;
++            else if (c == '"') in_string = false;
++            continue;
++        }
++        if (c == '"') {
++            in_string = true;
++        } else if (c == '/' && i + 1 < source.size() && source[i + 1] == '/') {
++            // To the end of the line; the line break itself stays.
++            while (i + 1 < source.size() && source[i + 1] != '\n' && source[i + 1] != '\r') ++i;
++            continue;
++        } else if (c == '/' && i + 1 < source.size() && source[i + 1] == '*') {
++            const std::size_t end = source.find("*/", i + 2);
++            // A block comment that never closes takes the rest of the document with it.
++            i = end == std::string::npos ? source.size() : end + 1;
++            out.push_back(' ');
++            continue;
++        }
++        out.push_back(c);
++    }
++    return out;
++}
++
+ std::string WithoutTrailingCommas(const std::string& source) {
+     std::string out;
+     out.reserve(source.size());
+@@ -61,15 +100,29 @@ bool ParseJson(const char* file, const char* func, int line, const std::string&
+         message = e.what();
+     }
+     // Only a document strict parsing rejected pays for the second pass.
++    if (ParseJsonAsWallpaperEngineWritesIt(source, result)) return true;
++    WallpaperLog(LOGLEVEL_ERROR, file, line, "%s: json parse failed: %s", func, message.c_str());
++    return false;
++}
++
++std::string JsonWithoutComments(const std::string& source) { return WithoutComments(source); }
++
++// Driftglass patch 0009: the lenient second pass on its own, for the readers of a project file
++// and of a scene's traits, which used the strict parser directly.
++bool ParseJsonAsWallpaperEngineWritesIt(const std::string& source, nlohmann::json& result) {
+     try {
+-        auto lenient = nlohmann::json::parse(WithoutTrailingCommas(source), nullptr, false);
++        auto strict = nlohmann::json::parse(source, nullptr, false);
++        if (! strict.is_discarded()) {
++            result = std::move(strict);
++            return true;
++        }
++        auto lenient = nlohmann::json::parse(WithoutTrailingCommas(WithoutComments(source)), nullptr, false);
+         if (! lenient.is_discarded()) {
+             result = std::move(lenient);
+             return true;
+         }
+     } catch (...) {
+     }
+-    WallpaperLog(LOGLEVEL_ERROR, file, line, "%s: json parse failed: %s", func, message.c_str());
+     return false;
+ }
+ 
+diff --git a/Renderer/Engine/src/Scene/WPJson.hpp b/Renderer/Engine/src/Scene/WPJson.hpp
+index 0f7e60b..59db4a2 100644
+--- a/Renderer/Engine/src/Scene/WPJson.hpp
++++ b/Renderer/Engine/src/Scene/WPJson.hpp
+@@ -1,6 +1,7 @@
+ #pragma once
+ #include <cstdint>
+ #include <nlohmann/json_fwd.hpp>
++#include <string>
+ #include <string_view>
+ #include <type_traits>
+ 
+@@ -37,4 +38,11 @@ GetJsonValue(const char* file, const char* func, int line, const nlohmann::json&
+ 
+ bool ParseJson(const char* file, const char* func, int line, const std::string& source,
+                nlohmann::json& result);
++
++// Driftglass patch 0009. Reads a document the way Wallpaper Engine writes them: strict JSON, or
++// JSON with `//` and `/* */` comments and with a comma before a closing bracket. Says nothing
++// in the log; false when the text is neither.
++bool ParseJsonAsWallpaperEngineWritesIt(const std::string& source, nlohmann::json& result);
++// The text of a document without its `//` and `/* */` comments (strings are left alone).
++std::string JsonWithoutComments(const std::string& source);
+ } // namespace wallpaper

@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Driftglass storage and audio</title>
+<style>
+  html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #1a1a1f; color: #e6e6ea;
+               font: 20px -apple-system, Helvetica, sans-serif; }
+  #report { padding: 120px 64px; white-space: pre; line-height: 1.6; }
+</style>
+</head>
+<body>
+<div id="report"></div>
+<script>
+'use strict';
+var seen = { visits: null, note: null, storageError: null, audioCalls: 0, mediaCalls: 0, registered: [], userCalls: 0 };
+window.driftglassTest = seen;
+
+try {
+  var visits = Number(localStorage.getItem('driftglass-visits') || '0') + 1;
+  localStorage.setItem('driftglass-visits', String(visits));
+  seen.visits = visits;
+  seen.note = localStorage.getItem('driftglass-note');
+} catch (error) {
+  seen.storageError = String(error);
+}
+
+// Called by the tests to leave something behind for the next visit.
+window.driftglassRemember = function (text) {
+  localStorage.setItem('driftglass-note', text);
+  return localStorage.getItem('driftglass-note');
+};
+
+function audioListener(audioArray) { seen.audioCalls += 1; }
+function mediaListener(event) { seen.mediaCalls += 1; }
+
+window.wallpaperPropertyListener = {
+  applyUserProperties: function (properties) { seen.userCalls += 1; }
+};
+
+// Registered at the end of the body, as the Wallpaper Engine documentation asks.
+['wallpaperRegisterAudioListener', 'wallpaperRegisterMediaStatusListener', 'wallpaperRegisterMediaPropertiesListener',
+ 'wallpaperRegisterMediaThumbnailListener', 'wallpaperRegisterMediaPlaybackListener', 'wallpaperRegisterMediaTimelineListener'
+].forEach(function (name, index) {
+  if (typeof window[name] === 'function') {
+    window[name](index === 0 ? audioListener : mediaListener);
+    seen.registered.push(name);
+  }
+});
+
+function render() {
+  document.getElementById('report').textContent = [
+    'visits counted in localStorage: ' + (seen.storageError || seen.visits),
+    'note left by an earlier visit: ' + (seen.note === null ? '(none)' : seen.note),
+    'listeners registered: ' + seen.registered.length,
+    'audio callbacks received: ' + seen.audioCalls,
+    'media callbacks received: ' + seen.mediaCalls
+  ].join('\n');
+}
+render();
+setInterval(render, 1000);
+</script>
+</body>
+</html>

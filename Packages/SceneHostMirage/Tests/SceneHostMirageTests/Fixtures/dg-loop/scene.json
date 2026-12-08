@@ -1,0 +1,40 @@
+{
+	"camera": {
+		"center": "0 0 -1",
+		"eye": "0 0 0",
+		"up": "0 1 0"
+	},
+	"general": {
+		"orthogonalprojection": {
+			"width": 1280,
+			"height": 720
+		},
+		"clearcolor": "0.05 0.05 0.08"
+	},
+	"objects": [
+		{
+			"id": 10,
+			"name": "backdrop",
+			"image": "models/dg_backdrop.json",
+			"origin": "640 360 0",
+			"scale": "1 1 1",
+			"angles": "0 0 0",
+			"size": "1280 720"
+		},
+		{
+			"id": 20,
+			"name": "tile",
+			"image": "models/dg_tile.json",
+			"origin": "320 180 0",
+			"scale": "1 1 1",
+			"angles": "0 0 0",
+			"size": "400 240",
+			"color": "1 0.5 0",
+			"alpha": {
+				"script": "'use strict';\nvar calls = 0;\nexport function update(value) {\n\tcalls += 1;\n\tif (calls > 12) {\n\t\twhile (true) {}\n\t}\n\treturn 0.5;\n}\n",
+				"value": 1
+			}
+		}
+	],
+	"version": 1
+}

@@ -1,0 +1,22 @@
+{
+	"contentrating" : "Everyone",
+	"description" : "Driftglass test wallpaper: counts its visits in localStorage and registers the audio and media listeners.",
+	"file" : "index.html",
+	"general" :
+	{
+		"properties" :
+		{
+			"schemecolor" :
+			{
+				"order" : 0,
+				"text" : "ui_browse_properties_scheme_color",
+				"type" : "color",
+				"value" : "0.1 0.1 0.12"
+			}
+		},
+		"supportsaudioprocessing" : true
+	},
+	"title" : "Driftglass storage and audio",
+	"type" : "web",
+	"visibility" : "private"
+}

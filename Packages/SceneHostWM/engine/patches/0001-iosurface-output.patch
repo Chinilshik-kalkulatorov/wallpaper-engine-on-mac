@@ -1,0 +1,209 @@
+diff --git a/Renderer/Engine/src/Scene/MetalRender/MetalRender.mm b/Renderer/Engine/src/Scene/MetalRender/MetalRender.mm
+index 543a609..0d602f6 100644
+--- a/Renderer/Engine/src/Scene/MetalRender/MetalRender.mm
++++ b/Renderer/Engine/src/Scene/MetalRender/MetalRender.mm
+@@ -7,6 +7,12 @@
+ #import <Metal/Metal.h>
+ #import <QuartzCore/CAMetalLayer.h>
+ 
++// Driftglass patch: IOSurface output (Platform/Apple/DriftglassOutput.h).
++#import <IOSurface/IOSurface.h>
++#include "Platform/Apple/DriftglassOutput.h"
++#include <mutex>
++#include <unordered_map>
++
+ #include "MetalBackdrop.hpp"
+ #include "MetalDisplayOutput.hpp"
+ #include "MetalImageLevels.hpp"
+@@ -314,6 +320,46 @@ fragment float4 owe_copy_fragment(OweVarying in [[stage_in]],
+ /// published feature-set limits: 16384 from the third GPU family on and on every
+ /// Mac family, 8192 below that. The Metal API has no query for it, so this is
+ /// the table the documentation gives.
++// ---- Driftglass patch: the host's output surfaces -------------------------------------------
++struct DgOutputProvider {
++    owe_dg_surface_acquire acquire { nullptr };
++    owe_dg_surface_done    done { nullptr };
++    void*                  user_data { nullptr };
++};
++std::mutex                                       g_dg_output_lock;
++DgOutputProvider                                 g_dg_output_provider;
++std::unordered_map<IOSurfaceID, id<MTLTexture>>  g_dg_output_textures;
++
++DgOutputProvider DgCurrentOutputProvider()
++{
++    const std::lock_guard guard { g_dg_output_lock };
++    return g_dg_output_provider;
++}
++
++/// The texture that wraps `surface`, made once per surface: a render target in the surface's own
++/// memory, so what is composed into it is what another process sees.
++id<MTLTexture> DgOutputTextureFor(id<MTLDevice> device, IOSurfaceRef surface, MTLPixelFormat format)
++{
++    if (device == nil || surface == nullptr) return nil;
++    const IOSurfaceID          identity = IOSurfaceGetID(surface);
++    const std::lock_guard      guard { g_dg_output_lock };
++    if (const auto found = g_dg_output_textures.find(identity); found != g_dg_output_textures.end()) {
++        if (found->second.device == device && found->second.pixelFormat == format) return found->second;
++        g_dg_output_textures.erase(found);
++    }
++    MTLTextureDescriptor* descriptor =
++        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
++                                                           width:IOSurfaceGetWidth(surface)
++                                                          height:IOSurfaceGetHeight(surface)
++                                                       mipmapped:NO];
++    descriptor.usage       = MTLTextureUsageRenderTarget;
++    descriptor.storageMode = MTLStorageModeShared;
++    id<MTLTexture> texture = [device newTextureWithDescriptor:descriptor iosurface:surface plane:0];
++    if (texture != nil) g_dg_output_textures.emplace(identity, texture);
++    return texture;
++}
++// ---- end of the Driftglass patch block ---------------------------------------------------------
++
+ uint32_t MaxTextureDimension(id<MTLDevice> device)
+ {
+     if (device != nil && ([device supportsFamily:MTLGPUFamilyApple3] ||
+@@ -8880,8 +8926,27 @@ explicit UniformDrawScope(IShaderValueUpdater* value) : updater(value) {
+             return true;
+         }
+ 
+-        id<CAMetalDrawable> drawable = [impl.layer nextDrawable];
+-        if (drawable == nil) {
++        // Driftglass patch: with an output provider installed the composition goes into a
++        // surface of the host's, and the layer is neither asked for a drawable nor presented.
++        const DgOutputProvider dg_output  = DgCurrentOutputProvider();
++        IOSurfaceRef           dg_surface = nullptr;
++        id<MTLTexture>         dg_texture = nil;
++        if (dg_output.acquire != nullptr) {
++            dg_surface = dg_output.acquire(dg_output.user_data, drawable_width, drawable_height);
++            if (dg_surface != nullptr) {
++                dg_texture = DgOutputTextureFor(impl.device, dg_surface, impl.drawable_format);
++                if (dg_texture == nil || dg_texture.width != drawable_width ||
++                    dg_texture.height != drawable_height) {
++                    if (dg_output.done != nullptr) dg_output.done(dg_output.user_data, dg_surface, false, 0.0);
++                    dg_surface = nullptr;
++                    dg_texture = nil;
++                }
++            }
++        }
++        id<CAMetalDrawable> drawable =
++            dg_output.acquire != nullptr ? nil : [impl.layer nextDrawable];
++        id<MTLTexture> frame_destination = dg_texture != nil ? dg_texture : drawable.texture;
++        if (frame_destination == nil) {
+             // The layer has no drawable to give right now. The passes already
+             // encoded still run, so the targets and the reuse plan agree, but
+             // nothing reaches the surface: `presented` stays false and the
+@@ -8902,7 +8967,11 @@ explicit UniformDrawScope(IShaderValueUpdater* value) : updater(value) {
+ #else
+         constexpr bool composition_refused = false;
+ #endif
+-        if (composition_refused || ! impl.encodeComposition(command, drawable.texture, scene, true)) {
++        if (composition_refused || ! impl.encodeComposition(command, frame_destination, scene, true)) {
++            // Driftglass patch: the host gets its surface back, unwritten.
++            if (dg_surface != nullptr && dg_output.done != nullptr) {
++                dg_output.done(dg_output.user_data, dg_surface, false, 0.0);
++            }
+             // Nothing wrote the drawable. Presenting it would show what it held
+             // frames ago, or nothing at all when it is new, and recording the
+             // present would then keep that picture up as unchanged. The frame
+@@ -8917,7 +8986,7 @@ explicit UniformDrawScope(IShaderValueUpdater* value) : updater(value) {
+         // that fails is not a failed frame: the wallpaper is already drawn, and
+         // the capture keeps its own diagnostic for the next service call.
+         impl.poster.encodeIfRequested(
+-            command, (uint32_t)drawable.texture.width, (uint32_t)drawable.texture.height,
++            command, (uint32_t)frame_destination.width, (uint32_t)frame_destination.height,
+             scene.output_linear ? MTLPixelFormatBGRA8Unorm_sRGB : MTLPixelFormatBGRA8Unorm,
+             [&impl, &scene](id<MTLCommandBuffer> poster_command, id<MTLTexture> destination) {
+                 return impl.encodeComposition(poster_command, destination, scene);
+@@ -8927,9 +8996,21 @@ explicit UniformDrawScope(IShaderValueUpdater* value) : updater(value) {
+         [command addCompletedHandler:^(id<MTLCommandBuffer>) {
+           dispatch_semaphore_signal(semaphore);
+         }];
++        // Driftglass patch: tell the host when its surface holds the frame.
++        if (dg_surface != nullptr) {
++            CFRetain(dg_surface);
++            [command addCompletedHandler:^(id<MTLCommandBuffer> finished) {
++              if (dg_output.done != nullptr) {
++                  dg_output.done(dg_output.user_data, dg_surface,
++                                 finished.status == MTLCommandBufferStatusCompleted,
++                                 finished.GPUEndTime - finished.GPUStartTime);
++              }
++              CFRelease(dg_surface);
++            }];
++        }
+         // While counting, the drawable reports when it was shown, or that it
+         // never was. Counting off, nothing is asked for: one relaxed load.
+-        if (RendererCounters::Enabled() && impl.counters != nullptr && PresentFeedbackEnabled()) {
++        if (drawable != nil && RendererCounters::Enabled() && impl.counters != nullptr && PresentFeedbackEnabled()) {
+             if (! impl.present_feedback_armed || impl.present_feedback_display != impl.display_id) {
+                 impl.present_feedback->Restart(
+                     impl.counters,
+@@ -8950,7 +9031,9 @@ explicit UniformDrawScope(IShaderValueUpdater* value) : updater(value) {
+         // early when this frame happened to be ready just before a refresh.
+         // Ready late, it still shows at the next refresh.
+         const double hold = PresentPacingSwitch().load(std::memory_order_relaxed) ? impl.present_hold : 0.0;
+-        if (hold > 0.0) {
++        if (drawable == nil) {
++            // Driftglass patch: the frame is in the host's surface; there is nothing to present.
++        } else if (hold > 0.0) {
+             [command presentDrawable:drawable afterMinimumDuration:hold];
+         } else {
+             [command presentDrawable:drawable];
+@@ -9323,3 +9406,12 @@ explicit UniformDrawScope(IShaderValueUpdater* value) : updater(value) {
+ #endif
+ 
+ } // namespace wallpaper::metal
++
++// ---- Driftglass patch: the entry point declared in Platform/Apple/DriftglassOutput.h ----------
++extern "C" void owe_dg_set_output_surface_provider(owe_dg_surface_acquire acquire,
++                                                   owe_dg_surface_done done, void* user_data)
++{
++    const std::lock_guard guard { wallpaper::metal::g_dg_output_lock };
++    wallpaper::metal::g_dg_output_provider = { acquire, done, user_data };
++    wallpaper::metal::g_dg_output_textures.clear();
++}
+diff --git a/Renderer/Engine/src/Platform/Apple/DriftglassOutput.h b/Renderer/Engine/src/Platform/Apple/DriftglassOutput.h
+new file mode 100644
+index 0000000..14eb5cd
+--- /dev/null
++++ b/Renderer/Engine/src/Platform/Apple/DriftglassOutput.h
+@@ -0,0 +1,40 @@
++#pragma once
++
++/*
++ * Driftglass patch (not upstream): lets a host receive the final composition in IOSurfaces of its
++ * own instead of in the drawables of a CAMetalLayer.
++ *
++ * Process-wide, like the other owe_set_* switches: one scene per host process is the intended use.
++ * With a provider installed the renderer never asks the layer for a drawable and never presents.
++ * The layer passed to owe_scene_wallpaper_init_metal is still needed for its device, pixel format
++ * and drawableSize, which must equal the size of the surfaces.
++ *
++ * `acquire` runs on the render thread once per frame that would have been presented, after the
++ * scene's passes are encoded. It returns a surface of exactly width x height pixels, 32-bit BGRA,
++ * to compose into, or NULL to skip the frame (nothing is composed; the scene's own targets are still
++ * updated). The renderer does not retain the surface beyond the frame, apart from a cache of the
++ * textures that wrap surfaces it has seen, which is emptied whenever a provider is set or cleared.
++ *
++ * `done` runs once for every surface `acquire` returned, on a Metal completion thread, when the
++ * frame's command buffer has finished: `ok` says whether the GPU completed it, `gpu_seconds` is
++ * GPUEndTime - GPUStartTime. Only then does the surface hold the frame.
++ */
++
++#include <IOSurface/IOSurfaceRef.h>
++#include <stdbool.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++typedef IOSurfaceRef (*owe_dg_surface_acquire)(void* user_data, uint32_t width, uint32_t height);
++typedef void (*owe_dg_surface_done)(void* user_data, IOSurfaceRef surface, bool ok, double gpu_seconds);
++
++/* Pass NULL for `acquire` to return to presenting on the layer. */
++void owe_dg_set_output_surface_provider(owe_dg_surface_acquire acquire, owe_dg_surface_done done,
++                                        void* user_data);
++
++#ifdef __cplusplus
++}
++#endif

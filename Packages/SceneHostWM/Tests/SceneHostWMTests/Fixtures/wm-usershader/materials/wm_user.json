@@ -1,0 +1,16 @@
+{
+	"passes": [
+		{
+			"shader": "wm_user",
+			"blending": "normal",
+			"cullmode": "nocull",
+			"depthtest": "disabled",
+			"depthwrite": "disabled",
+			"usershadervalues": {
+				"backcolor": "tint",
+				"level": "amount",
+				"ghost": "keep"
+			}
+		}
+	]
+}

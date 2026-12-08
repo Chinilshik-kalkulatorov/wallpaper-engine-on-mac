@@ -1,0 +1,20 @@
+diff --git a/Renderer/Engine/src/Project/ProjectProperties.cpp b/Renderer/Engine/src/Project/ProjectProperties.cpp
+index 21e9b69..b4c4cb3 100644
+--- a/Renderer/Engine/src/Project/ProjectProperties.cpp
++++ b/Renderer/Engine/src/Project/ProjectProperties.cpp
+@@ -166,7 +166,14 @@ bool ParseProjectProperties(
+             *properties = std::move(table);
+             return true;
+         }
+-        return Fail(error, "project has no general.properties object: " + project_path);
++        // Driftglass patch: a project that declares no properties has none.
++        *properties = ProjectProperties {};
++        return true;
++    }
++    // Driftglass patch: likewise for a project file without a `general` object.
++    if (root.is_object()) {
++        *properties = ProjectProperties {};
++        return true;
+     }
+     return Fail(error, "project has no general object: " + project_path);
+ }

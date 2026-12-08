@@ -1,0 +1,1 @@
+{ "version": 1, "name": "wm_mode", "passes": [ { "material": "materials/effects/wm_mode.json" } ] }

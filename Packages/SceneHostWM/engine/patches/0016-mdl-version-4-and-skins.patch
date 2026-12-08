@@ -1,0 +1,182 @@
+Driftglass patch 0016: MDL version 4, and the skins of a model.
+
+The engine read model files of the versions 13 to 23 and refused everything older. Three
+stock scenes of Wallpaper Engine carry models of version 4. Its layout, read from the eight
+files of that version in the base installation (each parses to its last byte with it):
+
+    "MDLV0004\0", u32 vertex layout, i32 materials per mesh, u32 meshes
+    per mesh: that many zero-terminated material names, u32 flags,
+              u32 bytes of vertices, the vertices (in the header's layout),
+              u32 bytes of indices, the indices (16 bit)
+    and nothing after the last mesh (version 14 ends with one zero byte)
+
+The header's second word is 1 in every file of version 13 on that was seen, and the engine
+reads past it. In version 4 it counts the material names each mesh begins with: one stock
+model has two, and the scene object that uses it chooses with `"skin": 1`. With this patch
+version 4 is read, a model object's `skin` picks the material set (0 when absent, the first
+when the model has no such set), and a version 4 file that goes on after its last mesh (a
+skeleton of that version was never seen) is refused by name rather than half read. Versions
+5 to 12, of which no file was seen, stay refused as "unsupported MDL version N".
+
+Not from upstream: efd8723 has the same lower limit of 13. Licence: GPL-3.0-only.
+
+diff --git a/Renderer/Engine/src/Scene/Parse/WPMdlParser.cpp b/Renderer/Engine/src/Scene/Parse/WPMdlParser.cpp
+index 2d2230c..e008ef2 100644
+--- a/Renderer/Engine/src/Scene/Parse/WPMdlParser.cpp
++++ b/Renderer/Engine/src/Scene/Parse/WPMdlParser.cpp
+@@ -141,6 +141,13 @@ static_assert(std::endian::native == std::endian::little, "mdl files are little-
+ // triangles) and are always applied together with the bytes actually present.
+ constexpr uint32_t kMinVersion        = 13;
+ constexpr uint32_t kMaxVersion        = 23;
++// Driftglass patch 0016: the one early version that is read besides 13 to 23. Its file is the
++// header, then per mesh the material names (as many as the header's second word says: the
++// skins an object chooses from with `"skin": n`), the mesh flag word, the vertices in the
++// header's layout and the indices; nothing follows the last mesh. Versions 5 to 12 were never
++// seen and stay refused by name.
++constexpr uint32_t kEarlyVersion      = 4;
++constexpr int32_t  kMaxSkins          = 256;
+ constexpr uint32_t kMaxMeshes         = 4096;
+ constexpr uint64_t kMaxVertices       = 1ull << 25;
+ constexpr uint64_t kMaxTriangles      = 1ull << 24;
+@@ -341,9 +348,14 @@ uint64_t MinMeshBytes(uint32_t version) {
+ }
+ 
+ // One mesh record. On failure the reason has been logged.
+-bool ReadMesh(Cursor& c, uint32_t version, uint32_t header_flag, const char* path,
++bool ReadMesh(Cursor& c, uint32_t version, uint32_t header_flag, int32_t skins, const char* path,
+               WPMdl::Mesh& mesh) {
+     mesh.mat_json_file = c.cstr();
++    // Driftglass patch 0016: the further skins of a version 4 mesh.
++    if (skins > 1) {
++        mesh.skin_materials.push_back(mesh.mat_json_file);
++        for (int32_t skin = 1; skin < skins && c.ok; skin++) mesh.skin_materials.push_back(c.cstr());
++    }
+     mesh.flag_a        = c.u32();
+     // we_LoadMdlModel 0x140261880: from MDLV 4 the mesh flag word (mesh+24) is read, and bit 2
+     // is followed by one more word. Bit 4 is SKINNING_ALPHA (0x140206AE0), bit 0x2000
+@@ -1232,19 +1244,32 @@ bool ParseModel(const std::vector<uint8_t>& file, const char* path, WPMdl& mdl)
+             LOG_ERROR("model %s is not an MDL file (bad MDLV stamp)", path);
+             return false;
+         }
+-        if (version < static_cast<int>(kMinVersion) || version > static_cast<int>(kMaxVersion)) {
++        if (version != static_cast<int>(kEarlyVersion) &&
++            (version < static_cast<int>(kMinVersion) || version > static_cast<int>(kMaxVersion))) {
+             LOG_ERROR("model %s has the unsupported MDL version %d", path, version);
+             return false;
+         }
+     }
++    const bool early = version == static_cast<int>(kEarlyVersion);
+     Cursor c { file.data(), 9, file.size() };
+     const uint32_t header_flag = c.u32();
+-    c.i32();
++    const int32_t  header_skins = c.i32();
+     const uint32_t mesh_count = c.u32();
+     if (! c.ok) {
+         LOG_ERROR("model %s is not complete: the header is cut short", path);
+         return false;
+     }
++    // Driftglass patch 0016: in version 4 the header's second word counts the material names
++    // each mesh starts with. From 13 on the word is read past, as before.
++    int32_t skins = 1;
++    if (early) {
++        if (header_skins < 1 || header_skins > kMaxSkins) {
++            LOG_ERROR("model %s (MDL version 4) declares %d materials per mesh, which is not valid", path,
++                      header_skins);
++            return false;
++        }
++        skins = header_skins;
++    }
+     const auto v = static_cast<uint32_t>(version);
+     if (mesh_count == 0 || mesh_count > kMaxMeshes ||
+         static_cast<uint64_t>(mesh_count) * MinMeshBytes(v) > c.left()) {
+@@ -1264,11 +1289,24 @@ bool ParseModel(const std::vector<uint8_t>& file, const char* path, WPMdl& mdl)
+ 
+     mdl.meshes.resize(mesh_count);
+     for (auto& mesh : mdl.meshes) {
+-        if (! ReadMesh(c, v, header_flag, path, mesh)) return false;
++        if (! ReadMesh(c, v, header_flag, skins, path, mesh)) return false;
+     }
+ 
+     uint64_t pos = c.pos;
+     mdl.mdls = mdl.mdla = mdl.mdle = mdl.mdmp = 0;
++    if (early) {
++        // Driftglass patch 0016: a version 4 file ends with its last mesh. One that goes on
++        // (a skeleton, an animation) was never seen and is refused rather than half read.
++        if (SkipZeros(file, pos) < file.size()) {
++            LOG_ERROR("model %s (MDL version 4) has %llu bytes after its last mesh: a skeleton or "
++                      "animation block of this version is not read", path,
++                      static_cast<unsigned long long>(file.size() - pos));
++            return false;
++        }
++        LOG_INFO("model %s: MDL version %d, %u meshes, %d skin(s), no skeleton", path, version, mesh_count,
++                 skins);
++        return true;
++    }
+ 
+     // A skeleton block follows, after any zero padding, or the model is a static mesh.
+     int mdls_version = 0;
+diff --git a/Renderer/Engine/src/Scene/Parse/WPMdlParser.hpp b/Renderer/Engine/src/Scene/Parse/WPMdlParser.hpp
+index 6b2c137..74e4089 100644
+--- a/Renderer/Engine/src/Scene/Parse/WPMdlParser.hpp
++++ b/Renderer/Engine/src/Scene/Parse/WPMdlParser.hpp
+@@ -45,6 +45,14 @@ struct WPMdl {
+ 
+     struct Mesh {
+         std::string mat_json_file; // material the mesh is drawn with
++        // Driftglass patch 0016: every material name of the mesh when its file gives more
++        // than one (the skins of an MDL of version 4); `mat_json_file` is the first.
++        std::vector<std::string> skin_materials;
++        const std::string& MaterialForSkin(int32_t skin) const {
++            if (skin > 0 && static_cast<std::size_t>(skin) < skin_materials.size())
++                return skin_materials[static_cast<std::size_t>(skin)];
++            return mat_json_file;
++        }
+         // Flag words as they are stored in the file.
+         uint32_t flag_a { 0 };
+         bool     has_flag_a2_one { false };
+diff --git a/Renderer/Engine/src/Scene/Parse/WPSceneParser.cpp b/Renderer/Engine/src/Scene/Parse/WPSceneParser.cpp
+index a7d47a0..5a0fa7a 100644
+--- a/Renderer/Engine/src/Scene/Parse/WPSceneParser.cpp
++++ b/Renderer/Engine/src/Scene/Parse/WPSceneParser.cpp
+@@ -4824,7 +4824,9 @@ bool LoadModelEntry(ParseContext& context, std::size_t at, const nlohmann::json&
+         if (source.positions.empty()) continue;
+         Slot slot;
+         slot.source_mesh = static_cast<uint32_t>(&source - mdl.meshes.data());
+-        if (auto material = ReadModelMaterial(*context.vfs, source.mat_json_file); material.has_value()) {
++        // Driftglass patch 0016: the material of the skin the object names.
++        const std::string& material_file = source.MaterialForSkin(model.skin);
++        if (auto material = ReadModelMaterial(*context.vfs, material_file); material.has_value()) {
+             slot.authored = std::move(*material);
+             WPMdlParser::AddPuppetMatInfo(slot.authored, mdl, slot.source_mesh);
+             SceneMaterial scene_material;
+@@ -4835,7 +4837,7 @@ bool LoadModelEntry(ParseContext& context, std::size_t at, const nlohmann::json&
+         }
+         if (! slot.ok) {
+             LOG_ERROR("model '%s': the material '%s' cannot be loaded", model.model.c_str(),
+-                      source.mat_json_file.c_str());
++                      material_file.c_str());
+             mesh->AddMaterial(SceneMaterial {});
+             const std::size_t index = slots.size();
+             if (index < mesh->Submeshes().size()) {
+diff --git a/Renderer/Engine/src/Scene/Parse/wpscene/WPMiscObject.hpp b/Renderer/Engine/src/Scene/Parse/wpscene/WPMiscObject.hpp
+index 6ce590a..6621a5f 100644
+--- a/Renderer/Engine/src/Scene/Parse/wpscene/WPMiscObject.hpp
++++ b/Renderer/Engine/src/Scene/Parse/wpscene/WPMiscObject.hpp
+@@ -274,6 +274,9 @@ struct WPModelObject : WPMiscObjectBase {
+     // overturns B-D9's static "default off".
+     bool        rootmotion { false };
+     bool        castshadow { true };
++    // Driftglass patch 0016: which of the model's material sets the object is drawn with
++    // (`"skin": n`); 0, the first, when the object does not say.
++    int32_t     skin { 0 };
+     std::vector<WPPuppetLayer::AnimationLayer> puppet_layers;
+     std::vector<nlohmann::json> puppet_layer_settings;
+ 
+@@ -287,6 +290,7 @@ struct WPModelObject : WPMiscObjectBase {
+         ReadMiscFlag(json, "disablepropagation", disablepropagation);
+         ReadMiscFlag(json, "rootmotion", rootmotion);
+         ReadMiscFlag(json, "castshadow", castshadow);
++        if (json.contains("skin")) ReadInt32(json.at("skin"), skin);
+         if (json.contains("animationlayers")) {
+             ParsePuppetAnimationLayers(json.at("animationlayers"), puppet_layers,
+                                        puppet_layer_settings);

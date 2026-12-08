@@ -1,0 +1,447 @@
+Driftglass patch 0021: a sprite sheet is read a picture at a time, and a large one is held two pictures at a time.
+
+The renderer read a sprite sheet whole: every picture decoded at once, then a texture made of
+each, the decoded pixels let go only at the end. A Workshop sheet of four pictures of 8192 x
+8192 (RGBA, LZ4 in a 5 MB package) held 896 MB of pixels next to the 896 MB of its textures,
+and the host went over its client's limit of 1536 MB while it loaded and was killed; once
+loaded, its 896 MB of textures alone were most of the host's polite budget of 1024 MB.
+
+With this patch:
+- the TEX reader can decode one picture of a container and walk past the others
+  (`IImageParser::ParseSlot`), and the renderer reads a sheet the scene knows as one a picture
+  at a time, letting each picture's pixels go as soon as its texture holds them;
+- a sheet of more than two pictures whose textures would take more than 256 MB, whose file is
+  at most 64 MB and has no variant records, is streamed: the picture the animation shows and
+  the one after it are textures, the next one is decoded on a worker thread from a copy of the
+  file held in memory (`IImageParser::MakeSlotDecoder`; the package's streams are read by one
+  thread at a time), and the others are let go. A picture the worker has not brought in time
+  is decoded where it is needed;
+- the TEX reader allocates a buffer of a megabyte or more on whole pages, so the worker makes
+  the texture of such a picture over its decoded bytes without a copy.
+The owner's sheet now plays at 30 frames per second in 524 to 803 MB at 2560 x 1664, with 10
+per cent of one core for the decoding. Sheets below the limit are held whole, as before.
+
+Not from upstream. Licence: GPL-3.0-only.
+
+diff --git a/Renderer/Engine/src/Interface/IImageParser.h b/Renderer/Engine/src/Interface/IImageParser.h
+index 217cf0f..eb00136 100644
+--- a/Renderer/Engine/src/Interface/IImageParser.h
++++ b/Renderer/Engine/src/Interface/IImageParser.h
+@@ -14,6 +14,18 @@ public:
+     virtual ~IImageParser()                                        = default;
+     virtual std::shared_ptr<Image> Parse(const std::string&)       = 0;
+     virtual ImageHeader            ParseHeader(const std::string&) = 0;
++    /// Driftglass patch 0021: the image with the pixels of its picture `slot` only (the other
++    /// slots are there, empty), so that a sprite sheet of several large pictures is decoded and
++    /// uploaded one picture at a time instead of all at once. A parser that cannot do that
++    /// gives the whole image.
++    virtual std::shared_ptr<Image> ParseSlot(const std::string& name, std::size_t /*slot*/) { return Parse(name); }
++    /// Driftglass patch 0021: decodes one picture of the texture `name` from a copy of its file
++    /// held in memory, so that any thread can call it at any time without the file system (whose
++    /// package streams one thread reads at a time). Empty when the texture is no file container,
++    /// its file is larger than `file_limit` bytes, or it has variant records (their choice
++    /// follows the user properties of the moment).
++    using SlotDecoder = std::function<std::shared_ptr<Image>(std::size_t slot)>;
++    virtual SlotDecoder MakeSlotDecoder(const std::string& /*name*/, std::size_t /*file_limit*/) { return {}; }
+ 
+     virtual void SetTextureSurfaceSize(uint32_t width, uint32_t height) {
+         m_texture_surface_longest_side = width && height ? uint64_t(std::max(width, height)) : 0;
+diff --git a/Renderer/Engine/src/Runtime/RuntimeImageSource.hpp b/Renderer/Engine/src/Runtime/RuntimeImageSource.hpp
+index 0ade429..fd416a1 100644
+--- a/Renderer/Engine/src/Runtime/RuntimeImageSource.hpp
++++ b/Renderer/Engine/src/Runtime/RuntimeImageSource.hpp
+@@ -91,6 +91,22 @@ public:
+         return m_fallback ? m_fallback->Parse(name) : nullptr;
+     }
+ 
++    // Driftglass patch 0021: a picture of a file sheet comes from the file parser one at a time;
++    // an image this source makes itself is small and whole.
++    std::shared_ptr<Image> ParseSlot(const std::string& name, std::size_t slot) override {
++        if (name == kUnboundTextureName) return UnboundTextureImage();
++        const Resolution found = Resolve(name);
++        if (found.decode_from.has_value() || found.ours) return Parse(name);
++        return m_fallback ? m_fallback->ParseSlot(name, slot) : nullptr;
++    }
++
++    SlotDecoder MakeSlotDecoder(const std::string& name, std::size_t file_limit) override {
++        if (name == kUnboundTextureName) return {};
++        const Resolution found = Resolve(name);
++        if (found.decode_from.has_value() || found.ours) return {};
++        return m_fallback ? m_fallback->MakeSlotDecoder(name, file_limit) : SlotDecoder {};
++    }
++
+     ImageHeader ParseHeader(const std::string& name) override {
+         if (name == kUnboundTextureName) return UnboundTextureImage()->header;
+         if (auto own = HeaderWeHold(name); own.has_value()) return std::move(*own);
+diff --git a/Renderer/Engine/src/Scene/MetalRender/MetalRender.mm b/Renderer/Engine/src/Scene/MetalRender/MetalRender.mm
+index a3bdbb0..0546fad 100644
+--- a/Renderer/Engine/src/Scene/MetalRender/MetalRender.mm
++++ b/Renderer/Engine/src/Scene/MetalRender/MetalRender.mm
+@@ -11,6 +11,7 @@
+ #import <IOSurface/IOSurface.h>
+ #include "Platform/Apple/DriftglassOutput.h"
+ #include <mutex>
++#include <unistd.h>
+ #include <unordered_map>
+ 
+ #include "MetalBackdrop.hpp"
+@@ -1849,6 +1850,117 @@ bool GpuLabelsSplitPasses()
+     return [NSString stringWithUTF8String:text.c_str()];
+ }
+ 
++
++// ---- Driftglass patch 0021: sprite sheets too large to hold whole --------------------------------
++
++/// A sheet whose pictures together would take more than this many bytes of textures is not held
++/// whole: only the picture the animation shows and the one after it are textures, and the next
++/// one is decoded on another thread while the current one is shown. Below it every picture of a
++/// sheet is a texture for the life of the scene, as before.
++constexpr uint64_t kStreamedSheetBytes = 256ull << 20;
++/// The largest file a streamed sheet may have: its bytes are held in memory to decode from.
++constexpr std::size_t kStreamedSheetFileBytes = 64u << 20;
++
++/// A sheet that is decoded a picture at a time (`kStreamedSheetBytes`).
++struct StreamedSheet {
++    IImageParser::SlotDecoder decode;
++    MTLPixelFormat            format { MTLPixelFormatInvalid };
++    uint32_t                  bytes_per_pixel { 0 };
++    uint32_t                  block_bytes { 0 };
++    /// What the worker hands over: decoded pictures, and the ones it is working on.
++    struct Exchange {
++        std::mutex                                     mutex;
++        std::unordered_map<std::size_t, id<MTLTexture>> ready;
++        std::unordered_set<std::size_t>                pending;
++    };
++    std::shared_ptr<Exchange> exchange { std::make_shared<Exchange>() };
++};
++
++/// Decodes one picture of a streamed sheet into a texture. A picture of one level whose pixels
++/// start on a page and span whole pages (the TEX reader allocates large pictures so) becomes a
++/// texture over those very bytes, without a copy; any other is copied into a texture as usual.
++id<MTLTexture> DecodeSheetPicture(id<MTLDevice> device, const StreamedSheet& sheet, std::size_t picture)
++{
++    if (! sheet.decode) return nil;
++    const auto image = sheet.decode(picture);
++    if (image == nullptr || image->slots.size() <= picture || ! image->slots[picture]) return nil;
++    auto& slot = image->slots[picture];
++    const NSUInteger page = static_cast<NSUInteger>(getpagesize());
++    if (slot.mipmaps.size() == 1 && slot.depth <= 1 && sheet.block_bytes == 0 && sheet.bytes_per_pixel > 0) {
++        auto&            level = slot.mipmaps.front();
++        const NSUInteger row   = static_cast<NSUInteger>(slot.width) * sheet.bytes_per_pixel;
++        const NSUInteger need  = row * static_cast<NSUInteger>(slot.height);
++        const NSUInteger align = [device minimumLinearTextureAlignmentForPixelFormat:sheet.format];
++        if (level.data != nullptr && level.width == slot.width && level.height == slot.height && level.size > 0 &&
++            static_cast<NSUInteger>(level.size) >= need && static_cast<NSUInteger>(level.size) % page == 0 &&
++            reinterpret_cast<uintptr_t>(level.data.get()) % page == 0 && align > 0 && row % align == 0) {
++            const auto       release = level.data.get_deleter();
++            uint8_t* const   bytes   = level.data.release();
++            const NSUInteger length  = static_cast<NSUInteger>(level.size);
++            id<MTLBuffer> buffer = [device newBufferWithBytesNoCopy:bytes
++                                                             length:length
++                                                            options:MTLResourceStorageModeShared
++                                                        deallocator:^(void* pointer, NSUInteger) {
++                                                            release(static_cast<uint8_t*>(pointer));
++                                                        }];
++            if (buffer == nil) {
++                release(bytes);
++                return nil;
++            }
++            MTLTextureDescriptor* descriptor =
++                [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:sheet.format
++                                                                   width:static_cast<NSUInteger>(slot.width)
++                                                                  height:static_cast<NSUInteger>(slot.height)
++                                                               mipmapped:NO];
++            descriptor.storageMode = MTLStorageModeShared;
++            descriptor.usage       = MTLTextureUsageShaderRead;
++            return [buffer newTextureWithDescriptor:descriptor offset:0 bytesPerRow:row];
++        }
++    }
++    return MakeImageTexture(device, sheet.format, slot, sheet.bytes_per_pixel, sheet.block_bytes);
++}
++
++/// The texture of picture `image_slot` of a streamed sheet, decoded here when the worker has not
++/// brought it. Every picture but that one and the next is let go, and the next is asked for.
++id<MTLTexture> PickStreamedSheet(id<MTLDevice> device, const StreamedSheet& sheet, std::vector<id<MTLTexture>>& slots,
++                                 int image_slot)
++{
++    const std::size_t count = slots.size();
++    if (count == 0) return nil;
++    const std::size_t now  = image_slot >= 0 && static_cast<std::size_t>(image_slot) < count
++                                 ? static_cast<std::size_t>(image_slot)
++                                 : 0;
++    const std::size_t next = (now + 1) % count;
++    {
++        const std::lock_guard lock { sheet.exchange->mutex };
++        for (const auto& [picture, texture] : sheet.exchange->ready) {
++            if (picture < count && slots[picture] == nil) slots[picture] = texture;
++        }
++        sheet.exchange->ready.clear();
++    }
++    if (slots[now] == nil) slots[now] = DecodeSheetPicture(device, sheet, now);
++    for (std::size_t picture = 0; picture < count; ++picture) {
++        if (picture != now && picture != next) slots[picture] = nil;
++    }
++    if (slots[next] == nil && next != now) {
++        bool ask = false;
++        {
++            const std::lock_guard lock { sheet.exchange->mutex };
++            ask = sheet.exchange->pending.insert(next).second;
++        }
++        if (ask) {
++            const StreamedSheet copy = sheet;
++            dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
++                id<MTLTexture> texture = DecodeSheetPicture(device, copy, next);
++                const std::lock_guard lock { copy.exchange->mutex };
++                copy.exchange->pending.erase(next);
++                if (texture != nil) copy.exchange->ready[next] = texture;
++            });
++        }
++    }
++    return slots[now];
++}
++
+ } // namespace
+ 
+ void SetMetalSceneDisplayFramingEnabled(bool enabled)
+@@ -2286,6 +2398,8 @@ void prepareOverwriteProof(const ScenePassDescription& desc, PreparedPass& out,
+     /// a sprite sheet spread over several images has one per sheet, and the
+     /// frame's `imageId` chooses between them.
+     std::unordered_map<std::string, std::vector<id<MTLTexture>>> images;
++    /// Driftglass patch 0021: the sheets of `images` that hold only some of their pictures.
++    std::unordered_map<std::string, StreamedSheet> streamed_sheets;
+     bool cookie_sources_ready { false }, cookie_binding_ready { false }, cookie_projection_read { false };
+ #ifdef WESCENE_BUILD_TESTS
+     uint64_t light_feature_updates { 0 };
+@@ -2949,6 +3063,7 @@ WallpaperScalingLayout scalingLayout(const Scene& scene, uint32_t width,
+     hidden_stale.clear();
+     hidden_stale_at_frame_start.clear();
+     images.clear();
++    streamed_sheets.clear();
+     cookie_sources_ready = cookie_binding_ready = cookie_projection_read = false;
+     bound_cookie_light = nullptr;
+     light_cookie_texture = nil;
+@@ -3632,6 +3747,8 @@ WallpaperScalingLayout scalingLayout(const Scene& scene, uint32_t width,
+             *sampler_out     = samplerFor(found != scene.textures.end() ? found->second.sample
+                                                                        : TextureSample {});
+         }
++        if (auto streamed = streamed_sheets.find(key); streamed != streamed_sheets.end())
++            return PickStreamedSheet(device, streamed->second, image->second, image_slot);
+         return pick(image->second);
+     }
+ 
+@@ -3646,7 +3763,13 @@ WallpaperScalingLayout scalingLayout(const Scene& scene, uint32_t width,
+     }
+ 
+     if (scene.imageParser == nullptr) return nil;
+-    auto parsed = scene.imageParser->Parse(key);
++    // Driftglass patch 0021: a sheet the scene knows as one is read one picture at a time, and
++    // each picture's pixels are let go as soon as its texture holds them. Read whole, a sheet of
++    // four 8192 x 8192 pictures held 896 MB of pixels next to the 896 MB of its textures, and
++    // the host went over its memory limit while it loaded.
++    const auto known_texture = scene.textures.find(key);
++    const bool by_picture   = known_texture != scene.textures.end() && known_texture->second.isSprite;
++    auto parsed = by_picture ? scene.imageParser->ParseSlot(key, 0) : scene.imageParser->Parse(key);
+     if (parsed == nullptr || parsed->slots.empty() || parsed->slots.front().mipmaps.empty()) {
+         return nil;
+     }
+@@ -3669,10 +3792,47 @@ WallpaperScalingLayout scalingLayout(const Scene& scene, uint32_t width,
+         scene_texture != scene.textures.end() ? scene_texture->second.isSprite
+                                               : parsed->header.isSprite;
+     const std::size_t wanted = is_sprite ? parsed->slots.size() : 1;
++    // A sheet of more than two pictures that would take more than `kStreamedSheetBytes` is
++    // streamed: its first picture is uploaded now, the others when the animation reaches them.
++    if (by_picture && wanted > 2 && block_bytes == 0) {
++        const auto&    first = parsed->slots.front();
++        const uint64_t each  = static_cast<uint64_t>(first.width) * static_cast<uint64_t>(first.height) *
++                              static_cast<uint64_t>(std::max(first.depth, 1)) * bytes_per_pixel;
++        if (each * wanted > kStreamedSheetBytes) {
++            StreamedSheet sheet;
++            sheet.decode          = scene.imageParser->MakeSlotDecoder(key, kStreamedSheetFileBytes);
++            sheet.format          = format;
++            sheet.bytes_per_pixel = bytes_per_pixel;
++            sheet.block_bytes     = block_bytes;
++            id<MTLTexture> texture = sheet.decode ? MakeImageTexture(device, format, first, bytes_per_pixel, block_bytes) : nil;
++            if (texture != nil) {
++                parsed->slots.front().mipmaps.clear();
++                std::vector<id<MTLTexture>> slots(wanted, nil);
++                slots[0] = texture;
++                LOG_INFO("sprite sheet '%s': %zu pictures of %d x %d, %llu MB in all; two at a time are textures, "
++                         "the next one is decoded while one is shown",
++                         key.c_str(), wanted, first.width, first.height,
++                         static_cast<unsigned long long>((each * wanted) >> 20));
++                const auto inserted = images.emplace(key, std::move(slots)).first;
++                auto& streamed = streamed_sheets.insert_or_assign(key, std::move(sheet)).first->second;
++                if (sampler_out != nullptr) {
++                    const auto found = scene.textures.find(key);
++                    *sampler_out     = samplerFor(found != scene.textures.end() ? found->second.sample
++                                                                               : parsed->header.sample);
++                }
++                return PickStreamedSheet(device, streamed, inserted->second, image_slot);
++            }
++        }
++    }
+     std::vector<id<MTLTexture>> slot_textures;
+     slot_textures.reserve(wanted);
+     for (std::size_t slot_index = 0; slot_index < wanted; ++slot_index) {
+-        const auto& slot = parsed->slots[slot_index];
++        std::shared_ptr<Image> holder = parsed;
++        if (by_picture && slot_index > 0) {
++            holder = scene.imageParser->ParseSlot(key, slot_index);
++            if (holder == nullptr || holder->slots.size() <= slot_index) break;
++        }
++        const auto& slot = holder->slots[slot_index];
+         if (slot.mipmaps.empty() || slot.width <= 0 || slot.height <= 0) break;
+         // Block-compressed volumes are not a thing the reference loads either.
+         if (slot.depth > 1 && block_bytes > 0) break;
+@@ -3694,6 +3854,8 @@ WallpaperScalingLayout scalingLayout(const Scene& scene, uint32_t width,
+         });
+         if (texture == nil) break;
+         slot_textures.push_back(texture);
++        // The texture holds the pixels now (written into shared storage by the CPU).
++        if (by_picture) holder->slots[slot_index].mipmaps.clear();
+     }
+     if (slot_textures.empty()) return nil;
+ 
+diff --git a/Renderer/Engine/src/Scene/Parse/WPTexImageParser.cpp b/Renderer/Engine/src/Scene/Parse/WPTexImageParser.cpp
+index f143e25..f5da4f8 100644
+--- a/Renderer/Engine/src/Scene/Parse/WPTexImageParser.cpp
++++ b/Renderer/Engine/src/Scene/Parse/WPTexImageParser.cpp
+@@ -17,6 +17,7 @@
+ #include "Fs/VFS.h"
+ #include "Utils/BitFlags.hpp"
+ #include "Fs/CBinaryStream.h"
++#include "Fs/MemBinaryStream.h"
+ #include "Media/ByteSource.hpp"
+ #include "WPVideoCache.hpp"
+ 
+@@ -50,6 +51,8 @@
+ #include <string_view>
+ #include <utility>
+ #include <vector>
++#include <unistd.h>
++#include <cstdlib>
+ 
+ using namespace wallpaper;
+ 
+@@ -461,13 +464,31 @@ u64 NextLevelLongest(fs::IBinaryStream& file, i32 payload)
+     return longest;
+ }
+ 
+-using Bytes = std::unique_ptr<uint8_t[]>;
++struct FreeBytes {
++    void operator()(uint8_t* p) const noexcept { std::free(p); }
++};
++using Bytes = std::unique_ptr<uint8_t[], FreeBytes>;
++
++// Driftglass patch 0021: a buffer of a megabyte or more starts on a page and spans whole pages,
++// so that the renderer can make a texture over the pixels of a large picture without copying
++// them (a streamed sprite sheet). Smaller ones are plain allocations; all are let go with free.
++constexpr u64 kPagedFromBytes = u64 { 1 } << 20;
+ 
+-Bytes MakeBytes(u64 size) { return Bytes(new (std::nothrow) uint8_t[size]); }
++Bytes MakeBytes(u64 size)
++{
++    if (size >= kPagedFromBytes) {
++        const u64 page    = static_cast<u64>(getpagesize());
++        const u64 rounded = (size + page - 1) / page * page;
++        void*     memory  = nullptr;
++        if (posix_memalign(&memory, static_cast<std::size_t>(page), static_cast<std::size_t>(rounded)) != 0) return Bytes();
++        return Bytes(static_cast<uint8_t*>(memory));
++    }
++    return Bytes(static_cast<uint8_t*>(std::malloc(static_cast<std::size_t>(std::max<u64>(size, 1)))));
++}
+ 
+ ImageDataPtr OwnArray(Bytes bytes)
+ {
+-    return ImageDataPtr(bytes.release(), [](uint8_t* p) { delete[] p; });
++    return ImageDataPtr(bytes.release(), [](uint8_t* p) { std::free(p); });
+ }
+ 
+ // The bytes of one level, expanded when the level is compressed. The compressed
+@@ -1055,8 +1076,11 @@ std::optional<LooseFile> ResolveLooseFile(fs::VFS* vfs, const std::string& name)
+ }
+ 
+ // A texture container found in the file space.
++// `only`: decode the pixels of this picture alone (Driftglass patch 0021); the others are walked
++// for their sizes and left as empty slots. Every picture when it is empty.
+ std::shared_ptr<Image> LoadContainer(std::shared_ptr<fs::IBinaryStream> stream, const std::string& name,
+-                                     uint64_t surfaceLongestSide, const IImageParser::VariantCondition& holds)
++                                     uint64_t surfaceLongestSide, const IImageParser::VariantCondition& holds,
++                                     std::optional<std::size_t> only = std::nullopt)
+ {
+     fs::IBinaryStream& file = *stream;
+     Container          c;
+@@ -1089,6 +1113,22 @@ std::shared_ptr<Image> LoadContainer(std::shared_ptr<fs::IBinaryStream> stream,
+         if (p == 0 && levels == 0) return fail("the first picture has no levels");
+ 
+         Image::Slot slot;
++        if (only.has_value() && *only != p) {
++            // Another picture than the one asked for: its sizes, never its pixels.
++            for (i32 i = 0; i < levels; ++i) {
++                LevelHead head;
++                if (! ReadLevelHead(file, c, head) || ! LevelUsable(file, c.texb, head))
++                    return fail("a level header is not usable");
++                if (i == 0) {
++                    dims[p] = { head.width, head.height };
++                    if (p == 0) NoteFirstLevel(header, head.width, head.height);
++                }
++                if (! file.SeekCur(head.stored) || ! ReadLevelPatches(file, c, nullptr))
++                    return fail("a level lies outside the file");
++            }
++            image->slots.push_back(std::move(slot));
++            continue;
++        }
+         bool        cut = false;
+         for (i32 i = 0; i < levels; ++i) {
+             LevelHead head;
+@@ -1182,6 +1222,37 @@ std::shared_ptr<Image> WPTexImageParser::Parse(const std::string& name) {
+     return ParseLooseAsset(name);
+ }
+ 
++std::shared_ptr<Image> WPTexImageParser::ParseSlot(const std::string& name, std::size_t slot) {
++    if (IsHostAssetPath(name) || name.empty() || m_vfs == nullptr) return Parse(name);
++    const std::string container = "/assets/materials/" + name + ".tex";
++    if (! m_vfs->Contains(container)) return Parse(name);
++    auto stream = m_vfs->Open(container);
++    return stream ? LoadContainer(std::move(stream), name, m_texture_surface_longest_side, m_variant_condition, slot)
++                  : nullptr;
++}
++
++IImageParser::SlotDecoder WPTexImageParser::MakeSlotDecoder(const std::string& name, std::size_t file_limit) {
++    if (IsHostAssetPath(name) || name.empty() || m_vfs == nullptr) return {};
++    const std::string container = "/assets/materials/" + name + ".tex";
++    if (! m_vfs->Contains(container)) return {};
++    auto stream = m_vfs->Open(container);
++    if (! stream || stream->Size() <= 0 || static_cast<std::size_t>(stream->Size()) > file_limit) return {};
++    auto bytes = std::make_shared<std::vector<uint8_t>>(static_cast<std::size_t>(stream->Size()));
++    if (stream->Read(bytes->data(), bytes->size()) != bytes->size()) return {};
++    {
++        // A container with variant records chooses its pixels by the user properties of the
++        // moment: it is decoded on the thread that knows them, never here.
++        fs::MemBinaryStream probe { std::vector<uint8_t>(*bytes) };
++        Container c;
++        if (! ReadContainer(probe, c, {}) || ! c.variants.empty()) return {};
++    }
++    const uint64_t side = m_texture_surface_longest_side;
++    return [bytes, name, side](std::size_t slot) -> std::shared_ptr<Image> {
++        auto copy = std::make_shared<fs::MemBinaryStream>(std::vector<uint8_t>(*bytes));
++        return LoadContainer(std::move(copy), name, side, {}, slot);
++    };
++}
++
+ ImageHeader WPTexImageParser::ParseHeader(const std::string& name) {
+     if (IsHostAssetPath(name)) return ParseLooseAssetHeader(name);
+     if (name.empty() || m_vfs == nullptr) return {};
+diff --git a/Renderer/Engine/src/Scene/Parse/WPTexImageParser.hpp b/Renderer/Engine/src/Scene/Parse/WPTexImageParser.hpp
+index 923dbb9..52430e8 100644
+--- a/Renderer/Engine/src/Scene/Parse/WPTexImageParser.hpp
++++ b/Renderer/Engine/src/Scene/Parse/WPTexImageParser.hpp
+@@ -22,6 +22,8 @@ public:
+ 
+     std::shared_ptr<Image> Parse(const std::string&) override;
+     ImageHeader            ParseHeader(const std::string&) override;
++    std::shared_ptr<Image> ParseSlot(const std::string& name, std::size_t slot) override;
++    SlotDecoder            MakeSlotDecoder(const std::string& name, std::size_t file_limit) override;
+ 
+ private:
+     std::shared_ptr<Image> ParseLooseAsset(const std::string& name);

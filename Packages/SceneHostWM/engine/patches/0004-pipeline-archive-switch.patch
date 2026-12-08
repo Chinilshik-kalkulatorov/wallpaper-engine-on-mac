@@ -1,0 +1,53 @@
+diff --git a/Renderer/Engine/src/Platform/Apple/DriftglassReport.h b/Renderer/Engine/src/Platform/Apple/DriftglassReport.h
+index ab576e3..bbff67a 100644
+--- a/Renderer/Engine/src/Platform/Apple/DriftglassReport.h
++++ b/Renderer/Engine/src/Platform/Apple/DriftglassReport.h
+@@ -62,6 +62,15 @@ double owe_dg_scene_clock(void);
+ /* Where the clock of every scene loaded from now on starts, in seconds. 0 by default. */
+ void owe_dg_set_scene_start_time(double seconds);
+ 
++/*
++ * Driftglass patch 0004: whether a scene loaded from now on keeps a Metal pipeline archive
++ * (pipelines-<GPU>-<hash>.metallib-archive) in its cache directory. On by default, as upstream.
++ * Off, the translated shader programs are still cached there; only the binary archive is not
++ * read or written. Reason: every time Metal serialises an archive it leaves a scratch directory
++ * in <DARWIN_USER_CACHE_DIR>/com.apple.gpuarchiver, outside any directory the host was given.
++ */
++void owe_dg_set_pipeline_archive_enabled(bool enabled);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/Renderer/Engine/src/Scene/SceneWallpaper.cpp b/Renderer/Engine/src/Scene/SceneWallpaper.cpp
+index d867748..2202018 100644
+--- a/Renderer/Engine/src/Scene/SceneWallpaper.cpp
++++ b/Renderer/Engine/src/Scene/SceneWallpaper.cpp
+@@ -88,6 +88,7 @@ DgReportHooks         g_dg_report_hooks;
+ std::atomic<uint64_t> g_dg_load_serial { 0 };
+ std::atomic<double>   g_dg_scene_clock { 0.0 };
+ std::atomic<double>   g_dg_scene_start_time { 0.0 };
++std::atomic<bool>     g_dg_pipeline_archive { true }; // Driftglass patch 0004
+ 
+ DgReportHooks DgCurrentReportHooks() {
+     const std::lock_guard guard { g_dg_report_lock };
+@@ -1402,7 +1403,10 @@ private:
+ 
+         CancelSceneMetalVariants();
+         m_shader_cache_path = std::move(cache_path);
+-        m_render->SetPipelineArchivePath(m_shader_cache_path);
++        // Driftglass patch 0004: without the archive nothing asks Metal to serialise pipelines.
++        m_render->SetPipelineArchivePath(g_dg_pipeline_archive.load(std::memory_order_relaxed)
++                                             ? m_shader_cache_path
++                                             : std::string());
+ 
+         commitAudioRequirement();
+         main_handler.sendPointerInputCapability(takes_pointer);
+@@ -2642,3 +2646,8 @@ extern "C" void owe_dg_set_scene_start_time(double seconds) {
+     g_dg_scene_start_time.store(std::isfinite(seconds) && seconds > 0.0 ? seconds : 0.0,
+                                 std::memory_order_relaxed);
+ }
++
++// ---- Driftglass patch 0004 ------------------------------------------------------------------------
++extern "C" void owe_dg_set_pipeline_archive_enabled(bool enabled) {
++    g_dg_pipeline_archive.store(enabled, std::memory_order_relaxed);
++}

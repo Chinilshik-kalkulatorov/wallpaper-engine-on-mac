@@ -1,0 +1,139 @@
+Driftglass patch 0008: `usershadervalues`.
+
+A material pass may hand constants of its shader to user properties of the project:
+
+    "usershadervalues": { "<property>": "<key of the constant>" }
+
+The stock scenes of Wallpaper Engine bind their colours and sliders this way (nine of the
+seventeen real scenes of the first content, 34 passes). The engine did not read the member at
+all, so such a constant kept the default its shader declares: a flag whose three colours
+default to black and white came out grey.
+
+With this patch the material reader keeps the member (turned round: constant key to
+property) and makes each named constant follow its property exactly as if the pass had
+written `"<key>": {"user": "<property>", "value": ...}`: the value in effect (the project's
+default, or the override of the load) is in the shader when the scene loads, and a property
+document sent to the running scene changes it without a load. A constant that names its own
+property or script keeps that; a later layer of the pass that only gives the constant another
+value does not unbind it. A bound constant without a value of its own starts from the default
+its shader declares, with as many lanes, so a property the project does not declare leaves
+that default in place.
+
+Not from upstream: efd8723 does not read `usershadervalues` either. Licence: GPL-3.0-only.
+
+diff --git a/Renderer/Engine/src/Scene/Parse/WPSceneParser.cpp b/Renderer/Engine/src/Scene/Parse/WPSceneParser.cpp
+index de456e9..78ec291 100644
+--- a/Renderer/Engine/src/Scene/Parse/WPSceneParser.cpp
++++ b/Renderer/Engine/src/Scene/Parse/WPSceneParser.cpp
+@@ -1427,9 +1427,23 @@ void RegisterDrivenMaterialConstants(ParseContext& context, const std::shared_pt
+     // setting's own timeline, on a clock of its own.
+     const auto keyed = CollectMaterialConstantAnimations(wpmat);
+     for (const auto& entry : ResolveConstantUniforms(wpmat, info)) {
+-        const auto setting = MaterialConstantSettingJson(*entry.constant);
++        auto setting = MaterialConstantSettingJson(*entry.constant);
+         if (HasDynamicSetting(setting)) {
+-            const auto lanes = entry.constant->value.size();
++            auto lanes = entry.constant->value.size();
++            // Driftglass patch 0008: a constant that a property supplies and the pass gives no
++            // value of its own (the usual case of `usershadervalues`) starts from the default
++            // its shader declares, with as many lanes, so that a property the project does not
++            // declare leaves the shader's default in place instead of a single zero.
++            if (lanes == 0 && ! entry.constant->user.empty()) {
++                if (const auto declared = info.svs.find(entry.uniform);
++                    declared != info.svs.end() && declared->second.size() >= 1 && declared->second.size() <= 4) {
++                    const auto& fallback = declared->second;
++                    lanes                = fallback.size();
++                    setting["value"]     = lanes == 1
++                                               ? nlohmann::json(fallback[0])
++                                               : nlohmann::json(std::vector<float>(fallback.data(), fallback.data() + lanes));
++                }
++            }
+             std::shared_ptr<ScalarAnimationPlayback> own_clock;
+             if (setting.contains("script")) {
+                 if (const auto source = keyed.find(entry.key); source != keyed.end()) {
+diff --git a/Renderer/Engine/src/Scene/Parse/wpscene/WPMaterial.cpp b/Renderer/Engine/src/Scene/Parse/wpscene/WPMaterial.cpp
+index 1209f32..8a41b29 100644
+--- a/Renderer/Engine/src/Scene/Parse/wpscene/WPMaterial.cpp
++++ b/Renderer/Engine/src/Scene/Parse/wpscene/WPMaterial.cpp
+@@ -144,6 +144,36 @@ std::unordered_map<std::string, WPConstantShaderValue> ReadConstants(const nlohm
+     return constants;
+ }
+ 
++// Driftglass patch 0008. A pass may hand constants of its shader to properties of the project:
++//     "usershadervalues": { "<property>": "<key of the constant>" }
++// The constant then holds the property's value, from the moment the scene loads and whenever
++// the value changes; until the project declares the property the constant keeps the value the
++// pass or the shader gives it. The stock materials of Wallpaper Engine bind their colours this
++// way (`"schemecolor": "tint"`). Read turned round, by the key of the constant.
++std::unordered_map<std::string, std::string> ReadUserShaderValues(const nlohmann::json& json) {
++    std::unordered_map<std::string, std::string> bound;
++    if (! json.is_object()) return bound;
++    for (const auto& [property, key] : json.items()) {
++        if (property.empty() || ! key.is_string()) continue;
++        const auto& constant = key.get_ref<const std::string&>();
++        if (! constant.empty()) bound[constant] = property;
++    }
++    return bound;
++}
++
++// Makes every constant `usershadervalues` names follow its property, exactly as if the pass
++// had written `"<key>": {"user": "<property>", "value": ...}`. A constant that says itself
++// what drives it (a property or a script of its own) keeps that.
++template<typename Target>
++void BindUserShaderValues(Target& target) {
++    for (const auto& [key, property] : target.usershadervalues) {
++        auto& constant = target.constantshadervalues[key];
++        if (! constant.user.empty() || ! constant.script.empty()) continue;
++        constant.user = property;
++        constant.user_condition.reset();
++    }
++}
++
+ // What every layer of a pass has in common: slots, user textures, combos and
+ // constants (the pass-shaped keys a later layer may override).
+ template<typename Target>
+@@ -160,6 +190,10 @@ void ReadPassShape(const nlohmann::json& json, Target& target) {
+     if (const auto found = json.find("constantshadervalues"); found != json.end()) {
+         target.constantshadervalues = ReadConstants(*found);
+     }
++    if (const auto found = json.find("usershadervalues"); found != json.end()) {
++        target.usershadervalues = ReadUserShaderValues(*found);
++    }
++    BindUserShaderValues(target);
+ }
+ 
+ template<typename Target>
+@@ -173,6 +207,10 @@ void OverlayPassShape(Target& target, const WPMaterialPass& later) {
+     for (const auto& [name, value] : later.constantshadervalues) {
+         target.constantshadervalues[name] = value;
+     }
++    // Driftglass patch 0008: a later layer that only gives a constant another value does not
++    // take its property away; one that binds it anew replaces the binding.
++    for (const auto& [key, property] : later.usershadervalues) target.usershadervalues[key] = property;
++    BindUserShaderValues(target);
+ }
+ 
+ } // namespace
+diff --git a/Renderer/Engine/src/Scene/Parse/wpscene/WPMaterial.h b/Renderer/Engine/src/Scene/Parse/wpscene/WPMaterial.h
+index 373e346..868d9f0 100644
+--- a/Renderer/Engine/src/Scene/Parse/wpscene/WPMaterial.h
++++ b/Renderer/Engine/src/Scene/Parse/wpscene/WPMaterial.h
+@@ -49,6 +49,9 @@ public:
+     std::vector<WPUserTexture>                          usertextures;
+     std::unordered_map<std::string, int32_t>            combos;
+     std::unordered_map<std::string, WPConstantShaderValue> constantshadervalues;
++    /// Driftglass patch 0008: `usershadervalues`, turned round: the key of a constant to the
++    /// project property that supplies it (the file writes `"<property>": "<constant key>"`).
++    std::unordered_map<std::string, std::string>        usershadervalues;
+     std::string                                         target;
+     std::vector<WPMaterialPassBindItem>                 bind;
+ };
+@@ -70,6 +73,8 @@ public:
+     std::vector<WPUserTexture>                             usertextures;
+     std::unordered_map<std::string, int32_t>               combos;
+     std::unordered_map<std::string, WPConstantShaderValue> constantshadervalues;
++    /// Driftglass patch 0008: as in `WPMaterialPass`.
++    std::unordered_map<std::string, std::string>           usershadervalues;
+     bool                                                   use_puppet { false };
+ };
+ 

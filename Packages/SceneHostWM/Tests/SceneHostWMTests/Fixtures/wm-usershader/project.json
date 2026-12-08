@@ -1,0 +1,11 @@
+{
+	"title": "Driftglass test fixture (written for the tests, not Wallpaper Engine content)",
+	"type": "scene",
+	"file": "scene.json",
+	"general": {
+		"properties": {
+			"backcolor": { "order": 1, "text": "Back colour", "type": "color", "value": "1 0 0" },
+			"level": { "order": 2, "text": "Level", "type": "slider", "value": 0.25, "min": 0, "max": 1 }
+		}
+	}
+}

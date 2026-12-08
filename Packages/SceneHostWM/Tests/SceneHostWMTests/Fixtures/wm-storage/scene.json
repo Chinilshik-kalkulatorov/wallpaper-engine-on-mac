@@ -1,0 +1,40 @@
+{
+ "camera": {
+  "center": "0 0 -1",
+  "eye": "0 0 0",
+  "up": "0 1 0"
+ },
+ "general": {
+  "orthogonalprojection": {
+   "width": 1280,
+   "height": 720
+  },
+  "clearcolor": "0.05 0.05 0.08"
+ },
+ "objects": [
+  {
+   "id": 10,
+   "name": "backdrop",
+   "image": "models/dg_backdrop.json",
+   "origin": "640 360 0",
+   "scale": "1 1 1",
+   "angles": "0 0 0",
+   "size": "1280 720"
+  },
+  {
+   "id": 20,
+   "name": "tile",
+   "image": "models/dg_tile.json",
+   "origin": "320 180 0",
+   "scale": "1 1 1",
+   "angles": "0 0 0",
+   "size": "400 240",
+   "color": "1 0.5 0",
+   "alpha": {
+    "script": "'use strict';\nvar runs = 0;\nvar counted = false;\nexport function update(value) {\n\tif (!counted) {\n\t\tcounted = true;\n\t\truns = Number(localStorage.get('dg_runs') || 0) + 1;\n\t\tlocalStorage.set('dg_runs', runs);\n\t\tlocalStorage.set('dg_global', 'g' + runs, localStorage.LOCATION_GLOBAL);\n\t\tengine.openUserShortcut('dg_shortcut');\n\t}\n\t// The run count shows in the picture: alpha 0.5 on the first run, 0.25 on later ones.\n\treturn runs >= 2 ? 0.25 : 0.5;\n}\n",
+    "value": 1
+   }
+  }
+ ],
+ "version": 1
+}

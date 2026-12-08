@@ -1,0 +1,47 @@
+# Build products and caches
+build/
+.build/
+**/.build/
+*.o
+*.dSYM/
+.DS_Store
+__pycache__/
+
+# Run-time output of experiments
+probe-logs/
+
+# Owner files kept as backups (not project source)
+backups/
+
+# Third-party source excerpts fetched during the audit: reference only, never part of the app
+research/audit-scratch/
+
+# Third-party engines cloned for evaluation, and their build output
+vendor/_checkouts/
+vendor/_build/
+
+# Owner content never goes into the repository: Wallpaper Engine assets and Workshop items.
+# content/test-items holds small web wallpapers written for our own tests and is tracked.
+content/*
+!content/test-items/
+*.pkg
+*.tex
+# Synthetic fixtures written for our own tests are source, whatever their extension
+!Packages/**/Tests/**/Fixtures/**/*.pkg
+!Packages/**/Tests/**/Fixtures/**/*.tex
+
+# The self-signed code-signing identity of this Mac (tools/signing-identity.sh): never committed
+vendor/_signing/
+
+# Never commit: logs, databases, disk images, signing material, Steam files
+*.log
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.dmg
+*.p12
+*.keychain-db
+*.vdf
+*.acf
+.swiftpm/
+xcuserdata/

@@ -1,0 +1,10 @@
+{
+	"title": "Driftglass test fixture (written for the tests, not Wallpaper Engine content)",
+	"type": "scene",
+	"file": "scene.json",
+	"general": {
+		"properties": {
+			"dg_shortcut": { "order": 100, "text": "A shortcut the host must never open", "type": "usershortcut", "value": "driftglass-test-shortcut-that-names-nothing" }
+		}
+	}
+}

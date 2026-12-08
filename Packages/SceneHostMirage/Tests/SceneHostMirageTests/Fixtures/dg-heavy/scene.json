@@ -1,0 +1,92 @@
+{
+	"camera": {
+		"center": "0 0 -1",
+		"eye": "0 0 0",
+		"up": "0 1 0"
+	},
+	"general": {
+		"orthogonalprojection": {
+			"width": 3840,
+			"height": 2160
+		},
+		"clearcolor": "0 0 0"
+	},
+	"objects": [
+		{
+			"id": 10,
+			"name": "backdrop",
+			"image": "models/dg_backdrop.json",
+			"origin": "1920 1080 0",
+			"scale": "1 1 1",
+			"angles": "0 0 0",
+			"size": "3840 2160"
+		},
+		{
+			"id": 20,
+			"name": "veil 0",
+			"image": "models/dg_tile.json",
+			"origin": "1920 1080 0",
+			"scale": "1 1 1",
+			"angles": "0 0 0",
+			"size": "3840 2160",
+			"color": "1 0 0",
+			"alpha": 0.1
+		},
+		{
+			"id": 21,
+			"name": "veil 1",
+			"image": "models/dg_tile.json",
+			"origin": "1920 1080 0",
+			"scale": "1 1 1",
+			"angles": "0 0 0",
+			"size": "3840 2160",
+			"color": "0 1 0",
+			"alpha": 0.1
+		},
+		{
+			"id": 22,
+			"name": "veil 2",
+			"image": "models/dg_tile.json",
+			"origin": "1920 1080 0",
+			"scale": "1 1 1",
+			"angles": "0 0 0",
+			"size": "3840 2160",
+			"color": "0 0 1",
+			"alpha": 0.1
+		},
+		{
+			"id": 23,
+			"name": "veil 3",
+			"image": "models/dg_tile.json",
+			"origin": "1920 1080 0",
+			"scale": "1 1 1",
+			"angles": "0 0 0",
+			"size": "3840 2160",
+			"color": "1 1 0",
+			"alpha": 0.1
+		},
+		{
+			"id": 24,
+			"name": "veil 4",
+			"image": "models/dg_tile.json",
+			"origin": "1920 1080 0",
+			"scale": "1 1 1",
+			"angles": "0 0 0",
+			"size": "3840 2160",
+			"color": "0 1 1",
+			"alpha": 0.1
+		},
+		{
+			"id": 25,
+			"name": "veil 5",
+			"image": "models/dg_tile.json",
+			"origin": "1920 1080 0",
+			"scale": "1 1 1",
+			"angles": "0 0 0",
+			"size": "3840 2160",
+			"color": "1 0 1",
+			"alpha": 0.1
+		}
+	],
+	"version": 1
+}

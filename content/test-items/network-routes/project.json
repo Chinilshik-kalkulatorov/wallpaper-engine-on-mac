@@ -1,0 +1,28 @@
+{
+	"contentrating" : "Everyone",
+	"description" : "Driftglass test wallpaper: tries every way a page has to reach another host and reports what it saw.",
+	"file" : "index.html",
+	"general" :
+	{
+		"properties" :
+		{
+			"target" :
+			{
+				"order" : 0,
+				"text" : "Address to reach (http://host:port)",
+				"type" : "textinput",
+				"value" : "http://127.0.0.1:9"
+			},
+			"navigate" :
+			{
+				"order" : 1,
+				"text" : "Also try to navigate the page away",
+				"type" : "bool",
+				"value" : true
+			}
+		}
+	},
+	"title" : "Driftglass network routes",
+	"type" : "web",
+	"visibility" : "private"
+}

@@ -1,0 +1,2 @@
+{ "passes": [ { "shader": "wm_mote", "blending": "normal", "cullmode": "nocull", "depthtest": "disabled", "depthwrite": "disabled",
+	"usershadervalues": { "motecolor": "colora", "motecolor2": "colorb" } } ] }

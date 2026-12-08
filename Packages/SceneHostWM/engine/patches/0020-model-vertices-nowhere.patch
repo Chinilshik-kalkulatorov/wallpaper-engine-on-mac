@@ -1,0 +1,51 @@
+Driftglass patch 0020: a model whose vertices are nowhere is not built.
+
+A vertex position that is not a finite number (NaN, infinite) is nowhere, and no triangle it
+belongs to reaches the picture. The model reader takes the bytes as they are (it refuses a
+matrix that is not finite, not a position), so a model object made of such vertices counted
+as built, with no issue, and drew nothing.
+
+With this patch a model object none of whose vertex positions is a finite number is not
+built ("none of its N vertex position(s) is a finite number"), and one that has some such
+vertices is drawn as far as it goes and marked as drawn with a gap (patch 0018), with the
+count in the line before. A puppet of an image layer is not touched. Positions that are
+finite and absurd (1e30), and a file whose layout word was changed so that other numbers are
+read as positions, are still drawn as they read: nothing in the file says they are wrong.
+
+Found by the review of increment 5 with damaged model files of its own (no stock file has
+such a vertex). Not from upstream. Licence: GPL-3.0-only.
+
+diff --git a/Renderer/Engine/src/Scene/Parse/WPSceneParser.cpp b/Renderer/Engine/src/Scene/Parse/WPSceneParser.cpp
+index 5cace43..d143871 100644
+--- a/Renderer/Engine/src/Scene/Parse/WPSceneParser.cpp
++++ b/Renderer/Engine/src/Scene/Parse/WPSceneParser.cpp
+@@ -4819,6 +4819,29 @@ bool LoadModelEntry(ParseContext& context, std::size_t at, const nlohmann::json&
+         LOG_ERROR("model '%s' cannot be read or has no vertices", model.model.c_str());
+         return false;
+     }
++    // Driftglass patch 0020: a vertex whose position is not a finite number (NaN, infinite) is
++    // nowhere, and no triangle it belongs to can be drawn. A model that has only such vertices
++    // draws nothing: it is not built, rather than built and invisible. One that has some is
++    // drawn as far as it goes and counts as drawn with a gap.
++    std::size_t model_vertices = 0, model_vertices_nowhere = 0;
++    for (const auto& source : mdl.meshes) {
++        for (const auto& position : source.positions) {
++            ++model_vertices;
++            if (! std::isfinite(position[0]) || ! std::isfinite(position[1]) || ! std::isfinite(position[2]))
++                ++model_vertices_nowhere;
++        }
++    }
++    if (model_vertices_nowhere == model_vertices) {
++        LOG_ERROR("model '%s': none of its %zu vertex position(s) is a finite number, nothing of it can be drawn",
++                  model.model.c_str(), model_vertices);
++        return false;
++    }
++    if (model_vertices_nowhere != 0) {
++        LOG_ERROR("model '%s': %zu of its %zu vertex positions are not finite numbers; the triangles "
++                  "they belong to cannot be drawn",
++                  model.model.c_str(), model_vertices_nowhere, model_vertices);
++        NoteObjectGap();
++    }
+     if (auto* images = dynamic_cast<RuntimeImageSource*>(scene.imageParser.get()))
+         RegisterPuppetMorphImages(mdl, *images, model.model, false);
+ 

@@ -1,0 +1,1 @@
+{ "passes": [ { "shader": "wm_sky", "blending": "normal", "cullmode": "nocull", "depthtest": "disabled", "depthwrite": "disabled" } ] }

@@ -1,0 +1,294 @@
+diff --git a/Renderer/Engine/src/Platform/Apple/DriftglassReport.h b/Renderer/Engine/src/Platform/Apple/DriftglassReport.h
+new file mode 100644
+index 0000000..ab576e3
+--- /dev/null
++++ b/Renderer/Engine/src/Platform/Apple/DriftglassReport.h
+@@ -0,0 +1,67 @@
++#pragma once
++
++/*
++ * Driftglass patch 0003 (not upstream): what a host needs to know about a load and about the
++ * scene clock, as values instead of log text.
++ *
++ * Process-wide, like the other owe_set_* switches and like DriftglassOutput.h: one scene per host
++ * process is the intended use. Every callback may be replaced or cleared (NULL) at any time; a
++ * call that is already running finishes with the callback it started with.
++ */
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++enum {
++    /* The scene file was parsed and the scene handed to the render thread. Whether it can be
++       drawn is known later: the first-frame callback, or owe_scene_wallpaper_backend_failure. */
++    OWE_DG_LOAD_PARSED = 1,
++    /* Nothing was loaded; `reason` says why. The unpatched engine only logs this. */
++    OWE_DG_LOAD_REFUSED = 2
++};
++
++typedef struct owe_dg_load_report {
++    uint64_t    serial;           /* counts the load attempts of this process, from 1 */
++    int32_t     outcome;          /* OWE_DG_LOAD_PARSED or OWE_DG_LOAD_REFUSED */
++    int32_t     canvas_width;     /* the authored size (general.orthogonalprojection), PARSED only */
++    int32_t     canvas_height;
++    int32_t     drawable_objects; /* image, model, text and particle entries the parser set out to build */
++    int32_t     drawable_built;   /* how many of those it built */
++    int32_t     objects_failed;   /* entries of any kind (sounds, lights and cameras too) not built */
++    int32_t     entries_ignored;  /* object entries whose kind key holds nothing usable ("image": 123) */
++    const char* reason;           /* REFUSED: the engine's own explanation. Valid during the call only */
++} owe_dg_load_report;
++
++/* Called on the engine's control thread once for every load attempt, when the attempt ends. */
++typedef void (*owe_dg_load_report_callback)(void* user_data, const owe_dg_load_report* report);
++void owe_dg_set_load_report_callback(owe_dg_load_report_callback callback, void* user_data);
++
++/*
++ * Called on the render thread each time a property preview document (the string property
++ * owe_property_project_property_preview_json) has been taken. `applied` is false when the loaded
++ * scene has nothing that could apply it (no scene, or a scene without a script runtime).
++ * `deferred` names the properties the scene reads only while it loads and that the document asked
++ * to change: their new value shows after the next load. The strings are valid during the call only.
++ */
++typedef void (*owe_dg_property_preview_callback)(void* user_data, bool applied,
++                                                 const char* const* deferred, size_t deferred_count);
++void owe_dg_set_property_preview_callback(owe_dg_property_preview_callback callback, void* user_data);
++
++/*
++ * The scene clock (the value shaders read as g_Time) of the frame the render thread drew last or
++ * is drawing now. Inside the `acquire` callback of DriftglassOutput.h it is the clock of the
++ * frame that will be composed into the surface.
++ */
++double owe_dg_scene_clock(void);
++
++/* Where the clock of every scene loaded from now on starts, in seconds. 0 by default. */
++void owe_dg_set_scene_start_time(double seconds);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/Renderer/Engine/src/Scene/Parse/WPSceneParser.cpp b/Renderer/Engine/src/Scene/Parse/WPSceneParser.cpp
+index ebbeb1b..de456e9 100644
+--- a/Renderer/Engine/src/Scene/Parse/WPSceneParser.cpp
++++ b/Renderer/Engine/src/Scene/Parse/WPSceneParser.cpp
+@@ -7719,6 +7719,8 @@ void BuildLayers(ParseContext& context, const wpscene::WPSceneGeneral& general,
+     for (std::size_t at = 0; at < objects.size(); ++at) {
+         const auto& plan  = plans[at];
+         const auto& entry = objects[at];
++        // Driftglass patch 0003: an entry whose kind key holds nothing usable is counted.
++        if (plan.kind == EntryKind::Ignored && entry.is_object()) ++context.scene->dg_entries_ignored;
+         if (plan.admission == Admission::Skip) continue;
+         std::string authored_name = plan.key;
+         if (const auto name = entry.find("name"); name != entry.end() && name->is_string()) {
+@@ -7733,6 +7735,10 @@ void BuildLayers(ParseContext& context, const wpscene::WPSceneGeneral& general,
+             if (plan.kind == EntryKind::Shape) LoadShapeEntry(context, layer, entry, plan);
+         }
+         if (plain) continue;
++        // Driftglass patch 0003: the entries that are meant to put pixels on the screen.
++        const bool dg_drawable = plan.kind == EntryKind::Image || plan.kind == EntryKind::Model ||
++                                 plan.kind == EntryKind::Text || plan.kind == EntryKind::Particle;
++        if (dg_drawable) ++context.scene->dg_drawable_objects;
+         bool built = true;
+         switch (plan.kind) {
+         case EntryKind::Sound: {
+@@ -7755,6 +7761,9 @@ void BuildLayers(ParseContext& context, const wpscene::WPSceneGeneral& general,
+         }
+         if (! built) {
+             LOG_ERROR("object %d (%s) could not be built", plan.id, plan.key.c_str());
++            ++context.scene->dg_objects_failed; // Driftglass patch 0003
++        } else if (dg_drawable) {
++            ++context.scene->dg_drawable_built; // Driftglass patch 0003
+         }
+     }
+ }
+diff --git a/Renderer/Engine/src/Scene/SceneWallpaper.cpp b/Renderer/Engine/src/Scene/SceneWallpaper.cpp
+index 30691f9..d867748 100644
+--- a/Renderer/Engine/src/Scene/SceneWallpaper.cpp
++++ b/Renderer/Engine/src/Scene/SceneWallpaper.cpp
+@@ -48,6 +48,8 @@
+ #include "RenderCommon/SceneToRenderGraph.hpp"
+ #include "RenderCommon/StaticSubgraphCache.hpp"
+ #include "Runtime/VirtualAssetRegistry.hpp"
++// Driftglass patch 0003: load report, preview report and scene clock for the host.
++#include "Platform/Apple/DriftglassReport.h"
+ #include <algorithm>
+ #include <array>
+ #include <atomic>
+@@ -72,6 +74,46 @@
+ 
+ using namespace wallpaper;
+ 
++// ---- Driftglass patch 0003: state behind Platform/Apple/DriftglassReport.h --------------------
++namespace
++{
++struct DgReportHooks {
++    owe_dg_load_report_callback      load { nullptr };
++    void*                            load_user { nullptr };
++    owe_dg_property_preview_callback preview { nullptr };
++    void*                            preview_user { nullptr };
++};
++std::mutex            g_dg_report_lock;
++DgReportHooks         g_dg_report_hooks;
++std::atomic<uint64_t> g_dg_load_serial { 0 };
++std::atomic<double>   g_dg_scene_clock { 0.0 };
++std::atomic<double>   g_dg_scene_start_time { 0.0 };
++
++DgReportHooks DgCurrentReportHooks() {
++    const std::lock_guard guard { g_dg_report_lock };
++    return g_dg_report_hooks;
++}
++
++/// One load attempt ended. `scene` is the parsed scene, or null when nothing was loaded.
++void DgReportLoad(const std::string& reason, const Scene* scene) {
++    const DgReportHooks hooks = DgCurrentReportHooks();
++    owe_dg_load_report  report {};
++    report.serial  = g_dg_load_serial.fetch_add(1) + 1;
++    report.outcome = scene != nullptr ? OWE_DG_LOAD_PARSED : OWE_DG_LOAD_REFUSED;
++    report.reason  = reason.c_str();
++    if (scene != nullptr) {
++        report.canvas_width     = scene->ortho[0];
++        report.canvas_height    = scene->ortho[1];
++        report.drawable_objects = scene->dg_drawable_objects;
++        report.drawable_built   = scene->dg_drawable_built;
++        report.objects_failed   = scene->dg_objects_failed;
++        report.entries_ignored  = scene->dg_entries_ignored;
++    }
++    if (hooks.load != nullptr) hooks.load(hooks.load_user, &report);
++}
++} // namespace
++// ---- end of the Driftglass patch block ----------------------------------------------------------
++
+ #define CASE_CMD(cmd) \
+     case CMD::CMD_##cmd: handle_##cmd(msg); break;
+ #define MHANDLER_CMD(cmd) void handle_##cmd(const std::shared_ptr<looper::Message>& msg)
+@@ -1085,6 +1127,8 @@ private:
+         // Follows the ceiling and the display, which change between frames on other threads.
+         m_render->SetPresentHold(frame_timer.PresentHold());
+         bool presented = false;
++        // Driftglass patch 0003: the clock of the frame about to be drawn, for the host.
++        g_dg_scene_clock.store(scene.elapsingTime, std::memory_order_relaxed);
+         if (! m_render->drawFrame(scene, &presented)) {
+             reportFailure(SceneFailureStage::Frame, m_render->lastError());
+             failFrame(true);
+@@ -1432,8 +1476,19 @@ private:
+             m_property_preview.reset();
+         }
+         if (! document.has_value()) return;
+-        if (m_scene == nullptr || m_scene->runtime == nullptr) return;
++        // Driftglass patch 0003: the host is told what became of the document.
++        const DgReportHooks dg_hooks = DgCurrentReportHooks();
++        if (m_scene == nullptr || m_scene->runtime == nullptr) {
++            if (dg_hooks.preview != nullptr) dg_hooks.preview(dg_hooks.preview_user, false, nullptr, 0);
++            return;
++        }
+         const auto preview = m_scene->runtime->PreviewProjectPropertyOverride(*document);
++        if (dg_hooks.preview != nullptr) {
++            std::vector<const char*> dg_names;
++            dg_names.reserve(preview.deferred.size());
++            for (const auto& name : preview.deferred) dg_names.push_back(name.c_str());
++            dg_hooks.preview(dg_hooks.preview_user, true, dg_names.data(), dg_names.size());
++        }
+         // Said when the set of properties the scene could not apply changes, not
+         // on every edit: a drag sends many documents that all defer the same few.
+         if (preview.deferred != m_logged_deferred_properties) {
+@@ -2348,6 +2403,7 @@ void MainHandler::loadScene() {
+     std::string           error;
+     if (! ResolveSceneSourcePaths(m_source, &resolved, &error)) {
+         LOG_ERROR("scene not loaded, the source cannot be resolved: %s", error.c_str());
++        DgReportLoad("the source cannot be resolved: " + error, nullptr); // Driftglass patch 0003
+         return;
+     }
+     if (resolved.kind != SceneSourceResolutionKind::Scene) {
+@@ -2359,6 +2415,7 @@ void MainHandler::loadScene() {
+     auto vfs = std::make_unique<fs::VFS>();
+     if (! MountSceneFileSpace(*vfs, m_assets, resolved.scene_source, m_cache_path, &error)) {
+         LOG_ERROR("scene not loaded, %s", error.c_str());
++        DgReportLoad(error, nullptr); // Driftglass patch 0003
+         return;
+     }
+     const std::string scene_text =
+@@ -2366,6 +2423,8 @@ void MainHandler::loadScene() {
+     if (scene_text.empty()) {
+         LOG_ERROR("scene not loaded, the scene file is missing or empty: %s",
+                   resolved.scene_source.pkg_entry.c_str());
++        DgReportLoad("the scene file is missing or empty: " + resolved.scene_source.pkg_entry,
++                     nullptr); // Driftglass patch 0003
+         return;
+     }
+ 
+@@ -2373,6 +2432,7 @@ void MainHandler::loadScene() {
+     ProjectProperties merged;
+     if (! ReadSceneProperties(m_source, m_override_json, &authored, &merged, &error)) {
+         LOG_ERROR("scene not loaded, %s", error.c_str());
++        DgReportLoad(error, nullptr); // Driftglass patch 0003
+         return;
+     }
+ 
+@@ -2395,8 +2455,12 @@ void MainHandler::loadScene() {
+     auto          scene = parser.Parse(request, scene_text, *vfs, *m_sound_manager);
+     if (scene == nullptr) {
+         LOG_ERROR("scene not loaded, the parse produced no scene: %s", m_source.c_str());
++        DgReportLoad("the parse produced no scene: " + m_source, nullptr); // Driftglass patch 0003
+         return;
+     }
++    // Driftglass patch 0003: the clock starts where the host says, and the host hears what was built.
++    scene->elapsingTime = g_dg_scene_start_time.load(std::memory_order_relaxed);
++    DgReportLoad(std::string(), scene.get());
+     scene->project_path = m_source;
+     setQualityInForce(*scene);
+     if (scene->runtime != nullptr) {
+@@ -2415,6 +2479,8 @@ void MainHandler::loadScene() {
+ 
+ bool MainHandler::loadNonSceneProject(const ProjectManifest& manifest) {
+     LOG_ERROR("scene not loaded, the project is not a scene (%s)", ToString(manifest.type));
++    DgReportLoad(std::string("the project is not a scene (") + ToString(manifest.type) + ")",
++                 nullptr); // Driftglass patch 0003
+     return false;
+ }
+ 
+@@ -2555,3 +2621,24 @@ MainHandler::MainHandler()
+     // and unmuted, so running is only the state a mount will see.
+     m_sound_manager->Play();
+ }
++
++// ---- Driftglass patch 0003: the entry points declared in Platform/Apple/DriftglassReport.h ------
++extern "C" void owe_dg_set_load_report_callback(owe_dg_load_report_callback callback, void* user_data) {
++    const std::lock_guard guard { g_dg_report_lock };
++    g_dg_report_hooks.load      = callback;
++    g_dg_report_hooks.load_user = user_data;
++}
++
++extern "C" void owe_dg_set_property_preview_callback(owe_dg_property_preview_callback callback,
++                                                     void* user_data) {
++    const std::lock_guard guard { g_dg_report_lock };
++    g_dg_report_hooks.preview      = callback;
++    g_dg_report_hooks.preview_user = user_data;
++}
++
++extern "C" double owe_dg_scene_clock(void) { return g_dg_scene_clock.load(std::memory_order_relaxed); }
++
++extern "C" void owe_dg_set_scene_start_time(double seconds) {
++    g_dg_scene_start_time.store(std::isfinite(seconds) && seconds > 0.0 ? seconds : 0.0,
++                                std::memory_order_relaxed);
++}
+diff --git a/Renderer/Engine/src/Scene/include/Scene/Scene.h b/Renderer/Engine/src/Scene/include/Scene/Scene.h
+index a7ffc70..3ee6429 100644
+--- a/Renderer/Engine/src/Scene/include/Scene/Scene.h
++++ b/Renderer/Engine/src/Scene/include/Scene/Scene.h
+@@ -158,6 +158,12 @@ public:
+     /// the host a first frame exists -- would never happen, leaving the host
+     /// waiting out its startup deadline on a wallpaper that is drawing fine.
+     bool                 first_frame_ok { false };
++    /// Driftglass patch 0003: what the parser set out to build and what it built, for the
++    /// host's load report (Platform/Apple/DriftglassReport.h). Written by the parser only.
++    int32_t              dg_drawable_objects { 0 };
++    int32_t              dg_drawable_built { 0 };
++    int32_t              dg_objects_failed { 0 };
++    int32_t              dg_entries_ignored { 0 };
+     bool                 accepts_pointer_input { true };
+     /// Window-normalized pointer: 0..1 across the presented window, y down.
+     std::array<float, 2> pointerPosition { 0.5f, 0.5f };

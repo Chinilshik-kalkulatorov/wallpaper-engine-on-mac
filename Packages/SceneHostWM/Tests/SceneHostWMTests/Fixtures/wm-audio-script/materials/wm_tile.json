@@ -1,0 +1,1 @@
+{ "passes": [ { "shader": "wm_tile", "blending": "translucent", "cullmode": "nocull", "depthtest": "disabled", "depthwrite": "disabled" } ] }

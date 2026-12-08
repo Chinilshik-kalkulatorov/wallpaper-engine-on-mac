@@ -1,0 +1,160 @@
+Driftglass patch 0018: an object that is drawn with a gap is counted and named.
+
+The load report of patch 0003 knows two states of an object: built, or not built. The parser
+has a third: it leaves a part of an object out, logs a line and goes on calling the object
+built. A mesh of a model whose material cannot be loaded draws nothing; a texture slot whose
+render target or layer picture cannot be resolved stays unbound; a puppet that cannot be used
+is drawn as a flat picture. A host that reads the numbers saw "3 of 3 built, no issue".
+
+With this patch each of those places marks the object being built (`NoteObjectGap`), the
+object list's loop logs "object <id> (<name>) is drawn without <n> part(s) of it" after the
+lines that say what is missing, and `owe_dg_load_report` gains `objects_incomplete`. A model
+none of whose meshes has a loadable material is not built at all, instead of built and
+invisible. Nothing changes for a scene the parser builds completely.
+
+Not from upstream. Licence: GPL-3.0-only.
+
+diff --git a/Renderer/Engine/src/Platform/Apple/DriftglassReport.h b/Renderer/Engine/src/Platform/Apple/DriftglassReport.h
+index bbff67a..5546356 100644
+--- a/Renderer/Engine/src/Platform/Apple/DriftglassReport.h
++++ b/Renderer/Engine/src/Platform/Apple/DriftglassReport.h
+@@ -34,6 +34,10 @@ typedef struct owe_dg_load_report {
+     int32_t     drawable_built;   /* how many of those it built */
+     int32_t     objects_failed;   /* entries of any kind (sounds, lights and cameras too) not built */
+     int32_t     entries_ignored;  /* object entries whose kind key holds nothing usable ("image": 123) */
++    /* Driftglass patch 0018: drawable objects that count as built although a part of them was
++       left out (a mesh whose material cannot be loaded, a texture slot left unbound). Each is
++       followed in the log by "object <id> (<name>) is drawn without <n> part(s) of it". */
++    int32_t     objects_incomplete;
+     const char* reason;           /* REFUSED: the engine's own explanation. Valid during the call only */
+ } owe_dg_load_report;
+ 
+diff --git a/Renderer/Engine/src/Scene/Parse/WPSceneParser.cpp b/Renderer/Engine/src/Scene/Parse/WPSceneParser.cpp
+index 5a0fa7a..5cace43 100644
+--- a/Renderer/Engine/src/Scene/Parse/WPSceneParser.cpp
++++ b/Renderer/Engine/src/Scene/Parse/WPSceneParser.cpp
+@@ -142,6 +142,11 @@ thread_local std::vector<std::string> g_shader_failures;
+ /// it: id -1 and no name between objects.
+ thread_local int32_t     g_parse_object_id { -1 };
+ thread_local std::string g_parse_object_name;
++// Driftglass patch 0018: how many parts of the object being built the parser had to leave out
++// while it still calls the object built (a mesh whose material cannot be loaded, a texture
++// slot left unbound). The object is then drawn with a gap, and the load report says so.
++thread_local int32_t     g_parse_object_gaps { 0 };
++void NoteObjectGap() { ++g_parse_object_gaps; }
+ /// The files this parse asked for that the scene does not have (`Scene::missing_files`).
+ thread_local std::vector<SceneMissingFile> g_missing_files;
+ constexpr std::size_t kMissingFileLimit = 64;
+@@ -173,6 +178,7 @@ struct ParseObjectScope {
+     ParseObjectScope(int32_t id, std::string name) {
+         g_parse_object_id   = id;
+         g_parse_object_name = std::move(name);
++        g_parse_object_gaps = 0;
+     }
+     ~ParseObjectScope() {
+         g_parse_object_id = -1;
+@@ -1629,6 +1635,7 @@ ClassifiedTexture ClassifyTexture(ParseContext& context, const std::string& auth
+         authored, g_parse_layer_index != nullptr ? *g_parse_layer_index : kNoLayers, context.vfs);
+     if (! resolution.error.empty()) {
+         LOG_ERROR("texture '%s' cannot be resolved: %s", authored.c_str(), resolution.error.c_str());
++        NoteObjectGap(); // Driftglass patch 0018
+         return result;
+     }
+     if (resolution.is_layer) {
+@@ -1658,6 +1665,7 @@ ClassifiedTexture ClassifyTexture(ParseContext& context, const std::string& auth
+         if (authored == kShadowAtlas) return result; // optional while no light/caster is active
+         LOG_ERROR("render target '%s' is not registered, leaving the texture slot unbound",
+                   authored.c_str());
++        NoteObjectGap(); // Driftglass patch 0018
+         return result;
+     }
+     result.name      = authored;
+@@ -3900,6 +3908,7 @@ void AddTextureChannelPainters(ParseContext& context, const wpscene::WPImageObje
+         LoadedMaterial loaded;
+         if (! LoadMaterial(context, authored, material, loaded)) {
+             LOG_ERROR("texture channel material '%s' cannot be loaded", source.mat_json_file.c_str());
++            NoteObjectGap(); // Driftglass patch 0018
+             continue;
+         }
+         SetLayerTint(context, material, image, false);
+@@ -4162,7 +4171,10 @@ bool LoadImageEntry(ParseContext& context, std::size_t at, const nlohmann::json&
+                     ((mdl.puppet != nullptr && ! mdl.puppet->bones.empty()) ||
+                      std::any_of(mdl.meshes.begin(), mdl.meshes.end(),
+                                  [](const WPMdl::Mesh& mesh) { return ! mesh.positions.empty(); }));
+-        if (! puppet_ok) LOG_ERROR("layer %d: the puppet '%s' cannot be used", image.id, image.puppet.c_str());
++        if (! puppet_ok) {
++            LOG_ERROR("layer %d: the puppet '%s' cannot be used", image.id, image.puppet.c_str());
++            NoteObjectGap(); // Driftglass patch 0018
++        }
+     }
+     const bool puppet_bones  = puppet_ok && mdl.puppet != nullptr && ! mdl.puppet->bones.empty();
+     if (puppet_bones) {
+@@ -4838,6 +4850,7 @@ bool LoadModelEntry(ParseContext& context, std::size_t at, const nlohmann::json&
+         if (! slot.ok) {
+             LOG_ERROR("model '%s': the material '%s' cannot be loaded", model.model.c_str(),
+                       material_file.c_str());
++            NoteObjectGap(); // Driftglass patch 0018: this mesh of the model is not drawn
+             mesh->AddMaterial(SceneMaterial {});
+             const std::size_t index = slots.size();
+             if (index < mesh->Submeshes().size()) {
+@@ -4847,6 +4860,13 @@ bool LoadModelEntry(ParseContext& context, std::size_t at, const nlohmann::json&
+         }
+         slots.push_back(std::move(slot));
+     }
++    // Driftglass patch 0018: a model none of whose meshes has a material draws nothing at all.
++    // It is not built, rather than built and invisible.
++    if (std::none_of(slots.begin(), slots.end(), [](const Slot& slot) { return slot.ok; })) {
++        LOG_ERROR("model '%s': none of its %zu material(s) can be loaded, nothing of it can be drawn",
++                  model.model.c_str(), slots.size());
++        return false;
++    }
+     // Shadow casters (Appendix C item 6): one extra material slot per drawn submesh, which no
+     // submesh draws in the scene; the graph draws them depth-only into the shadow atlas.
+     std::vector<uint32_t> caster_slots;
+@@ -4860,6 +4880,7 @@ bool LoadModelEntry(ParseContext& context, std::size_t at, const nlohmann::json&
+             LoadedMaterial caster_loaded;
+             if (! caster.has_value() || ! LoadMaterial(context, *caster, caster_material, caster_loaded)) {
+                 LOG_ERROR("model '%s': its shadow caster cannot be loaded", model.model.c_str());
++                NoteObjectGap(); // Driftglass patch 0018: the mesh casts no shadow
+                 continue;
+             }
+             mesh->AddMaterial(std::move(caster_material));
+@@ -7900,6 +7921,13 @@ void BuildLayers(ParseContext& context, const wpscene::WPSceneGeneral& general,
+             ++context.scene->dg_objects_failed; // Driftglass patch 0003
+         } else if (dg_drawable) {
+             ++context.scene->dg_drawable_built; // Driftglass patch 0003
++            // Driftglass patch 0018: built, but with something left out. The lines before this
++            // one say what; this one says whose it is, and the count goes into the load report.
++            if (g_parse_object_gaps > 0) {
++                LOG_ERROR("object %d (%s) is drawn without %d part(s) of it", plan.id, plan.key.c_str(),
++                          g_parse_object_gaps);
++                ++context.scene->dg_objects_incomplete;
++            }
+         }
+     }
+ }
+diff --git a/Renderer/Engine/src/Scene/SceneWallpaper.cpp b/Renderer/Engine/src/Scene/SceneWallpaper.cpp
+index 7289a24..ea1aa97 100644
+--- a/Renderer/Engine/src/Scene/SceneWallpaper.cpp
++++ b/Renderer/Engine/src/Scene/SceneWallpaper.cpp
+@@ -109,6 +109,7 @@ void DgReportLoad(const std::string& reason, const Scene* scene) {
+         report.drawable_built   = scene->dg_drawable_built;
+         report.objects_failed   = scene->dg_objects_failed;
+         report.entries_ignored  = scene->dg_entries_ignored;
++        report.objects_incomplete = scene->dg_objects_incomplete; // Driftglass patch 0018
+     }
+     if (hooks.load != nullptr) hooks.load(hooks.load_user, &report);
+ }
+diff --git a/Renderer/Engine/src/Scene/include/Scene/Scene.h b/Renderer/Engine/src/Scene/include/Scene/Scene.h
+index 3ee6429..3af14ef 100644
+--- a/Renderer/Engine/src/Scene/include/Scene/Scene.h
++++ b/Renderer/Engine/src/Scene/include/Scene/Scene.h
+@@ -164,6 +164,8 @@ public:
+     int32_t              dg_drawable_built { 0 };
+     int32_t              dg_objects_failed { 0 };
+     int32_t              dg_entries_ignored { 0 };
++    /// Driftglass patch 0018: drawable objects that count as built and are drawn with a gap.
++    int32_t              dg_objects_incomplete { 0 };
+     bool                 accepts_pointer_input { true };
+     /// Window-normalized pointer: 0..1 across the presented window, y down.
+     std::array<float, 2> pointerPosition { 0.5f, 0.5f };

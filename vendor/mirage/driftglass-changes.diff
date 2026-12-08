@@ -1,0 +1,2780 @@
+diff -ruN -x SystemAudioCapture.swift -x SpectrumAnalyzer.swift -x ResourceLocator.swift -x Mirage -x wetool _checkouts/mirage/Sources/MirageRender/ImageLayer.swift mirage/Sources/MirageRender/ImageLayer.swift
+--- _checkouts/mirage/Sources/MirageRender/ImageLayer.swift	2026-11-18 02:34:39
++++ mirage/Sources/MirageRender/ImageLayer.swift	2026-12-01 21:57:14
+@@ -71,6 +71,13 @@
+     public var constants: [String: ShaderValue] = [:]
+     /// Constants bound to user properties, re-evaluated each frame.
+     public var boundConstants: [(uniform: String, value: DynamicValue)] = []
++    /// Driftglass change (g): values that only the fragment stage takes, for a uniform both
++    /// stages declare under different material keys (`effects/foliagesway`: `g_Strength` is
++    /// "strength" in its vertex shader and "strengthuv" in its fragment shader). Wallpaper
++    /// Engine gives each stage its own constants; one shared value drew the fragment stage with
++    /// the vertex stage's 100 where 0.3 was meant.
++    public var fragmentConstants: [String: ShaderValue] = [:]
++    public var fragmentBoundConstants: [(uniform: String, value: DynamicValue)] = []
+ 
+     // Wiring, decided by the setup state machine.
+     public var destination: LayerSurface = .compositeA
+@@ -316,6 +323,28 @@
+ 
+     /// Vertices for a pass, given whether its final-pass redirect is active this frame.
+     public func vertices(for pass: CompiledPass, drawsToScene: Bool) -> [QuadVertex] {
++        let quad = placedVertices(for: pass, drawsToScene: drawsToScene)
++        guard placesInClipSpace(pass) else { return quad }
++        // Driftglass change (g): a `fullscreen` model's quad is handed over in clip space with an
++        // identity matrix. Wallpaper Engine's shaders for such models may write
++        // `gl_Position = vec4(a_Position, 1.0)` and ignore the matrix (the stock neon scene's
++        // sky); a shader that multiplies by the matrix lands on the very same positions.
++        let m = placementMatrix(for: pass, drawsToScene: drawsToScene)
++        return quad.map { vertex in
++            let p = m * SIMD4<Float>(vertex.x, vertex.y, vertex.z, 1)
++            let w = p.w != 0 && p.w.isFinite ? p.w : 1
++            return QuadVertex(p.x / w, p.y / w, p.z / w, vertex.u, vertex.v)
++        }
++    }
++
++    /// Whether this pass of a fullscreen model gets clip-space vertices and an identity matrix
++    /// (Driftglass change (g)). A passthrough model's first pass already has them; a puppet
++    /// keeps its own matrix.
++    private func placesInClipSpace(_ pass: CompiledPass) -> Bool {
++        isFullscreen && !isPassthrough && !drawsPuppet(pass)
++    }
++
++    private func placedVertices(for pass: CompiledPass, drawsToScene: Bool) -> [QuadVertex] {
+         if drawsToScene {
+             // The final pass keeps whichever texcoords are current: the copy set only
+             // when it is also the first pass.
+@@ -340,6 +369,23 @@
+     }
+ 
+     public func matrix(for pass: CompiledPass, drawsToScene: Bool) -> simd_float4x4 {
++        if placesInClipSpace(pass) { return matrix_identity_float4x4 }
++        return placementMatrix(for: pass, drawsToScene: drawsToScene)
++    }
++
++    /// The value of `g_ModelMatrix` (and `g_EffectModelMatrix`) for a pass. Image passes have an
++    /// identity view-projection, so a shader that positions through
++    /// `g_ModelMatrix * g_ViewProjectionMatrix` (the LIGHTING variants) must find its whole
++    /// placement here. Driftglass change (g): a pass whose quad is already in clip space gets the
++    /// identity, as its MVP does; the copy matrix would place those vertices a second time and
++    /// shrink the model to a point.
++    public func modelMatrix(for pass: CompiledPass, drawsToScene: Bool) -> simd_float4x4 {
++        if placesInClipSpace(pass) { return matrix_identity_float4x4 }
++        if drawsPuppet(pass) { return puppetMatrix }
++        return SceneGeometry.copyMatrix(size: size)
++    }
++
++    private func placementMatrix(for pass: CompiledPass, drawsToScene: Bool) -> simd_float4x4 {
+         if drawsPuppet(pass) { return puppetMatrix }
+         if drawsToScene { return screenMatrix }
+         if pass.isFirst { return copyMatrix }
+diff -ruN -x SystemAudioCapture.swift -x SpectrumAnalyzer.swift -x ResourceLocator.swift -x Mirage -x wetool _checkouts/mirage/Sources/MirageRender/LoadReport.swift mirage/Sources/MirageRender/LoadReport.swift
+--- _checkouts/mirage/Sources/MirageRender/LoadReport.swift	1970-01-01 06:00:00
++++ mirage/Sources/MirageRender/LoadReport.swift	2026-11-29 21:53:18
+@@ -0,0 +1,97 @@
++// Driftglass local addition (not part of upstream mirage). See ../../PROVENANCE.md, change (b).
++import Foundation
++
++/// What a scene load really produced. Upstream reports problems only as free text in
++/// `SceneRenderer.diagnostics` and still presents a picture of the clear colour; a scene host needs
++/// to tell "loaded", "loaded with parts missing" and "produced nothing" apart.
++public struct SceneLoadReport {
++    public enum Kind: String, CaseIterable {
++        case model, material, shader, texture, effect, particle, puppet, text, target, script, pipeline, other
++    }
++
++    /// One thing that is missing or failed.
++    public struct Issue: Equatable {
++        public let kind: Kind
++        /// The scene object it belongs to, when known.
++        public let objectID: Int?
++        public let message: String
++
++        public init(kind: Kind, objectID: Int?, message: String) {
++            self.kind = kind
++            self.objectID = objectID
++            self.message = message
++        }
++    }
++
++    /// Objects of the scene that are meant to draw: images, texts and particle systems.
++    public let drawableObjects: Int
++    /// Layers that were built and hold at least one compiled pass. The engine's own bloom layer
++    /// is not counted.
++    public let layersBuilt: Int
++    /// Compiled passes over all built layers.
++    public let passesCompiled: Int
++    public let issues: [Issue]
++    /// Diagnostics that are information, not failures.
++    public let notes: [String]
++
++    public init(drawableObjects: Int, layersBuilt: Int, passesCompiled: Int, issues: [Issue], notes: [String]) {
++        self.drawableObjects = drawableObjects
++        self.layersBuilt = layersBuilt
++        self.passesCompiled = passesCompiled
++        self.issues = issues
++        self.notes = notes
++    }
++
++    /// True when no layer can draw: the picture would be the clear colour only.
++    public var producedNothing: Bool { layersBuilt == 0 || passesCompiled == 0 }
++
++    /// Sorts one line of `SceneRenderer.diagnostics` into an issue or a note.
++    ///
++    /// The lines are produced inside this package (SceneRenderer.swift, ImageLayer.swift,
++    /// ParticleLayer.swift), so the wording is known. A line that matches nothing is reported as an
++    /// issue of kind `other`: an unknown diagnostic is never hidden.
++    public static func classify(_ line: String) -> (issue: Issue?, note: String?) {
++        var message = Substring(line)
++        var objectID: Int?
++        var prefix = ""
++        if message.hasPrefix("["), let close = message.firstIndex(of: "]") {
++            let tag = message[message.index(after: message.startIndex)..<close]
++            objectID = Int(tag)
++            if objectID == nil { prefix = String(tag) + ": " }
++            message = message[message.index(after: close)...].drop { $0 == " " }
++        }
++        var text = String(message)
++        if text.hasPrefix("background ") { text.removeFirst("background ".count) }
++
++        let informational = ["built ", "rope trimmed", "user texture "]
++        if informational.contains(where: { text.hasPrefix($0) }) { return (nil, line) }
++
++        let table: [(String, Kind)] = [
++            ("model not found", .model),
++            ("font material not found", .text),
++            ("font background material not found", .text),
++            ("particle material not found", .particle),
++            ("effect material not found", .effect),
++            ("material not found", .material),
++            ("shader not found", .shader),
++            ("shader ", .shader),
++            ("texture unavailable", .texture),
++            ("texture not found", .texture),
++            ("texture could not be decoded", .texture),
++            ("model not drawn", .model),
++            ("effect not found", .effect),
++            ("skipping effect pass", .effect),
++            ("particle system", .particle),
++            ("child system not found", .particle),
++            ("unsupported particle", .particle),
++            ("puppet", .puppet),
++            ("could not allocate layer composites", .target),
++            ("render target not found", .target),
++            ("bloom:", .effect),
++            ("scripts:", .script),
++            ("pipeline", .pipeline),
++        ]
++        let kind = table.first(where: { text.hasPrefix($0.0) })?.1 ?? .other
++        return (Issue(kind: kind, objectID: objectID, message: prefix + String(message)), nil)
++    }
++}
+diff -ruN -x SystemAudioCapture.swift -x SpectrumAnalyzer.swift -x ResourceLocator.swift -x Mirage -x wetool _checkouts/mirage/Sources/MirageRender/ParticleLayer.swift mirage/Sources/MirageRender/ParticleLayer.swift
+--- _checkouts/mirage/Sources/MirageRender/ParticleLayer.swift	2026-11-18 02:34:39
++++ mirage/Sources/MirageRender/ParticleLayer.swift	2026-12-01 23:10:06
+@@ -100,6 +100,9 @@
+     private var random = FastRandom(seed: 0x9E37_79B9_7F4A_7C15)
+     private var spawnCounter: UInt64 = 0
+     private var controlPoints: [SIMD3<Float>]
++    /// Driftglass change (h): how many particles each sequence initializer has placed, by its
++    /// index in the initializer list.
++    private var sequenceCounters: [UInt64]
+     private var elapsed: Float = 0
+     private var hasStepped = false
+ 
+@@ -124,6 +127,7 @@
+         self.emitterTimers = Array(repeating: 0, count: system.emitters.count)
+         self.emitterFired = Array(repeating: false, count: system.emitters.count)
+         self.controlPoints = Array(repeating: .zero, count: 8)
++        self.sequenceCounters = Array(repeating: 0, count: system.initializers.count)
+         // A ribbon needs one quad per sub-segment rather than one per particle,
+         // and the index type bounds how many that can be.
+         var quadBudget = capacity
+@@ -235,7 +239,9 @@
+                                     transformedOrigin.y + parallax.y,
+                                     transformedOrigin.z)
+         let angles = object.angles.resolve(store).vec3 ?? .zero
+-        model = model * Mat.rotationZ(-angles.z)
++        // Driftglass change (l): the turn in the plane is the resolved one (a script's value,
++        // the parents' turns, a static child's own), as for the origin.
++        model = model * Mat.rotationZ(-transform.angle)
+         if angles.y != 0 || angles.x != 0 {
+             model = model * Mat.rotation(SIMD3(-angles.x, angles.y, 0))
+         }
+@@ -247,32 +253,91 @@
+         updateControlPoints(pointer: pointer, sceneWidth: sceneWidth, sceneHeight: sceneHeight)
+ 
+         // The first frame after load would otherwise emit a whole second of particles at once.
+-        guard hasStepped else { hasStepped = true; return }
++        guard hasStepped else {
++            hasStepped = true
++            prewarm(from: time)
++            return
++        }
+         let step = min(max(dt, 0), 0.1)
+         guard step > 0 else { return }
+ 
+-        emit(dt: step, time: time)
+-        advance(dt: step, time: time)
++        if emitsOnItsOwn { emit(dt: step, time: time + clockOffset) }
++        advance(dt: step, time: time + clockOffset)
+     }
+ 
++    /// Driftglass change (l): false for a child that only receives particles from its parent's
++    /// events (`spawnExternal`); its own emitters then do not run.
++    var emitsOnItsOwn = true
++
++    /// Driftglass change (l): seconds the system ran before the scene started (its prewarm).
++    private var clockOffset: Float = 0
++
++    /// Driftglass change (l): a system's `starttime` is how long it has already run when the
++    /// scene starts, so a slow emitter (light shafts born every few seconds and living for many)
++    /// is on screen from the first frame. It was read but never used, and such systems were
++    /// empty for their first seconds. The system runs that long here in fixed steps, before its
++    /// first frame; its own clock (emitter delay and duration, turbulence) runs that much ahead
++    /// of the scene's. What a parent did meanwhile does not reach its children. The start runs
++    /// at the system's own rate, without the instance's `rate`: drawn with hand-written systems,
++    /// the WallpaperMachine engine leaves 24 particles where the instance rate during the start
++    /// would leave 56 (rate 1, `rate` 5, start 10 s, 3 s in), and light shafts of a scene whose
++    /// instance asks for five times the rate came out far brighter than there.
++    private func prewarm(from time: Float) {
++        let span = system.startTime
++        guard span.isFinite, span > 0 else { return }
++        // Steps of a 30 fps frame, fewer for a long start or a large pool, so the work stays
++        // bounded (at most about six million particle steps).
++        let budget = max(30, 6_000_000 / max(1, particles.count))
++        let steps = max(1, min(Int((span * 30).rounded(.up)), budget, 18_000))
++        let step = span / Float(steps)
++        for index in 0..<steps {
++            let clock = time + step * Float(index + 1)
++            if emitsOnItsOwn { emit(dt: step, time: clock, instanceRate: 1) }
++            advance(dt: step, time: clock)
++        }
++        clockOffset = span
++        birthEvents.removeAll(keepingCapacity: true)
++        deathEvents.removeAll(keepingCapacity: true)
++    }
++
++    /// Driftglass change (l): every control point in this layer's own space, the space its
++    /// particles live in (`modelMatrix` places them). A point's offset is in scene units with y
++    /// up, so its y flips as the emitter's origin does; a world-space or cursor point is brought
++    /// from the scene through the inverse of the object's placement, scale and turn included.
++    /// Upstream kept a local offset unflipped and subtracted only the origin from a world point,
++    /// so a point dragged in the editor (`instanceoverride.controlpointN`) or set in world space
++    /// on a scaled or turned object was somewhere else.
+     private func updateControlPoints(pointer: SIMD2<Float>, sceneWidth: Float, sceneHeight: Float) {
++        let toLocal = simd_inverse(modelMatrix)
++        func local(fromScene p: SIMD3<Float>) -> SIMD3<Float> {
++            let render = SIMD4(p.x - sceneWidth / 2, sceneHeight / 2 - p.y, p.z, 1)
++            let l = toLocal * render
++            let result = SIMD3(l.x, l.y, l.z)
++            return result.x.isFinite && result.y.isFinite && result.z.isFinite ? result : .zero
++        }
++        var defined = Set<Int>()
+         for point in system.controlPoints {
+             let index = ((point.id % 8) + 8) % 8
++            defined.insert(index)
++            let offset = instance.controlPoints[index] ?? point.offset
+             if point.followsCursor {
+-                let cursor = SIMD3(pointer.x * sceneWidth - sceneWidth / 2,
+-                                   sceneHeight / 2 - pointer.y * sceneHeight, 0)
+-                controlPoints[index] = cursor + point.offset - transformedOrigin
++                let cursor = SIMD3(pointer.x * sceneWidth, (1 - pointer.y) * sceneHeight, 0)
++                controlPoints[index] = local(fromScene: cursor + offset)
+             } else if point.isWorldSpace {
+-                controlPoints[index] = point.offset - transformedOrigin
++                controlPoints[index] = local(fromScene: offset)
+             } else {
+-                controlPoints[index] = point.offset
++                controlPoints[index] = ParticleLayer.renderSpace(offset)
+             }
+         }
++        for (index, offset) in instance.controlPoints where !defined.contains(index) && (0..<8).contains(index) {
++            controlPoints[index] = ParticleLayer.renderSpace(offset)
++        }
+     }
+ 
+     // MARK: Emission
+ 
+-    private func emit(dt: Float, time: Float) {
++    private func emit(dt: Float, time: Float, instanceRate: Float? = nil) {
++        let rateScale = instanceRate ?? instance.rate
+         for (index, emitter) in system.emitters.enumerated() where index < emitterTimers.count {
+             if emitter.delay > 0 && time < emitter.delay { continue }
+             if emitter.duration > 0 && time > emitter.delay + emitter.duration { continue }
+@@ -283,7 +348,7 @@
+                 emitterFired[index] = true
+                 spawnCount = emitter.instantaneous
+             } else {
+-                emitterTimers[index] += dt * emitter.rate * instance.rate * audioFactor(for: emitter)
++                emitterTimers[index] += dt * emitter.rate * rateScale * audioFactor(for: emitter)
+                 // A rate of 1e38 is a legal number in the file; the accumulator
+                 // is capped at the pool size, which is all one frame can use.
+                 if !emitterTimers[index].isFinite { emitterTimers[index] = 0 }
+@@ -373,7 +438,7 @@
+             }
+         }
+ 
+-        for initializer in system.initializers { apply(initializer, to: &particle) }
++        for (index, initializer) in system.initializers.enumerated() { apply(initializer, index: index, to: &particle) }
+ 
+         // instanceoverride scales the finished particle.
+         particle.size *= instance.size
+@@ -393,8 +458,12 @@
+         return particle
+     }
+ 
+-    private func apply(_ initializer: WEParticleSystem.Initializer, to particle: inout Particle) {
++    private func apply(_ initializer: WEParticleSystem.Initializer, index: Int, to particle: inout Particle) {
+         switch initializer {
++        case .sequenceAroundControlPoint(let sequence):
++            placeAround(sequence, index: index, particle: &particle)
++        case .sequenceBetweenControlPoints(let sequence):
++            placeBetween(sequence, index: index, particle: &particle)
+         case .lifetime(let lo, let hi):
+             particle.lifetime = random.float(lo, hi)
+         case .size(let lo, let hi, let exponent):
+@@ -438,6 +507,41 @@
+         }
+     }
+ 
++    // MARK: Sequences (Driftglass change (h))
++
++    private func controlPoint(_ id: Int) -> SIMD3<Float> { controlPoints[((id % 8) + 8) % 8] }
++
++    private func nextSequenceIndex(_ index: Int) -> UInt64 {
++        guard index < sequenceCounters.count else { return 0 }
++        let n = sequenceCounters[index]
++        sequenceCounters[index] &+= 1
++        return n
++    }
++
++    /// Scene space is y up; this layer's space is y down (see `update`).
++    private static func renderSpace(_ v: SIMD3<Float>) -> SIMD3<Float> { SIMD3(v.x, -v.y, v.z) }
++
++    private func placeAround(_ sequence: WEParticleSystem.SequenceAround, index: Int, particle: inout Particle) {
++        guard let spot = WEParticleSystem.placeAround(sequence, position: particle.position,
++                                                     centre: controlPoint(sequence.controlPoint),
++                                                     axis: ParticleLayer.renderSpace(sequence.axis),
++                                                     sequenceIndex: nextSequenceIndex(index)) else { return }
++        particle.position = spot.position
++        let speed = random.vector(sequence.speedMin, sequence.speedMax)
++        particle.velocity += spot.tangent * speed.x + spot.radial * speed.y + spot.axis * speed.z
++    }
++
++    private func placeBetween(_ sequence: WEParticleSystem.SequenceBetween, index: Int, particle: inout Particle) {
++        guard let spot = WEParticleSystem.placeBetween(sequence, position: particle.position,
++                                                      start: controlPoint(sequence.controlPointStart),
++                                                      end: controlPoint(sequence.controlPointEnd),
++                                                      arcSide: sequence.arcDirection.map(ParticleLayer.renderSpace),
++                                                      sequenceIndex: nextSequenceIndex(index)) else { return }
++        particle.position = spot.position
++        if sequence.reducesVelocity { particle.velocity *= spot.envelope }
++        if sequence.reducesSize { particle.size *= spot.envelope }
++    }
++
+     // MARK: Simulation
+ 
+     private func advance(dt: Float, time: Float) {
+@@ -807,10 +911,15 @@
+         bag.set("g_ModelMatrixInverse", simd_inverse(modelMatrix))
+         bag.set("g_ViewProjectionMatrix", viewProjection)
+         bag.set("g_EyePosition", SIMD3<Float>(0, 0, 1000))
+-        bag.set("g_OrientationUp", SIMD3<Float>(0, 1, 0))
++        // Driftglass change (l): this layer's space is mirrored in y (see `update`), so the
++        // screen's up is -y here. With +y the billboards were drawn upside down and turned the
++        // other way (a sprite's top row at the bottom, a positive z rotation counter-clockwise),
++        // which shows on any texture that is not symmetric, light shafts most of all. The view's
++        // up flips with it, so the screen tangents of refracting particles stay as they were.
++        bag.set("g_OrientationUp", SIMD3<Float>(0, -1, 0))
+         bag.set("g_OrientationRight", SIMD3<Float>(1, 0, 0))
+         bag.set("g_OrientationForward", SIMD3<Float>(0, 0, 1))
+-        bag.set("g_ViewUp", SIMD3<Float>(0, 1, 0))
++        bag.set("g_ViewUp", SIMD3<Float>(0, -1, 0))
+         bag.set("g_ViewRight", SIMD3<Float>(1, 0, 0))
+         bag.set("g_ViewForward", SIMD3<Float>(0, 0, -1))
+         bag.set("g_Brightness", brightness)
+diff -ruN -x SystemAudioCapture.swift -x SpectrumAnalyzer.swift -x ResourceLocator.swift -x Mirage -x wetool _checkouts/mirage/Sources/MirageRender/SceneRenderer.swift mirage/Sources/MirageRender/SceneRenderer.swift
+--- _checkouts/mirage/Sources/MirageRender/SceneRenderer.swift	2026-11-18 02:34:39
++++ mirage/Sources/MirageRender/SceneRenderer.swift	2026-12-01 23:19:02
+@@ -3,6 +3,12 @@
+ import simd
+ import WEKit
+ 
++// Driftglass change (e): the MIRAGE_DEBUG pass log goes to standard error. Standard output of a
++// scene host carries the control protocol and must never receive anything else.
++private func passLog(_ text: String) {
++    FileHandle.standardError.write(Data((text + "\n").utf8))
++}
++
+ /// Renders a Wallpaper Engine *scene* wallpaper with Metal.
+ ///
+ /// The pipeline mirrors linux-wallpaperengine: every image object owns two
+@@ -610,12 +616,19 @@
+                     layer.note("child system not found: \(child.path)")
+                     continue
+                 }
++                // Driftglass change (l): the instance's overrides (rate, size, alpha, colour, ...)
++                // reach its children too, as the WallpaperMachine engine draws hand-written
++                // systems; a child ran at its file's own rate and size beside a slowed parent.
+                 let childObject = WESceneObject(json: .object([
+                     "id": .number(Double(object.id)),
+                     "name": .string(object.name + "/" + (child.path as NSString).lastPathComponent),
+                     "particle": childJSON,
++                    "instanceoverride": object.instanceOverride,
+                 ]))
+                 guard let childLayer = makeParticleLayer(object: childObject, depth: depth + 1) else { continue }
++                // Driftglass change (l): an event child gets its particles from the parent's
++                // births, deaths or live particles only; a static child emits by itself.
++                childLayer.emitsOnItsOwn = child.trigger == .independent
+                 particleLayerCount += 1
+                 layer.children.append((child, childLayer))
+             }
+@@ -699,10 +712,22 @@
+             return
+         }
+         guard SceneRenderer.puppetMeshEnabled else { return }
+-        // Pack the parsed vertex and scale its texture coordinates into the
+-        // padded texture the way the quad path scales its own. A mesh sampling
+-        // raw content coordinates out of a padded store reads the wrong region.
+-        let ratio = layer.contentRatio
++        guard let binding = puppetBinding(model, ratio: layer.contentRatio, cropOffset: cropOffset) else {
++            diagnostics.append("[\(object.id)] puppet buffers could not be created")
++            return
++        }
++        binding.vertexBuffer.label = "puppet.\(object.id).vertices"
++        binding.indexBuffer.label = "puppet.\(object.id).indices"
++        layer.puppet = binding
++    }
++
++    /// Pack the parsed vertex and scale its texture coordinates into the
++    /// padded texture the way the quad path scales its own. A mesh sampling
++    /// raw content coordinates out of a padded store reads the wrong region.
++    /// Driftglass change (n): a mesh that samples the end of an effect chain (a layer
++    /// composite, which holds the content alone) takes ratio 1.
++    private func puppetBinding(_ model: PuppetModel, ratio: SIMD2<Float>,
++                               cropOffset: SIMD2<Float>) -> ImageLayer.PuppetBinding? {
+         var vertexBytes = [UInt8]()
+         vertexBytes.reserveCapacity(model.vertices.count * 80)
+         for vertex in model.vertices {
+@@ -724,14 +749,11 @@
+               let indexBuffer = context.device.makeBuffer(bytes: model.indices,
+                                                           length: model.indices.count * 2,
+                                                           options: .storageModeShared) else {
+-            diagnostics.append("[\(object.id)] puppet buffers could not be created")
+-            return
++            return nil
+         }
+-        vertexBuffer.label = "puppet.\(object.id).vertices"
+-        indexBuffer.label = "puppet.\(object.id).indices"
+-        layer.puppet = ImageLayer.PuppetBinding(model: model, vertexBuffer: vertexBuffer,
+-                                                indexBuffer: indexBuffer, indexCount: model.indices.count,
+-                                                cropOffset: cropOffset)
++        return ImageLayer.PuppetBinding(model: model, vertexBuffer: vertexBuffer,
++                                        indexBuffer: indexBuffer, indexCount: model.indices.count,
++                                        cropOffset: cropOffset)
+     }
+ 
+     private func makeLayer(object: WESceneObject, model: WEModel, material: WEMaterial,
+@@ -744,7 +766,7 @@
+             // Wallpaper Engine takes the *lowest present* slot, which is normally 0 but is
+             // not forced to be, a material may leave slot 0 empty and start at 1.
+             var candidates: [String] = []
+-            if let name = first.userTextures.compactMap({ $0 }).first { candidates.append(name) }
++            if let name = first.userTextures.compactMap({ $0 }).compactMap({ resolvedUserTexture($0, object: object.id) }).first { candidates.append(name) }
+             if let name = first.textures.compactMap({ $0 }).first { candidates.append(name) }
+             for name in candidates where objectTexture == nil {
+                 // `_rt_*` names (e.g. composelayer's `_rt_FullFrameBuffer`) give the layer the
+@@ -761,7 +783,12 @@
+                     objectTexture = textures.texture(named: name)
+                     if objectTexture == nil {
+                         let isVideo = textures.isVideoTexture(named: name)
+-                        diagnostics.append("[\(object.id)] texture unavailable: \(name)\(isVideo ? " (video texture, not implemented yet)" : "")")
++                        if let reason = textures.failureReason(named: name) {
++                            // Driftglass change (j): the same words as the pass's slot, so it is named once.
++                            diagnostics.append("[\(object.id)] texture could not be decoded: \(name) (\(reason))")
++                        } else {
++                            diagnostics.append("[\(object.id)] texture unavailable: \(name)\(isVideo ? " (video texture, not implemented yet)" : "")")
++                        }
+                     }
+                 }
+             }
+@@ -772,8 +799,19 @@
+         // compose layer screen-sized despite the bogus `size` those objects carry
+         // (e.g. 1000x800 on a 5120x2160 scene). Preferring `size` renders such scenes blank.
+         var size = object.size?.resolve(store).vec2 ?? SIMD2(0, 0)
+-        if let texture = objectTexture {
++        if model.solidLayer, size.x > 0, size.y > 0 {
++            // Driftglass change (j): a solid layer is the size its object gives. Its texture (a
++            // material instance's `util/white`, or a user texture such as a custom background,
++            // stretched over the layer) does not size it; it drew as a 32 x 32 square.
++        } else if let texture = objectTexture {
+             size = SIMD2(texture.resolution.z, texture.resolution.w)
++            if texture.isRenderTarget, renderScale < 1 {
++                // Driftglass change (m): a render target (a compose layer's full frame buffer)
++                // has the size of the reduced target, in target pixels; the layer is measured in
++                // scene units. Taken as it was, a compose layer of a 3840 x 2160 scene drawn at
++                // 1280 x 720 covered a third of the screen, its effects a rectangle in the middle.
++                size = (size / renderScale).rounded(.toNearestOrAwayFromZero)
++            }
+         } else if model.solidLayer && size == SIMD2(0, 0) {
+             size = SIMD2(Float(visibleWidth), Float(visibleHeight))
+         } else if size.x == 0 || size.y == 0, let w = model.width, let h = model.height {
+@@ -915,10 +953,26 @@
+             } else if let base = material.passes.first {
+                 var combos = skinning
+                 for (key, value) in base.combos { combos[key.uppercased()] = value }
+-                specs.append(PassSpec(materialPass: base, override: nil, binds: [], target: nil,
++                // Driftglass change (n): the mesh draws what the effects made of the layer: its
++                // slot 0 is the pass input, the end of the chain. With the material's own texture
++                // there, the skinned copy covered every effect's work with the plain picture.
++                var chained = base.raw
++                if case .object(var fields) = chained {
++                    var slots = fields["textures"]?.array ?? []
++                    if slots.isEmpty { slots = [.null] } else { slots[0] = .null }
++                    fields["textures"] = .array(slots)
++                    chained = .object(fields)
++                }
++                specs.append(PassSpec(materialPass: WEMaterialPass(json: chained), override: nil, binds: [], target: nil,
+                                       scope: layer.objectScope, effectIndex: nil, shaderOverride: nil,
+                                       extraCombos: combos))
+                 puppetSpecIndex = specs.count - 1
++                if layer.contentRatio != SIMD2(1, 1),
++                   let unscaled = puppetBinding(puppet.model, ratio: SIMD2(1, 1), cropOffset: puppet.cropOffset) {
++                    unscaled.vertexBuffer.label = puppet.vertexBuffer.label
++                    unscaled.indexBuffer.label = puppet.indexBuffer.label
++                    layer.puppet = unscaled
++                }
+             }
+         }
+ 
+@@ -932,6 +986,29 @@
+         if layer.puppetPass == nil { layer.puppet = nil }
+     }
+ 
++    // MARK: User textures (Driftglass change (j))
++
++    private var reportedEmptyUserTextures = Set<String>()
++
++    /// A `usertextures` entry names a user property (`scenetexture`) whose value is the texture
++    /// the user picked. Without a value the entry does not apply, as in Wallpaper Engine: the
++    /// material's own texture of that slot is drawn, else nothing; that is noted once, not an
++    /// issue. A name the project declares no property for is a texture name, as before.
++    func resolvedUserTexture(_ name: String, object: Int?) -> String? {
++        guard store.definitions[name] != nil else { return name }
++        var value = ""
++        switch store.value(name) ?? .null {
++        case .string(let text): value = text.trimmingCharacters(in: .whitespacesAndNewlines)
++        case .object(let fields): value = (fields["value"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
++        default: break
++        }
++        if !value.isEmpty { return value }
++        if reportedEmptyUserTextures.insert(name).inserted {
++            diagnostics.append("user texture \(name) has no value: the material's own texture is drawn")
++        }
++        return nil
++    }
++
+     // MARK: Pass compilation
+ 
+     private func compile(spec: PassSpec, objectTexture: GPUTexture?, note: (String) -> Void) -> CompiledPass? {
+@@ -947,7 +1024,9 @@
+         // Texture names visible to the sampler-annotation combo logic.
+         var passTextures: [Int: String] = [:]
+         for (index, name) in spec.materialPass.textures.enumerated() { if let name { passTextures[index] = name } }
+-        for (index, name) in spec.materialPass.userTextures.enumerated() { if let name { passTextures[index] = name } }
++        for (index, name) in spec.materialPass.userTextures.enumerated() {
++            if let name, let resolved = resolvedUserTexture(name, object: nil) { passTextures[index] = resolved }
++        }
+         var overrideTextures: [Int: String] = [:]
+         if let override = spec.override {
+             for (index, name) in override.textures.enumerated() { if let name { overrideTextures[index] = name } }
+@@ -1051,7 +1130,12 @@
+         func entry(for name: String) -> TextureSlotEntry? {
+             if name.isRenderTargetName { return .target(name) }
+             guard let texture = textures.texture(named: name) else {
+-                note("texture not found: \(name)")
++                // Driftglass change (j): a texture that is there but cannot be read says why.
++                if let reason = textures.failureReason(named: name) {
++                    note("texture could not be decoded: \(name) (\(reason))")
++                } else {
++                    note("texture not found: \(name)")
++                }
+                 return nil
+             }
+             return .asset(texture)
+@@ -1077,7 +1161,7 @@
+             prepend(index, e)
+         }
+         for (index, name) in spec.materialPass.userTextures.enumerated() {
+-            guard let name, let e = entry(for: name) else { continue }
++            guard let name, let resolved = resolvedUserTexture(name, object: nil), let e = entry(for: resolved) else { continue }
+             prepend(index, e)
+         }
+         // 5-6. Effect pass overrides.
+@@ -1087,7 +1171,7 @@
+                 prepend(index, e)
+             }
+             for (index, name) in override.userTextures.enumerated() {
+-                guard let name, let e = entry(for: name) else { continue }
++                guard let name, let resolved = resolvedUserTexture(name, object: nil), let e = entry(for: resolved) else { continue }
+                 prepend(index, e)
+             }
+         }
+@@ -1130,8 +1214,41 @@
+         }
+         apply(spec.materialPass.constantShaderValues)
+         if let override = spec.override { apply(override.constantShaderValues) }
++
++        // Driftglass change (g): a uniform the fragment shader declares under another material
++        // key than the one the pass resolved it by takes its own value in the fragment stage.
++        let merged = Dictionary(pass.source.uniforms.map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
++        for uniform in ShaderPreprocessor.extractUniforms(pass.source.fragment) where !uniform.isSampler {
++            guard let shared = merged[uniform.name], let key = uniform.materialKey, key != shared.materialKey else { continue }
++            var value: ShaderValue? = uniform.defaultValue.isNull ? nil : ShaderValue(json: uniform.defaultValue)
++            var bound: DynamicValue?
++            for values in [spec.materialPass.constantShaderValues, spec.override?.constantShaderValues ?? [:]] {
++                guard let json = values[key] else { continue }
++                let dynamic = DynamicValue.parse(json)
++                if dynamic.isBound {
++                    bound = dynamic
++                    value = ShaderValue(json: dynamic.value) ?? value
++                } else if let parsed = ShaderValue(json: json) {
++                    bound = nil
++                    value = parsed
++                }
++            }
++            if let value { pass.fragmentConstants[uniform.name] = value }
++            if let bound { pass.fragmentBoundConstants.append((uniform.name, bound)) }
++        }
+     }
+ 
++    /// The fragment stage's own values over the pass's (Driftglass change (g)).
++    private func fragmentBag(_ bag: ShaderValueBag, pass: CompiledPass) -> ShaderValueBag {
++        guard !pass.fragmentConstants.isEmpty || !pass.fragmentBoundConstants.isEmpty else { return bag }
++        var own = bag
++        for (name, value) in pass.fragmentConstants { own.set(name, value) }
++        for (name, dynamic) in pass.fragmentBoundConstants {
++            if let value = ShaderValue(json: dynamic.resolve(store)) { own.set(name, value) }
++        }
++        return own
++    }
++
+     /// Advances a puppet's animation layers and recomputes its bone palette.
+     ///
+     /// A scene names an animation by **id**, not by index, and each animation
+@@ -1395,7 +1512,7 @@
+         for layer in layers {
+             let name = layer.object.scriptName
+             for pass in layer.passes {
+-                for bound in pass.boundConstants { collect(bound.value, name, bound.uniform) }
++                for bound in pass.boundConstants + pass.fragmentBoundConstants { collect(bound.value, name, bound.uniform) }
+             }
+         }
+ 
+@@ -1421,8 +1538,12 @@
+             ]
+             if let size = object.size { values["size"] = size.resolve(store) }
+             if let text = object.textValue { values["text"] = text.resolve(store) }
++            // Driftglass change (i): what the object is, for ISoundLayer.isPlaying.
++            values["__weKind"] = .string(object.kind.rawValue)
+             runtime.seed(object: name, values: values)
+         }
++        // Driftglass change (i): `thisScene.getInitialLayerConfig`.
++        runtime.setInitialLayerConfigs(scene.objects.map { ($0.scriptName, $0.raw) })
+         for entry in scripted { runtime.register(entry.value, object: entry.object, property: entry.property) }
+         scripts = runtime
+         if runtime.boundCount < scripted.count {
+@@ -1433,6 +1554,11 @@
+     /// Script diagnostics, merged into the renderer's own.
+     public var scriptDiagnostics: [String] { scripts?.diagnostics ?? [] }
+ 
++    /// Driftglass change (i): the sound state scripts gave each layer (ISoundLayer `play`,
++    /// `pause`, `stop`), by the layer's script name, and a counter that moves when it changes.
++    public var scriptSoundStates: [String: String] { scripts?.soundStates ?? [:] }
++    public var scriptSoundStatesVersion: Int { scripts?.soundStatesVersion ?? 0 }
++
+     // MARK: Frame
+ 
+     /// Renders one frame into `target`. `time` is the wallpaper's elapsed running time
+@@ -1447,6 +1573,8 @@
+         let delta = safeTime - lastTime
+         let dt = Float(delta.isFinite ? min(0.1, max(0, delta)) : 0)
+         lastTime = safeTime
++        // Driftglass change (k): keyframe-animated values resolve at this frame's time.
++        store.animationTime = safeTime
+         // Scripts run first: every resolve below, parallax included, reads what
+         // they produced this frame rather than last frame's.
+         if let scripts {
+@@ -1611,7 +1739,7 @@
+         if drawsToScene { mipTargetDirty = true }
+         let destinationSurface: LayerSurface = drawsToScene ? .scene : pass.destination
+         guard let destination = texture(for: destinationSurface, layer: layer, scope: pass.scope) else {
+-            if debugLogging { print("  [\(layer.object.id)] \(pass.shaderName): NO DESTINATION \(destinationSurface)") }
++            if debugLogging { passLog("  [\(layer.object.id)] \(pass.shaderName): NO DESTINATION \(destinationSurface)") }
+             return
+         }
+         if !drawsToScene && pass.isFinalCandidate && !visible && !producesComposite { return }
+@@ -1680,7 +1808,8 @@
+         // g_ViewProjectionMatrix * g_ModelMatrix and ignore the MVP. Image
+         // passes use an identity view-projection, so the puppet transform must
+         // also occupy the model slot for those shader variants.
+-        let modelMatrix = drawsPuppet ? mvp : SceneGeometry.copyMatrix(size: layer.size)
++        // Driftglass change (g): the layer decides, so a pass in clip space gets the identity.
++        let modelMatrix = layer.modelMatrix(for: pass, drawsToScene: drawsToScene)
+         bag.set("g_ModelMatrix", modelMatrix)
+         bag.set("g_EffectModelMatrix", modelMatrix)
+         bag.set("g_ModelMatrixInverse", modelMatrix.inverse)
+@@ -1709,11 +1838,16 @@
+ 
+         let writesAlpha = !pass.isLastOfObject
+         let blend = BlendState(mode: pass.blending, writesAlpha: writesAlpha)
+-        guard let pipeline = try? context.pipeline(program: pass.program,
+-                                                   layout: drawsPuppet ? .puppet : .quad,
+-                                                   pixelFormat: destination.pixelFormat, blend: blend,
+-                                                   label: pass.shaderName) else {
+-            if debugLogging { print("  [\(layer.object.id)] \(pass.shaderName): PIPELINE FAILED") }
++        // Driftglass change (g): the reason a pipeline failed is kept for the load report.
++        let pipeline: MTLRenderPipelineState
++        do {
++            pipeline = try context.pipeline(program: pass.program,
++                                            layout: drawsPuppet ? .puppet : .quad,
++                                            pixelFormat: destination.pixelFormat, blend: blend,
++                                            label: pass.shaderName)
++        } catch {
++            if debugLogging { passLog("  [\(layer.object.id)] \(pass.shaderName): PIPELINE FAILED") }
++            notePipelineFailure(objectID: layer.object.id, shader: pass.shaderName, error: error)
+             encoder.endEncoding()
+             return
+         }
+@@ -1743,7 +1877,7 @@
+         }
+         if let writer = pass.uniformWriterFragment {
+             var bytes = [UInt8](repeating: 0, count: writer.byteCount)
+-            writer.write(bag, into: &bytes)
++            writer.write(fragmentBag(bag, pass: pass), into: &bytes)
+             if (0..<BufferIndex.zeroFill).contains(writer.block.bufferIndex) {
+                 setUniforms(bytes, on: encoder, index: writer.block.bufferIndex, stage: .fragment)
+             }
+@@ -1790,7 +1924,7 @@
+             let vertexExtent = vertices.count > 5
+                 ? "(\(vertices[0].x),\(vertices[0].y))->(\(vertices[5].x),\(vertices[5].y))"
+                 : "empty"
+-            print("  [\(layer.object.id)] \(pass.shaderName) -> \(destination.label ?? "?") \(destination.width)x\(destination.height)"
++            passLog("  [\(layer.object.id)] \(pass.shaderName) -> \(destination.label ?? "?") \(destination.width)x\(destination.height)"
+                 + " blend=\(pass.blending) scene=\(drawsToScene) slots=[\(slots)] frag=[\(fragBindings)]"
+                 + " v0=\(vertexExtent)"
+                 + " rot=\(bag["g_Texture0Rotation"].map { String(describing: $0) } ?? "-")"
+@@ -1859,9 +1993,27 @@
+                 guard randomChance(spec.probability) else { return }
+                 child.spawnExternal(at: position, inherit: .zero, scale: spec.scale.x)
+             }
++        case .independent:
++            // Driftglass change (l): a static child emits by itself.
++            break
+         }
+     }
+ 
++    /// Driftglass change (l): where a child system is drawn. An event child's particles are
++    /// born at the parent's particles, in the parent's own space, so it takes the parent's
++    /// placement; a static child sits at its `origin`, turned by `angles` and scaled by `scale`,
++    /// in that space. Upstream gave a child the placement of an object of its own with none,
++    /// the scene's bottom left corner.
++    private func childTransform(_ spec: WEParticleSystem.Child, parent: ResolvedTransform) -> ResolvedTransform {
++        guard spec.trigger == .independent else { return parent }
++        let offset = SceneGeometry.rotateCCW(SIMD2(spec.origin.x * parent.scale.x, spec.origin.y * parent.scale.y),
++                                             parent.angle)
++        return ResolvedTransform(origin: SIMD3(parent.origin.x + offset.x, parent.origin.y + offset.y,
++                                               parent.origin.z + spec.origin.z * parent.scale.z),
++                                 scale: parent.scale * spec.scale,
++                                 angle: parent.angle + spec.angles.z)
++    }
++
+     private var childRandom = FastRandom(seed: 0x5EED_1234)
+ 
+     private func randomChance(_ probability: Float) -> Bool {
+@@ -1872,17 +2024,20 @@
+ 
+     private func encodeParticles(_ layer: ParticleLayer, globals: ShaderValueBag, elapsed: Float, dt: Float,
+                                  projection: simd_float4x4, objectsById: [Int: WESceneObject],
+-                                 commandBuffer: MTLCommandBuffer) {
++                                 commandBuffer: MTLCommandBuffer,
++                                 placement: (transform: ResolvedTransform, parallax: SIMD2<Float>)? = nil) {
+         guard let pass = layer.pass else { return }
+         guard layer.object.visible.resolveBool(store, default: true) else { return }
+ 
+-        let transform = SceneGeometry.resolveTransform(of: layer.object, objects: objectsById, store: store)
++        let transform = placement?.transform
++            ?? SceneGeometry.resolveTransform(of: layer.object, objects: objectsById, store: store)
++        let parallax = placement?.parallax ?? parallaxOffset(for: layer.object)
+         // An emitter can follow the music, so it needs this frame's spectrum.
+         layer.audioSpectrum = audioSpectrumLeft
+         if layer.recordEvents { layer.beginEvents() }
+         layer.update(dt: dt, time: elapsed, sceneWidth: Float(sceneWidth), sceneHeight: Float(sceneHeight),
+                      projection: projection, transform: transform,
+-                     parallax: parallaxOffset(for: layer.object), pointer: pointerPosition, store: store)
++                     parallax: parallax, pointer: pointerPosition, store: store)
+ 
+         // Children ride on the parent's frame: they see the same transform and
+         // spawn from what the parent just did.
+@@ -1890,7 +2045,8 @@
+             seed(child: child, spec: spec, from: layer)
+ 
+             encodeParticles(child, globals: globals, elapsed: elapsed, dt: dt, projection: projection,
+-                            objectsById: objectsById, commandBuffer: commandBuffer)
++                            objectsById: objectsById, commandBuffer: commandBuffer,
++                            placement: (childTransform(spec, parent: transform), parallax))
+         }
+ 
+         let indexCount = layer.buildGeometry()
+@@ -1952,10 +2108,15 @@
+         // Particle quads can be pushed outside the near plane by their own expansion.
+         encoder.setDepthClipMode(.clamp)
+ 
+-        guard let pipeline = try? context.pipeline(program: pass.program, layout: layer.vertexLayout,
+-                                                   pixelFormat: sceneTexture.pixelFormat,
+-                                                   blend: BlendState(mode: pass.blending, writesAlpha: false),
+-                                                   label: "particles.\(pass.shaderName)") else {
++        // Driftglass change (g): the reason a pipeline failed is kept for the load report.
++        let pipeline: MTLRenderPipelineState
++        do {
++            pipeline = try context.pipeline(program: pass.program, layout: layer.vertexLayout,
++                                            pixelFormat: sceneTexture.pixelFormat,
++                                            blend: BlendState(mode: pass.blending, writesAlpha: false),
++                                            label: "particles.\(pass.shaderName)")
++        } catch {
++            notePipelineFailure(objectID: layer.object.id, shader: pass.shaderName, error: error)
+             encoder.endEncoding()
+             return
+         }
+@@ -1970,7 +2131,7 @@
+         }
+         if let writer = pass.uniformWriterFragment {
+             var bytes = [UInt8](repeating: 0, count: writer.byteCount)
+-            writer.write(bag, into: &bytes)
++            writer.write(fragmentBag(bag, pass: pass), into: &bytes)
+             bytes.withUnsafeBytes { encoder.setFragmentBytes($0.baseAddress!, length: bytes.count, index: writer.block.bufferIndex) }
+         }
+ 
+@@ -1991,7 +2152,7 @@
+         encoder.endEncoding()
+ 
+         if debugLogging {
+-            print("  [\(layer.object.id)] particles \(layer.liveParticleCount) live, \(indexCount / 6) quads, \(pass.shaderName)")
++            passLog("  [\(layer.object.id)] particles \(layer.liveParticleCount) live, \(indexCount / 6) quads, \(pass.shaderName)")
+         }
+     }
+ 
+@@ -1999,8 +2160,17 @@
+ 
+     private func present(into target: MTLTexture, commandBuffer: MTLCommandBuffer) {
+         let descriptor = MTLRenderPassDescriptor.color(target, clear: SIMD4(0, 0, 0, 1))
+-        guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: descriptor),
+-              let pipeline = try? context.blitPipeline(pixelFormat: target.pixelFormat) else { return }
++        guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: descriptor) else {
++            notePipelineFailure(objectID: nil, shader: "present (no encoder)")
++            return
++        }
++        guard let pipeline = try? context.blitPipeline(pixelFormat: target.pixelFormat) else {
++            // Driftglass change (b): the encoder must be ended even when nothing is drawn, and the
++            // failure is recorded instead of leaving a silently empty frame.
++            notePipelineFailure(objectID: nil, shader: "present")
++            encoder.endEncoding()
++            return
++        }
+         encoder.label = "mirage.present"
+         // "default" WE scaling: cover the target, cropping the axis whose aspect differs.
+         let sceneAspect = Float(visibleWidth) / Float(visibleHeight)
+@@ -2078,6 +2248,90 @@
+             }
+         }
+         return Data(bytes)
++    }
++
++    // MARK: Load report (Driftglass change (b))
++
++    /// Render pipelines that could not be created. Pipelines are built when a pass is first
++    /// drawn, so this fills while the first frames render, not during `init`.
++    public private(set) var pipelineFailures: [String] = []
++    private var pipelineFailureKeys = Set<String>()
++
++    private func notePipelineFailure(objectID: Int?, shader: String, error: Error? = nil) {
++        var line = (objectID.map { "[\($0)] " } ?? "") + "pipeline could not be created: \(shader)"
++        // Driftglass change (g): with the first error line of the reason (the Metal compiler's
++        // message names the line of the generated source that it refused).
++        if let error, let reason = SceneRenderer.firstErrorLine(String(describing: error)) { line += " (\(reason))" }
++        guard pipelineFailureKeys.count < 256, pipelineFailureKeys.insert(line).inserted else { return }
++        pipelineFailures.append(line)
++    }
++
++    /// The first line of a compiler's message that states an error, else its first line; at most
++    /// 300 characters.
++    static func firstErrorLine(_ text: String) -> String? {
++        let lines = text.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
++        guard let chosen = lines.first(where: { $0.contains("error:") }) ?? lines.first else { return nil }
++        return String(chosen.prefix(300))
++    }
++
++    /// What the load produced, in a form a host can act on. Call it after `init`, and again after
++    /// the first rendered frame to pick up pipeline failures.
++    ///
++    /// Every drawable object that has no built layer is accounted for: when no diagnostic names
++    /// it, an issue of kind `other` says that it was not built. An object whose `"image"` is
++    /// present but not a path counts as drawable and gets an issue of kind `model`.
++    public var loadReport: SceneLoadReport {
++        var issues: [SceneLoadReport.Issue] = []
++        var notes: [String] = []
++        var seenLines = Set<String>()
++        for line in diagnostics + pipelineFailures {
++            // Driftglass change (j): a problem the engine met twice (two passes, two slots) is one issue.
++            guard seenLines.insert(line).inserted else { continue }
++            let sorted = SceneLoadReport.classify(line)
++            if let issue = sorted.issue { issues.append(issue) }
++            if let note = sorted.note { notes.append(note) }
++        }
++        var built = 0
++        var passes = 0
++        var builtObjects = Set<Int>()
++        for entry in orderedLayers {
++            switch entry {
++            case .image(let layer):
++                guard layer.object.id != SceneRenderer.bloomObjectID, !layer.isTextBackground else { continue }
++                let count = layer.allPasses.count
++                if count > 0 { built += 1; passes += count; builtObjects.insert(layer.object.id) }
++            case .particle(let layer):
++                if layer.pass != nil { built += 1; passes += 1; builtObjects.insert(layer.object.id) }
++            }
++        }
++        let objectsWithIssues = Set(issues.compactMap(\.objectID))
++        var drawable = 0
++        var reported = Set<Int>()
++        for object in scene.objects {
++            let badImage = object.imagePath == nil && object.raw["image"].exists
++            switch object.kind {
++            case .image, .text, .particle:
++                drawable += 1
++            default:
++                // Driftglass change (j): a 3D model object is named, not dropped in silence.
++                if !badImage, let model = object.raw["model"].string, !model.isEmpty {
++                    issues.append(SceneLoadReport.Issue(kind: .model, objectID: object.id,
++                                                        message: "model not drawn: \(model.prefix(120)) (this engine has no 3D model renderer)"))
++                    continue
++                }
++                guard badImage else { continue }
++                drawable += 1
++                issues.append(SceneLoadReport.Issue(kind: .model, objectID: object.id,
++                                                    message: "\"image\" is not a model path: \(String(describing: object.raw["image"]).prefix(80))"))
++                continue
++            }
++            guard !builtObjects.contains(object.id), !objectsWithIssues.contains(object.id),
++                  reported.insert(object.id).inserted else { continue }
++            issues.append(SceneLoadReport.Issue(kind: .other, objectID: object.id,
++                                                message: "object was not built, and the engine gave no reason"))
++        }
++        return SceneLoadReport(drawableObjects: drawable, layersBuilt: built, passesCompiled: passes,
++                               issues: issues, notes: notes)
+     }
+ 
+     /// Human-readable summary of what was built, for `wetool`.
+diff -ruN -x SystemAudioCapture.swift -x SpectrumAnalyzer.swift -x ResourceLocator.swift -x Mirage -x wetool _checkouts/mirage/Sources/MirageRender/ShaderCompiler.swift mirage/Sources/MirageRender/ShaderCompiler.swift
+--- _checkouts/mirage/Sources/MirageRender/ShaderCompiler.swift	2026-11-18 02:34:39
++++ mirage/Sources/MirageRender/ShaderCompiler.swift	2026-11-29 21:43:44
+@@ -96,10 +96,9 @@
+         }
+     }
+ 
+-    public var cacheDirectory: URL? = {
+-        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+-        return base?.appendingPathComponent("Mirage/shaders")
+-    }()
++    // Driftglass change (a): the location comes from the embedding process (EngineStorage), never
++    // from ~/Library/Caches. Nil means no disk cache.
++    public var cacheDirectory: URL? { EngineStorage.cacheSubdirectory("shaders") }
+ 
+     /// How many HLSL-compatibility repairs to attempt before giving up on a shader.
+     public static let maxRepairAttempts = 24
+@@ -111,7 +110,6 @@
+ 
+     private init() {
+         initialized = glslang_initialize_process() != 0
+-        if let dir = cacheDirectory { try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true) }
+     }
+ 
+     // MARK: Public API
+@@ -149,7 +147,7 @@
+                 let diagnostics = ShaderRepair.parse(log: stageError.log)
+                 guard let (repaired, note) = ShaderRepair.apply(diagnostics: diagnostics, to: stageError.source),
+                       repaired != stageError.source else {
+-                    throw ShaderCompileError.parse("\(source.name).\(stageError.stage == .vertex ? "vert" : "frag"): \(stageError.log)\n\(ShaderCompiler.numbered(stageError.source))")
++                    throw ShaderCompileError.parse("\(source.name).\(stageError.stage == .vertex ? "vert" : "frag"): \(ShaderCompiler.errorsFirst(stageError.log))\n\(ShaderCompiler.numbered(stageError.source))")
+                 }
+                 repairs.append("\(stageError.stage == .vertex ? "vert" : "frag") \(note)")
+                 if stageError.stage == .vertex { vertexSource = repaired } else { fragmentSource = repaired }
+@@ -484,6 +482,23 @@
+             }
+         }
+         return Stage(msl: msl, entryPoint: "main0", uniforms: uniforms, textures: textures, inputs: inputs)
++    }
++
++    /// Driftglass change (g): glslang's log with its errors first and its warnings left out.
++    /// With relaxed errors glslang warns where an extension is not enabled and goes on (the
++    /// warning never refuses a shader); the error that did refuse it often came after a page of
++    /// such warnings and was cut off in the one line a load report keeps.
++    public static func errorsFirst(_ log: String) -> String {
++        let lines = log.components(separatedBy: "\n")
++        let errors = lines.filter { $0.trimmingCharacters(in: .whitespaces).hasPrefix("ERROR") }
++        let warnings = lines.filter { $0.trimmingCharacters(in: .whitespaces).hasPrefix("WARNING") }.count
++        let others = lines.filter {
++            let t = $0.trimmingCharacters(in: .whitespaces)
++            return !t.isEmpty && !t.hasPrefix("ERROR") && !t.hasPrefix("WARNING")
++        }
++        var out = (errors + others).joined(separator: "\n")
++        if warnings > 0 { out += (out.isEmpty ? "" : "\n") + "(\(warnings) glslang warning line(s) left out)" }
++        return out
+     }
+ 
+     static func numbered(_ s: String) -> String {
+diff -ruN -x SystemAudioCapture.swift -x SpectrumAnalyzer.swift -x ResourceLocator.swift -x Mirage -x wetool _checkouts/mirage/Sources/MirageRender/SoundPlayer.swift mirage/Sources/MirageRender/SoundPlayer.swift
+--- _checkouts/mirage/Sources/MirageRender/SoundPlayer.swift	2026-11-18 02:34:39
++++ mirage/Sources/MirageRender/SoundPlayer.swift	2026-11-29 21:52:49
+@@ -48,6 +48,10 @@
+         let minTime: Double
+         let maxTime: Double
+         let startSilent: Bool
++        /// Driftglass change (i): the scene object's script name, and whether a script holds it
++        /// stopped or paused (ISoundLayer).
++        let name: String?
++        var held = false
+ 
+         var player: AVAudioPlayer?
+         var index: Int = 0
+@@ -63,7 +67,8 @@
+         /// be applied without knowing the current wallpaper time.
+         var fade: Float = 1
+ 
+-        init(files: [URL], mode: Mode, volume: Float, minTime: Double, maxTime: Double, startSilent: Bool) {
++        init(files: [URL], mode: Mode, volume: Float, minTime: Double, maxTime: Double, startSilent: Bool, name: String?) {
++            self.name = name
+             self.files = files
+             self.mode = mode
+             self.volume = volume
+@@ -107,7 +112,7 @@
+ 
+     /// `paths` are pkg-relative, e.g. "sounds/rain.mp3". `mode` is "loop" or "random".
+     public func add(paths: [String], mode: String, volume: Float,
+-                    minTime: Double, maxTime: Double, startSilent: Bool) {
++                    minTime: Double, maxTime: Double, startSilent: Bool, name: String? = nil) {
+         lock.lock()
+         defer { lock.unlock() }
+ 
+@@ -125,7 +130,8 @@
+                                  volume: clamp01(volume),
+                                  minTime: lo,
+                                  maxTime: hi,
+-                                 startSilent: startSilent)
++                                 startSilent: startSilent,
++                                 name: name)
+         object.delay = randomDelay(object)
+         object.fade = startSilent ? 0 : 1
+         objects.append(object)
+@@ -161,7 +167,8 @@
+         guard isRunning, paused != isPaused else { return }
+         isPaused = paused
+         for object in objects {
+-            guard let player = object.player else { continue }
++            // Driftglass change (i): an object a script paused stays paused.
++            guard let player = object.player, !object.held else { continue }
+             if paused { player.pause() } else if !player.play() { object.player = nil }
+         }
+     }
+@@ -193,6 +200,38 @@
+         }
+     }
+ 
++    /// Driftglass change (i): what a scene script asked of the sound object called `name`
++    /// (ISoundLayer): `stopped` stops it and resets its clip to the start, `paused` holds it where
++    /// it is, `playing` resumes a paused one or starts a stopped one from the start, at once.
++    public func setScriptState(_ state: String, forObjectNamed name: String) {
++        lock.lock()
++        defer { lock.unlock() }
++        for object in objects where object.name == name {
++            switch state {
++            case "stopped":
++                object.player?.stop()
++                object.player = nil
++                object.index = 0
++                object.held = true
++            case "paused":
++                object.player?.pause()
++                object.held = true
++            case "playing":
++                guard object.held else { continue }
++                object.held = false
++                if let player = object.player {
++                    if isRunning, !isPaused, !player.play() { object.player = nil }
++                } else {
++                    // Started by the script: no start delay, the clock starts at the next update.
++                    object.baseTime = nil
++                    object.delay = 0
++                }
++            default:
++                continue
++            }
++        }
++    }
++
+     public func stop() {
+         lock.lock()
+         defer { lock.unlock() }
+@@ -223,7 +262,7 @@
+     // MARK: Playback
+ 
+     private func advance(_ object: SoundObject, time: Double) {
+-        guard !object.disabled, !object.files.isEmpty else { return }
++        guard !object.disabled, !object.held, !object.files.isEmpty else { return }
+         guard let base = object.baseTime else {
+             object.baseTime = time
+             return
+@@ -362,16 +401,16 @@
+         return target
+     }
+ 
+-    /// `~/Library/Caches/Mirage/audio/<workshop id or path hash>/`, created lazily.
++    /// `<configured cache directory>/audio/<workshop id or path hash>/`, created lazily.
++    /// Driftglass change (a): the location comes from EngineStorage, never from ~/Library/Caches.
+     private func audioCacheDirectory() -> URL? {
+         if didResolveDirectory { return cachedDirectory }
+         didResolveDirectory = true
+-        guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else {
+-            note("no caches directory, sound is unavailable")
++        guard let caches = EngineStorage.cacheSubdirectory("audio") else {
++            note("no cache directory was configured, packaged sound is unavailable")
+             return nil
+         }
+         let directory = caches
+-            .appendingPathComponent("Mirage/audio", isDirectory: true)
+             .appendingPathComponent(wallpaperKey, isDirectory: true)
+         do {
+             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+diff -ruN -x SystemAudioCapture.swift -x SpectrumAnalyzer.swift -x ResourceLocator.swift -x Mirage -x wetool _checkouts/mirage/Sources/MirageRender/TextureStore.swift mirage/Sources/MirageRender/TextureStore.swift
+--- _checkouts/mirage/Sources/MirageRender/TextureStore.swift	2026-11-18 02:34:39
++++ mirage/Sources/MirageRender/TextureStore.swift	2026-11-29 22:36:19
+@@ -66,6 +66,8 @@
+     private var videoTextureNames: Set<String> = []
+     public private(set) var failures: [String] = []
+     private var videoBacked: [GPUTexture] = []
++    /// Driftglass change (f): whether video textures are paused (see `setVideoTexturesPaused`).
++    private var videoPaused = false
+ 
+     public init(context: RenderContext, locator: AssetLocator) {
+         self.context = context
+@@ -88,9 +90,26 @@
+         return result
+     }
+ 
++    /// Driftglass change (j): why a texture that exists could not be read, by name.
++    private var failureReasons: [String: String] = [:]
++
++    public func failureReason(named name: String) -> String? {
++        lock.lock(); defer { lock.unlock() }
++        return failureReasons[name]
++    }
++
+     private func load(_ name: String) -> GPUTexture? {
+         guard let data = locator.textureData(named: name) else { return nil }
+-        guard let we = try? WETexture.decode(data) else { return nil }
++        // Driftglass change (j): only the first image of a multi-image texture is drawn (see
++        // `upload`), so only that one is decoded. Decoding all of them put sheets of several
++        // 8192 x 8192 images over the decoder's limit and the texture was lost as "not found".
++        let we: WETexture
++        do {
++            we = try WETexture.decode(data, imageLimit: 1)
++        } catch {
++            lock.lock(); failureReasons[name] = String(describing: error); lock.unlock()
++            return nil
++        }
+         if we.isVideo {
+             lock.lock(); videoTextureNames.insert(name); lock.unlock()
+             return uploadVideo(we, name: name)
+@@ -152,10 +171,24 @@
+                              resolution: SIMD4(size.x, size.y, size.x, size.y),
+                              weFormat: .argb8888, source: nil, isRenderTarget: false)
+         gpu.video = video
+-        lock.lock(); videoBacked.append(gpu); lock.unlock()
++        lock.lock(); videoBacked.append(gpu); let startPaused = videoPaused; lock.unlock()
++        if startPaused { video.pause() }
+         return gpu
+     }
+ 
++    /// Driftglass change (f): pauses or resumes the decoding of every video texture, including
++    /// ones created later. While paused a video texture keeps its current frame and its decoder
++    /// does not wake up at all; the scene clock is the caller's business.
++    public func setVideoTexturesPaused(_ paused: Bool) {
++        lock.lock()
++        videoPaused = paused
++        let backed = videoBacked
++        lock.unlock()
++        for texture in backed {
++            if paused { texture.video?.pause() } else { texture.video?.resume() }
++        }
++    }
++
+     /// Every texture whose pixels come from a video, so the renderer can advance them.
+     public func advanceVideoTextures(to time: Double) {
+         lock.lock()
+@@ -226,7 +259,7 @@
+                                  border: !clamp && we.flags.contains(.clampUVsBorder),
+                                  hasMips: levels > 1)
+         return GPUTexture(name: name, texture: texture, samplerKey: sampler, resolution: we.resolution,
+-                          weFormat: we.format, source: we, isRenderTarget: false)
++                          weFormat: we.format, source: we.withoutPixels(), isRenderTarget: false)
+     }
+ 
+     /// Staging upload: private-storage textures need a blit from a shared buffer.
+diff -ruN -x SystemAudioCapture.swift -x SpectrumAnalyzer.swift -x ResourceLocator.swift -x Mirage -x wetool _checkouts/mirage/Sources/MirageRender/VideoTexture.swift mirage/Sources/MirageRender/VideoTexture.swift
+--- _checkouts/mirage/Sources/MirageRender/VideoTexture.swift	2026-11-18 02:34:39
++++ mirage/Sources/MirageRender/VideoTexture.swift	2026-11-18 06:20:44
+@@ -62,6 +62,9 @@
+     private var lastClock: Double?
+     private var paused = false
+     private var stopped = false
++    /// Driftglass change (f): true while a `pump` is scheduled. The pump stops while paused and
++    /// `resume()` starts it again, so a paused video texture costs no wake-ups.
++    private var pumping = false
+ 
+     /// Guards the reader pair. Separate from `lock` because the decode queue
+     /// reads through it while `texture(at:)` must never wait on a decode.
+@@ -80,8 +83,11 @@
+     /// file because AVAsset cannot read from memory.
+     public convenience init?(data: Data, device: MTLDevice, label: String) {
+         guard !data.isEmpty else { return nil }
++        // Driftglass change (a): the file goes below the configured cache directory, never into
++        // the temporary directory. Without a cache directory a video texture is unavailable.
++        guard let directory = EngineStorage.cacheSubdirectory("video") else { return nil }
+         let name = "mirage-video-\(UUID().uuidString).mp4"
+-        let file = FileManager.default.temporaryDirectory.appendingPathComponent(name)
++        let file = directory.appendingPathComponent(name)
+         do {
+             try data.write(to: file, options: .atomic)
+         } catch {
+@@ -130,6 +136,7 @@
+         self.queue = DispatchQueue(label: "com.mirage.video-texture", qos: .userInitiated)
+ 
+         guard startReader() else { giveUp(); return nil }
++        pumping = true
+         queue.async { [weak self] in self?.pump() }
+     }
+ 
+@@ -215,36 +222,41 @@
+         lock.lock()
+         paused = false
+         lastClock = nil
++        // Driftglass change (f): the pump stopped while paused; start it again.
++        let restart = !pumping && !stopped
++        if restart { pumping = true }
+         lock.unlock()
++        if restart { queue.async { [weak self] in self?.pump() } }
+     }
+ 
+     // MARK: Decoding
+ 
+     /// Fills the ring, then reschedules itself. Self-rescheduling rather than a
+-    /// blocking loop so a paused wallpaper costs one wakeup every 100 ms.
++    /// blocking loop. Driftglass change (f): while paused it does not reschedule at
++    /// all (upstream woke every 100 ms, and every half frame interval with a full
++    /// ring because nothing paused it); `resume()` starts it again.
+     private func pump() {
+         lock.lock()
+-        if stopped { lock.unlock(); return }
+-        let isPaused = paused
++        if stopped || paused {
++            pumping = false
++            lock.unlock()
++            return
++        }
+         let wanted = max(0, Self.ringCapacity - ring.count)
+         lock.unlock()
+ 
+         var produced = 0
+-        if !isPaused {
+-            while produced < wanted {
+-                guard let frame = decodeNextFrame() else { break }
+-                lock.lock()
+-                if stopped { lock.unlock(); return }
+-                ring.append(frame)
+-                lock.unlock()
+-                produced += 1
+-            }
++        while produced < wanted {
++            guard let frame = decodeNextFrame() else { break }
++            lock.lock()
++            if stopped { pumping = false; lock.unlock(); return }
++            ring.append(frame)
++            lock.unlock()
++            produced += 1
+         }
+ 
+         let delay: Double
+-        if isPaused {
+-            delay = 0.1
+-        } else if produced < wanted {
++        if produced < wanted {
+             // Decoding stalled or the asset went away. Back off rather than spin.
+             delay = 0.05
+         } else {
+diff -ruN -x SystemAudioCapture.swift -x SpectrumAnalyzer.swift -x ResourceLocator.swift -x Mirage -x wetool _checkouts/mirage/Sources/WEKit/AssetLocator.swift mirage/Sources/WEKit/AssetLocator.swift
+--- _checkouts/mirage/Sources/WEKit/AssetLocator.swift	2026-11-18 02:34:39
++++ mirage/Sources/WEKit/AssetLocator.swift	2026-11-18 04:47:46
+@@ -174,25 +174,8 @@
+         return index
+     }
+ 
+-    // MARK: Well-known locations
+-
+-    /// Candidate Wallpaper Engine `assets` folders on this machine.
+-    public static func defaultAssetsDirectories() -> [URL] {
+-        let home = FileManager.default.homeDirectoryForCurrentUser
+-        var candidates: [URL] = []
+-        candidates.append(home.appendingPathComponent("Library/Application Support/Steam/steamapps/common/wallpaper_engine/assets"))
+-        candidates.append(home.appendingPathComponent("Library/Application Support/Steam/steamcmd/steamapps/common/wallpaper_engine/assets"))
+-        candidates.append(home.appendingPathComponent("Library/Application Support/Mirage/assets"))
+-        return candidates.filter { FileManager.default.fileExists(atPath: $0.appendingPathComponent("shaders").path) }
+-    }
+-
+-    /// Default Steam workshop content folder used by SteamCMD.
+-    public static func defaultWorkshopDirectories() -> [URL] {
+-        let home = FileManager.default.homeDirectoryForCurrentUser
+-        let candidates = [
+-            home.appendingPathComponent("Library/Application Support/Steam/steamapps/workshop/content/431960"),
+-            home.appendingPathComponent("Library/Application Support/Steam/steamcmd/steamapps/workshop/content/431960"),
+-        ]
+-        return candidates.filter { FileManager.default.fileExists(atPath: $0.path) }
+-    }
++    // Driftglass change (d): upstream had `defaultAssetsDirectories()` and
++    // `defaultWorkshopDirectories()` here, which looked inside the Steam folder and
++    // ~/Library/Application Support/Mirage. They are removed: the assets root is always given by
++    // the caller through `assetsDirectories`.
+ }
+diff -ruN -x SystemAudioCapture.swift -x SpectrumAnalyzer.swift -x ResourceLocator.swift -x Mirage -x wetool _checkouts/mirage/Sources/WEKit/DynamicValue.swift mirage/Sources/WEKit/DynamicValue.swift
+--- _checkouts/mirage/Sources/WEKit/DynamicValue.swift	2026-11-18 02:34:39
++++ mirage/Sources/WEKit/DynamicValue.swift	2026-12-01 22:21:59
+@@ -12,6 +12,11 @@
+     /// scripted value has to resolve everywhere an ordinary one does.
+     public var scriptValues: ScriptValues?
+ 
++    /// Driftglass change (k): the scene time in seconds at which keyframe-animated values are
++    /// resolved, set by the renderer every frame. It does not bump `revision`: an animated
++    /// value is resolved every frame anyway (`DynamicValue.isBound`).
++    public var animationTime: Double = 0
++
+     public init(properties: [WEUserProperty], overrides: [String: JSON] = [:]) {
+         orderedProperties = properties
+         for p in properties {
+@@ -146,6 +151,7 @@
+     public static func == (a: DynamicValue, b: DynamicValue) -> Bool {
+         a.value == b.value && a.user == b.user && a.condition == b.condition
+             && a.script == b.script && a.scriptProperties == b.scriptProperties
++            && a.animation == b.animation
+     }
+ 
+     private static let scriptIDLock = NSLock()
+@@ -157,10 +163,20 @@
+         return scriptIDCounter
+     }
+ 
++    /// Driftglass change (k): the keyframe animation the editor stores next to a value
++    /// (`{"value": ..., "animation": {"c0": [...], "options": {...}}}`), or nil.
++    public private(set) var animation: KeyframeAnimation?
++
+     public static func parse(_ json: JSON) -> DynamicValue {
+         guard case .object(let o) = json, o["user"] != nil || o["script"] != nil || o["value"] != nil else {
+             return DynamicValue(value: json)
+         }
++        var parsed = parseBinding(json)
++        parsed.animation = KeyframeAnimation(json: json["animation"])
++        return parsed
++    }
++
++    private static func parseBinding(_ json: JSON) -> DynamicValue {
+         var user: String? = nil
+         var condition: String? = nil
+         switch json["user"] {
+@@ -179,13 +195,20 @@
+                             script: json["script"].string, scriptProperties: json["scriptproperties"])
+     }
+ 
+-    public var isBound: Bool { user != nil || script != nil }
++    /// True when the value can change after load: bound to a user property or a script, or
++    /// keyframe-animated (Driftglass change (k)), so it is resolved again every frame.
++    public var isBound: Bool { user != nil || script != nil || animation != nil }
+ 
+     /// Resolve against the property store. A scripted value takes whatever its
+     /// script produced this frame, falling back to the stored default until the
+     /// script has produced anything (or forever, when scripts are not running).
++    /// Driftglass change (k): a keyframe-animated value that no user property binds takes
++    /// its animation's value at the store's `animationTime`.
+     public func resolve(_ store: PropertyStore?) -> JSON {
+         if scriptID != 0, let scripted = store?.scriptValues?.value(scriptID) { return scripted }
++        if user == nil, let animation, let store {
++            return animation.value(at: store.animationTime, over: value)
++        }
+         guard let user, let store, let bound = store.value(user) else { return value }
+         if let condition {
+             return .bool(ConditionEvaluator.matches(propertyValue: bound, condition: condition, store: store, propertyName: user))
+@@ -229,6 +252,11 @@
+             let inner = String(trimmed.dropFirst().dropLast())
+             return propertyValue.string == inner
+         }
++        // Driftglass change (k): a combo's condition is the value of one of its options, written
++        // bare (`{"user": {"name": "backgroundmode", "condition": "spin"}}`). Read as an
++        // expression, `spin` named a property that does not exist and was false, so every
++        // option-bound layer and effect stayed hidden whatever the combo held.
++        if let text = propertyValue.string, text == trimmed { return true }
+         return ConditionEvaluator(store: store).evaluate(trimmed)
+     }
+ 
+@@ -427,6 +455,147 @@
+             default:
+                 return nil
+             }
++        }
++    }
++}
++
++// MARK: - Keyframe animation (Driftglass local addition, change (k))
++
++/// A value's keyframe animation as Wallpaper Engine's editor stores it: one curve per
++/// component (`c0` to `c3`), each a list of keys `{frame, value, front, back}`, and
++/// `options` with `fps`, `length` (in frames) and `mode` (`loop`, `mirror` or `single`).
++///
++/// The playhead is `seconds * fps` frames. A loop wraps it at `length`, a mirror runs forward
++/// over one length and back over the next, a single play holds the last key. Between two keys
++/// the value follows the cubic Bezier curve of the first key's outgoing handle and the second
++/// key's incoming handle (`front` and `back`: `x` in frames, `y` in units of the value, each
++/// used when `enabled`); without handles it is linear. Before the first key a single play
++/// keeps the static value. Written for Driftglass from the file format; the editor's own
++/// curve code was not available, so the easing is an inference (see PROVENANCE, change (k)).
++public struct KeyframeAnimation: Equatable, Sendable {
++    public enum Mode: String, Sendable { case loop, mirror, single }
++
++    public struct Handle: Equatable, Sendable {
++        public var x: Double, y: Double, enabled: Bool
++    }
++
++    public struct Key: Equatable, Sendable {
++        public var frame: Double, value: Double, front: Handle?, back: Handle?
++    }
++
++    /// Curves by component index; a component without one keeps the static value.
++    public let curves: [Int: [Key]]
++    public let fps: Double
++    public let length: Double
++    public let mode: Mode
++
++    public init?(json: JSON) {
++        guard case .object = json else { return nil }
++        var curves: [Int: [Key]] = [:]
++        for component in 0..<4 {
++            guard let entries = json["c\(component)"].array else { continue }
++            var keys: [Key] = []
++            for entry in entries {
++                guard let frame = entry["frame"].double, frame.isFinite,
++                      let value = entry["value"].double, value.isFinite else { continue }
++                keys.append(Key(frame: frame, value: value,
++                                front: KeyframeAnimation.handle(entry["front"]),
++                                back: KeyframeAnimation.handle(entry["back"])))
++            }
++            // Stable, so of keys on one frame the later one in the file wins below.
++            keys = keys.enumerated().sorted { ($0.element.frame, $0.offset) < ($1.element.frame, $1.offset) }.map(\.element)
++            if !keys.isEmpty { curves[component] = keys }
++        }
++        guard !curves.isEmpty else { return nil }
++        let options = json["options"]
++        let fps = options["fps"].double ?? 0
++        guard fps.isFinite, fps > 0 else { return nil }
++        self.curves = curves
++        self.fps = fps
++        let lastFrame = curves.values.compactMap { $0.last?.frame }.max() ?? 0
++        let length = options["length"].double ?? 0
++        self.length = length.isFinite && length > 0 ? length : lastFrame
++        self.mode = Mode(rawValue: options["mode"].string ?? "loop") ?? .loop
++    }
++
++    private static func handle(_ json: JSON) -> Handle? {
++        guard case .object = json, let x = json["x"].double, let y = json["y"].double,
++              x.isFinite, y.isFinite else { return nil }
++        return Handle(x: x, y: y, enabled: json["enabled"].bool ?? true)
++    }
++
++    /// The playhead in frames at `seconds`, after looping or mirroring.
++    func frame(at seconds: Double) -> Double? {
++        guard seconds.isFinite, seconds >= 0 else { return nil }
++        let raw = seconds * fps
++        guard raw.isFinite else { return nil }
++        switch mode {
++        case .single:
++            return raw
++        case .loop:
++            return length > 0 ? raw.truncatingRemainder(dividingBy: length) : raw
++        case .mirror:
++            guard length > 0 else { return raw }
++            let position = raw.truncatingRemainder(dividingBy: 2 * length)
++            return position > length ? 2 * length - position : position
++        }
++    }
++
++    /// One component's value at `frame`, or nil before the first key of a single play.
++    func component(_ keys: [Key], at frame: Double) -> Double? {
++        guard let first = keys.first, let last = keys.last else { return nil }
++        if frame < first.frame { return mode == .single ? nil : first.value }
++        if frame >= last.frame { return last.value }
++        // The last key at or before the playhead, and the one after it.
++        var index = 0
++        while index + 1 < keys.count, keys[index + 1].frame <= frame { index += 1 }
++        let from = keys[index], to = keys[index + 1]
++        let span = to.frame - from.frame
++        guard span > 0 else { return to.value }
++        let along = (frame - from.frame) / span
++        let outgoing = from.front.flatMap { $0.enabled ? $0 : nil }
++        let incoming = to.back.flatMap { $0.enabled ? $0 : nil }
++        if outgoing == nil && incoming == nil { return from.value + (to.value - from.value) * along }
++        // Control points of the time and value cubics, time in fractions of the span.
++        let t1 = outgoing.map { min(max($0.x / span, 0), 1) } ?? 1.0 / 3.0
++        let t2 = incoming.map { min(max(1 + $0.x / span, t1), 1) } ?? 2.0 / 3.0
++        let v1 = outgoing.map { from.value + $0.y } ?? from.value + (to.value - from.value) / 3
++        let v2 = incoming.map { to.value + $0.y } ?? to.value - (to.value - from.value) / 3
++        // The time cubic never decreases, so bisection finds its parameter for `along`.
++        var low = 0.0, high = 1.0
++        for _ in 0..<48 {
++            let middle = (low + high) / 2
++            if KeyframeAnimation.cubic(0, t1, t2, 1, middle) < along { low = middle } else { high = middle }
++        }
++        return KeyframeAnimation.cubic(from.value, v1, v2, to.value, (low + high) / 2)
++    }
++
++    private static func cubic(_ p0: Double, _ p1: Double, _ p2: Double, _ p3: Double, _ s: Double) -> Double {
++        let r = 1 - s
++        return r * r * r * p0 + 3 * r * r * s * p1 + 3 * r * s * s * p2 + s * s * s * p3
++    }
++
++    /// The animated value at `seconds`, shaped like `staticValue`: a number stays a number, a
++    /// string of numbers keeps its count of components. Components without a curve, and a
++    /// value that is neither, keep the static value.
++    public func value(at seconds: Double, over staticValue: JSON) -> JSON {
++        guard let frame = frame(at: seconds) else { return staticValue }
++        switch staticValue {
++        case .number(let n):
++            guard let keys = curves[0], let v = component(keys, at: frame) else { return staticValue }
++            return .number(v.isFinite ? v : n)
++        case .string(let text):
++            var parts = text.split(whereSeparator: { $0 == " " || $0 == "\t" }).compactMap { Double($0) }
++            guard !parts.isEmpty else { return staticValue }
++            var changed = false
++            for index in parts.indices {
++                guard let keys = curves[index], let v = component(keys, at: frame), v.isFinite else { continue }
++                parts[index] = v
++                changed = true
++            }
++            return changed ? .string(parts.map { JSON.numberString($0) }.joined(separator: " ")) : staticValue
++        default:
++            return staticValue
+         }
+     }
+ }
+diff -ruN -x SystemAudioCapture.swift -x SpectrumAnalyzer.swift -x ResourceLocator.swift -x Mirage -x wetool _checkouts/mirage/Sources/WEKit/EngineStorage.swift mirage/Sources/WEKit/EngineStorage.swift
+--- _checkouts/mirage/Sources/WEKit/EngineStorage.swift	1970-01-01 06:00:00
++++ mirage/Sources/WEKit/EngineStorage.swift	2026-11-18 04:47:46
+@@ -0,0 +1,44 @@
++// Driftglass local addition (not part of upstream mirage). See ../../PROVENANCE.md, change (a).
++import Foundation
++
++/// Where the engine may write. Nothing in this package picks a location by itself: until the
++/// embedding process calls `configure`, every disk cache is off and script storage lives in
++/// memory only.
++public enum EngineStorage {
++    private static let lock = NSLock()
++    private static var cache: URL?
++    private static var scripts: URL?
++
++    /// `cacheDirectory` receives `shaders/` (compiled shader programs), `audio/` (sound clips
++    /// extracted from a package) and `video/` (the MP4 of a video texture while it plays).
++    /// `scriptStorageDirectory` receives one JSON file per wallpaper with the `localStorage` of its
++    /// scripts. Either may be nil, which switches that kind of writing off.
++    public static func configure(cacheDirectory: URL?, scriptStorageDirectory: URL?) {
++        lock.lock(); defer { lock.unlock() }
++        cache = cacheDirectory?.standardizedFileURL
++        scripts = scriptStorageDirectory?.standardizedFileURL
++    }
++
++    public static var cacheDirectory: URL? {
++        lock.lock(); defer { lock.unlock() }
++        return cache
++    }
++
++    public static var scriptStorageDirectory: URL? {
++        lock.lock(); defer { lock.unlock() }
++        return scripts
++    }
++
++    /// A subdirectory of the cache directory, created on demand. Nil when no cache directory was
++    /// configured or it cannot be created.
++    public static func cacheSubdirectory(_ name: String) -> URL? {
++        guard let base = cacheDirectory else { return nil }
++        let directory = base.appendingPathComponent(name, isDirectory: true)
++        do {
++            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
++        } catch {
++            return nil
++        }
++        return directory
++    }
++}
+diff -ruN -x SystemAudioCapture.swift -x SpectrumAnalyzer.swift -x ResourceLocator.swift -x Mirage -x wetool _checkouts/mirage/Sources/WEKit/ParticleModel.swift mirage/Sources/WEKit/ParticleModel.swift
+--- _checkouts/mirage/Sources/WEKit/ParticleModel.swift	2026-11-18 02:34:39
++++ mirage/Sources/WEKit/ParticleModel.swift	2026-12-01 22:26:07
+@@ -37,6 +37,9 @@
+             case death = "eventdeath"
+             /// Every frame, riding along with the live parent particles.
+             case follow = "eventfollow"
++            /// Driftglass change (l): a system of its own that emits by itself, placed at
++            /// `origin` (with `angles` and `scale`) in the parent's space.
++            case independent = "static"
+         }
+ 
+         public let path: String
+@@ -45,17 +48,27 @@
+         public let probability: Float
+         public let maxCount: Int?
+         public let scale: SIMD3<Float>
++        /// Driftglass change (l): where a static child sits in its parent's space (scene units,
++        /// y up) and how it is turned.
++        public let origin: SIMD3<Float>
++        public let angles: SIMD3<Float>
+ 
+         public init(json: JSON) {
+             path = json["name"].string ?? ""
+             id = json["id"].int ?? 0
+-            // A child with no type is a spawn child; two in the sample corpus
+-            // leave it out.
+-            trigger = Trigger(rawValue: json["type"].string ?? "") ?? .spawn
++            // Driftglass change (l): a child without a type (or with one this engine does not
++            // know) is a static child, as the editor writes it by default. Upstream made it a
++            // spawn child, so a snow storm's fog child put one huge fog sprite at every snow
++            // flake's birth and turned the scene white.
++            trigger = Trigger(rawValue: json["type"].string ?? "") ?? .independent
+             let p = json["probability"].float
+             probability = (p?.isFinite ?? false) ? min(max(p!, 0), 1) : 1
+             maxCount = json["maxcount"].int
+             scale = json["scale"].vec3 ?? SIMD3(repeating: 1)
++            let origin = json["origin"].vec3 ?? .zero
++            self.origin = origin.x.isFinite && origin.y.isFinite && origin.z.isFinite ? origin : .zero
++            let angles = json["angles"].vec3 ?? .zero
++            self.angles = angles.x.isFinite && angles.y.isFinite && angles.z.isFinite ? angles : .zero
+         }
+     }
+ 
+@@ -171,6 +184,17 @@
+         case turbulentVelocity(speedMin: Float, speedMax: Float, scale: Float, offset: Float,
+                                forward: SIMD3<Float>, right: SIMD3<Float>, up: SIMD3<Float>,
+                                timeScale: Float, phaseMin: Float, phaseMax: Float)
++        /// Driftglass change (h): "Position around control point". The n-th particle is put at
++        /// the fraction n / `count` of a circle (fractional counts drift), mapped into `bounds`,
++        /// around the control point in the plane normal to `axis`, at the distance the emitter
++        /// gave it from that point; `speedMin`...`speedMax` is a velocity in the frame of that
++        /// spot (x along the circle, y away from the centre, z along the axis).
++        case sequenceAroundControlPoint(SequenceAround)
++        /// Driftglass change (h): "Position between control points". The n-th particle is moved
++        /// along the line from `controlPointStart` to `controlPointEnd` by the fraction n / (`count` - 1),
++        /// mapped into `bounds`, keeping the emitter's offset; optionally on an arc, and with the
++        /// emitter offset, velocity and size reduced towards the two ends.
++        case sequenceBetweenControlPoints(SequenceBetween)
+         case unsupported(String)
+ 
+         init(json: JSON) {
+@@ -206,12 +230,157 @@
+                                           timeScale: json["timescale"].float ?? 1,
+                                           phaseMin: json["phasemin"].float ?? 0,
+                                           phaseMax: json["phasemax"].float ?? 0.1)
++            case "mapsequencearoundcontrolpoint":
++                self = .sequenceAroundControlPoint(SequenceAround(json: json))
++            case "mapsequencebetweencontrolpoints":
++                self = .sequenceBetweenControlPoints(SequenceBetween(json: json))
+             default:
+                 self = .unsupported(name)
+             }
+         }
+     }
+ 
++    /// How a sequence goes on after its last position: from the start again, or back.
++    public enum SequenceLimit: Equatable {
++        case repeating, mirror
++        init(_ text: String?) { self = text?.lowercased() == "mirror" ? .mirror : .repeating }
++    }
++
++    /// Bounded to a usable range: these come from third-party files.
++    static func sequenceCount(_ json: JSON, default value: Float) -> Float {
++        guard let count = json["count"].float, count.isFinite, count > 0 else { return value }
++        return min(count, 65_536)
++    }
++
++    static func sequenceBounds(_ json: JSON) -> SIMD2<Float> {
++        guard let b = json["bounds"].vec2, b.x.isFinite, b.y.isFinite else { return SIMD2(0, 1) }
++        return b
++    }
++
++    /// The fraction of the n-th particle of a sequence of `count` positions: `n / steps` within
++    /// one pass, wrapping (repeat) or going back (mirror), where a circle has `count` steps per
++    /// pass (it closes on itself) and a line `count - 1` (both ends are positions).
++    public static func sequenceFraction(index: UInt64, count: Float, closed: Bool, limit: SequenceLimit) -> Float {
++        let steps = closed ? count : max(count - 1, 1)
++        guard steps.isFinite, steps > 0 else { return 0 }
++        let position = Double(index % 1_000_000_007) / Double(steps)
++        switch limit {
++        case .repeating:
++            if !closed, count >= 2, count == count.rounded() {
++                // A line of whole positions: 0, 1/(c-1), ..., 1, then 0 again.
++                let k = Double(index % UInt64(count))
++                return Float(k / Double(steps))
++            }
++            return Float(position - position.rounded(.down))
++        case .mirror:
++            let phase = position.truncatingRemainder(dividingBy: 2)
++            return Float(phase <= 1 ? phase : 2 - phase)
++        }
++    }
++
++    /// Where the `sequenceIndex`-th particle of a "position around control point" goes: on the
++    /// circle about `centre` in the plane normal to `axis` (a unit vector, in the caller's space),
++    /// at the distance from the axis the emitter gave it, keeping its offset along the axis.
++    /// Also the frame of that spot, for the initializer's velocity.
++    public static func placeAround(_ sequence: SequenceAround, position: SIMD3<Float>, centre: SIMD3<Float>,
++                                   axis: SIMD3<Float>, sequenceIndex: UInt64)
++        -> (position: SIMD3<Float>, radial: SIMD3<Float>, tangent: SIMD3<Float>, axis: SIMD3<Float>)? {
++        let f = sequenceFraction(index: sequenceIndex, count: sequence.count, closed: true, limit: sequence.limit)
++        let fraction = sequence.bounds.x + (sequence.bounds.y - sequence.bounds.x) * f
++        let angle = fraction * 2 * Float.pi
++        let helper: SIMD3<Float> = abs(axis.x) < 0.9 ? SIMD3(1, 0, 0) : SIMD3(0, 1, 0)
++        let u = simd_normalize(helper - axis * simd_dot(helper, axis))
++        let v = simd_cross(axis, u)
++        let offset = position - centre
++        let along = simd_dot(offset, axis)
++        let radius = simd_length(offset - axis * along)
++        let radial = cos(angle) * u + sin(angle) * v
++        let placed = centre + axis * along + radial * radius
++        guard placed.x.isFinite, placed.y.isFinite, placed.z.isFinite else { return nil }
++        return (placed, radial, simd_cross(axis, radial), axis)
++    }
++
++    /// Where the `sequenceIndex`-th particle of a "position between control points" goes: its
++    /// offset from `start` (the emitter's) carried to the point of the line at its fraction,
++    /// bent by the arc when it has one, and the envelope (0 at the ends, 1 in the middle) that
++    /// the "reduce" options scale by.
++    public static func placeBetween(_ sequence: SequenceBetween, position: SIMD3<Float>, start: SIMD3<Float>,
++                                    end: SIMD3<Float>, arcSide: SIMD3<Float>?, sequenceIndex: UInt64)
++        -> (position: SIMD3<Float>, envelope: Float)? {
++        let f = sequenceFraction(index: sequenceIndex, count: sequence.count, closed: false, limit: sequence.limit)
++        let fraction = sequence.bounds.x + (sequence.bounds.y - sequence.bounds.x) * f
++        let envelope = max(0, sin(Float.pi * min(max(fraction, 0), 1)))
++        var offset = position - start
++        if sequence.reducesPosition { offset *= envelope }
++        var point = start + (end - start) * fraction
++        if sequence.hasArc, sequence.arcAmount != 0 {
++            let line = end - start
++            let length = simd_length(line)
++            var side = arcSide ?? SIMD3(-line.y, line.x, 0)
++            if length > 0.0001 { side -= line * (simd_dot(side, line) / (length * length)) }
++            let sideLength = simd_length(side)
++            if length > 0.0001, sideLength > 0.0001 {
++                point += side / sideLength * (sequence.arcAmount * length * envelope)
++            }
++        }
++        let placed = point + offset
++        guard placed.x.isFinite, placed.y.isFinite, placed.z.isFinite else { return nil }
++        return (placed, envelope)
++    }
++
++    public struct SequenceAround {
++        public let count: Float
++        public let controlPoint: Int
++        public let bounds: SIMD2<Float>
++        public let axis: SIMD3<Float>
++        public let speedMin: SIMD3<Float>
++        public let speedMax: SIMD3<Float>
++        public let limit: SequenceLimit
++
++        public init(json: JSON) {
++            count = WEParticleSystem.sequenceCount(json, default: 8)
++            controlPoint = json["controlpoint"].int ?? 0
++            bounds = WEParticleSystem.sequenceBounds(json)
++            let a = json["axis"].vec3 ?? SIMD3(0, 0, 1)
++            axis = (a.x.isFinite && a.y.isFinite && a.z.isFinite && simd_length(a) > 0.0001) ? simd_normalize(a) : SIMD3(0, 0, 1)
++            speedMin = json["speedmin"].vec3 ?? .zero
++            speedMax = json["speedmax"].vec3 ?? (json["speedmin"].vec3 ?? .zero)
++            limit = SequenceLimit(json["limitbehavior"].string)
++        }
++    }
++
++    public struct SequenceBetween {
++        public let count: Float
++        public let controlPointStart: Int
++        public let controlPointEnd: Int
++        public let bounds: SIMD2<Float>
++        public let limit: SequenceLimit
++        /// `flags`: 1 reduce the emitter offset towards the ends, 2 the velocity, 4 the size,
++        /// 8 draw the path as an arc (read from the editor's option order; not checked against
++        /// Wallpaper Engine itself).
++        public let flags: Int
++        public let arcAmount: Float
++        /// Towards which side the arc bends; nil: perpendicular to the line in the picture plane.
++        public let arcDirection: SIMD3<Float>?
++
++        public var reducesPosition: Bool { flags & 1 != 0 }
++        public var reducesVelocity: Bool { flags & 2 != 0 }
++        public var reducesSize: Bool { flags & 4 != 0 }
++        public var hasArc: Bool { flags & 8 != 0 }
++
++        public init(json: JSON) {
++            count = WEParticleSystem.sequenceCount(json, default: 2)
++            controlPointStart = json["controlpointstart"].int ?? 0
++            controlPointEnd = json["controlpointend"].int ?? 1
++            bounds = WEParticleSystem.sequenceBounds(json)
++            limit = SequenceLimit(json["limitbehavior"].string)
++            flags = json["flags"].int ?? 0
++            let amount = json["arcamount"].float ?? 0
++            arcAmount = amount.isFinite ? max(-10, min(10, amount)) : 0
++            arcDirection = json["arcdirection"].vec3
++        }
++    }
++
+     // MARK: Operator
+ 
+     public enum Operator {
+@@ -401,6 +570,17 @@
+             count = bounded("count", upTo: 100)
+             if let c = json["color"].vec3 { color = c / 255 }
+             if let c = json["colorn"].vec3 { colorMultiplier = c }
++            // Driftglass change (l): `controlpoint0` to `controlpoint7` move this instance's
++            // control points (the editor writes them when a point is dragged in the scene). The
++            // value is in the space the point's own flags name, like its `offset`.
++            for index in 0..<8 {
++                if let point = json["controlpoint\(index)"].vec3, point.x.isFinite, point.y.isFinite, point.z.isFinite {
++                    controlPoints[index] = point
++                }
++            }
+         }
++
++        /// Driftglass change (l): control point positions this instance overrides, by id.
++        public var controlPoints: [Int: SIMD3<Float>] = [:]
+     }
+ }
+diff -ruN -x SystemAudioCapture.swift -x SpectrumAnalyzer.swift -x ResourceLocator.swift -x Mirage -x wetool _checkouts/mirage/Sources/WEKit/PuppetModel.swift mirage/Sources/WEKit/PuppetModel.swift
+--- _checkouts/mirage/Sources/WEKit/PuppetModel.swift	2026-11-18 02:34:39
++++ mirage/Sources/WEKit/PuppetModel.swift	2026-12-01 22:35:11
+@@ -485,7 +485,7 @@
+         guard c.skip(8) else { return nil }                 // two i32, both 1 in every file seen
+         guard let materialPath = c.sizedString() else { return nil }
+         guard c.skip(4) else { return nil }                 // i32 0
+-        guard let layout = vertexLayout(&c) else { return nil }
++        guard let layout = vertexLayout(&c, headerWord: UInt32(bitPattern: flag)) else { return nil }
+         guard let rawVertices = vertices(&c, layout: layout) else { return nil }
+         guard let rawIndices = indices(&c) else { return nil }
+         guard let bones = bones(&c) else { return nil }
+@@ -537,9 +537,21 @@
+ 
+     /// The herald word picks the vertex stride. Files that do not open with the
+     /// standard value carry a run of unknown words before the alternate one.
+-    private static func vertexLayout(_ c: inout Cursor) -> VertexLayout? {
++    private static func vertexLayout(_ c: inout Cursor, headerWord: UInt32) -> VertexLayout? {
++        let start = c.offset
+         guard var value = c.u32() else { return nil }
+         if value == standardHerald { return .standard }
++        // Driftglass change (n): an MDLV0013 puppet has no herald here: the header's word after
++        // the tag is the herald, and this word is already the vertex block's byte count. The
++        // scan below then ran into the vertices and the puppet "could not be parsed" (the
++        // layer drew its atlas of parts unskinned: a face in pieces).
++        let header: VertexLayout? = headerWord == standardHerald ? .standard
++            : headerWord == alternateHerald ? .alternate : nil
++        if value != alternateHerald, let header, value > 0, Int(value) % header.stride == 0,
++           Int(value) <= c.remaining {
++            guard c.seek(start) else { return nil }
++            return header
++        }
+         var scanned = 0
+         while value != alternateHerald {
+             guard scanned < maximumHeraldScan, let next = c.u32() else { return nil }
+diff -ruN -x SystemAudioCapture.swift -x SpectrumAnalyzer.swift -x ResourceLocator.swift -x Mirage -x wetool _checkouts/mirage/Sources/WEKit/SceneModel.swift mirage/Sources/WEKit/SceneModel.swift
+--- _checkouts/mirage/Sources/WEKit/SceneModel.swift	2026-11-18 02:34:39
++++ mirage/Sources/WEKit/SceneModel.swift	2026-12-01 20:48:39
+@@ -111,7 +111,8 @@
+     public init(json: JSON) {
+         id = json["id"].int ?? 0
+         combos = WEMaterialPass.parseCombos(json["combos"])
+-        constantShaderValues = json["constantshadervalues"].object ?? [:]
++        constantShaderValues = WEMaterialPass.bindingUserShaderValues(json["usershadervalues"],
++                                                                      to: json["constantshadervalues"].object ?? [:])
+         textures = WEMaterialPass.parseTextures(json["textures"])
+         userTextures = WEMaterialPass.parseTextures(json["usertextures"])
+     }
+@@ -320,7 +321,29 @@
+         textures = WEMaterialPass.parseTextures(json["textures"])
+         userTextures = WEMaterialPass.parseTextures(json["usertextures"])
+         combos = WEMaterialPass.parseCombos(json["combos"])
+-        constantShaderValues = json["constantshadervalues"].object ?? [:]
++        constantShaderValues = WEMaterialPass.bindingUserShaderValues(json["usershadervalues"],
++                                                                      to: json["constantshadervalues"].object ?? [:])
++    }
++
++    /// Driftglass change (g): `usershadervalues` maps a user property to a shader constant's
++    /// material key (`"flagcolor1": "color2"`, `"schemecolor": "tint"`; the stock scenes' properties
++    /// are the keys): the constant takes the property's value, as a `{"user": ..., "value": ...}`
++    /// entry of `constantshadervalues` does. It was ignored, so such constants kept the shader's
++    /// default (a stock scene's sky drew in its default blue instead of the colour the user
++    /// chose). A constant the pass already binds to a property or a script keeps its own
++    /// binding; a fixed value stays the fallback.
++    static func bindingUserShaderValues(_ user: JSON, to constants: [String: JSON]) -> [String: JSON] {
++        guard let mapping = user.object, !mapping.isEmpty else { return constants }
++        var merged = constants
++        for (property, materialKey) in mapping.sorted(by: { $0.key < $1.key }) {
++            let name = property.trimmingCharacters(in: .whitespaces)
++            guard !name.isEmpty, let key = materialKey.string?.trimmingCharacters(in: .whitespaces), !key.isEmpty else { continue }
++            let existing = merged[key] ?? .null
++            if DynamicValue.parse(existing).isBound { continue }
++            let fallback: JSON = existing.object != nil ? existing["value"] : existing
++            merged[key] = .object(["user": .string(name), "value": fallback])
++        }
++        return merged
+     }
+ 
+     static func parseTextures(_ json: JSON) -> [String?] {
+diff -ruN -x SystemAudioCapture.swift -x SpectrumAnalyzer.swift -x ResourceLocator.swift -x Mirage -x wetool _checkouts/mirage/Sources/WEKit/ScriptEngine.swift mirage/Sources/WEKit/ScriptEngine.swift
+--- _checkouts/mirage/Sources/WEKit/ScriptEngine.swift	2026-11-18 02:34:39
++++ mirage/Sources/WEKit/ScriptEngine.swift	2026-12-01 21:56:43
+@@ -105,7 +105,9 @@
+         let machine: JSVirtualMachine? = JSVirtualMachine()
+         self.virtualMachine = machine
+         self.context = (machine.flatMap { JSContext(virtualMachine: $0) } ?? JSContext()) ?? JSContext()
+-        self.storage = (UserDefaults.standard.dictionary(forKey: storageKey) as? [String: String]) ?? [:]
++        // Driftglass change (a): script storage is a JSON file in the directory the embedding
++        // process named (EngineStorage), not UserDefaults. Without a directory it is memory only.
++        self.storage = ScriptEngine.loadStorage(key: storageKey)
+ 
+         installExceptionHandler()
+         installNativeBridge()
+@@ -371,6 +373,48 @@
+ 
+     private var globalThis: JSValue? { context.globalObject }
+ 
++    // MARK: Driftglass change (i)
++
++    /// Text of two to four numbers separated by spaces: how `scene.json` writes a vector.
++    static func isVectorShaped(_ value: JSON) -> Bool {
++        guard case .string(let text) = value else { return false }
++        let parts = text.split(whereSeparator: { $0 == " " || $0 == "\t" })
++        return (2...4).contains(parts.count) && parts.allSatisfy { Double($0)?.isFinite == true }
++    }
++
++    /// Hands the scripts every scene object's configuration as `scene.json` holds it, in scene
++    /// order, by the name `thisScene.getLayer` takes (`thisScene.getInitialLayerConfig`).
++    public func setInitialLayerConfigs(_ objects: [(name: String, configuration: JSON)]) {
++        guard let configs = context.evaluateScript("Object.create(null)"), configs.isObject else { return }
++        var order: [String] = []
++        for object in objects {
++            order.append(object.name)
++            if configs.objectForKeyedSubscript(object.name)?.isUndefined ?? true {
++                configs.setObject(object.configuration.anyValue, forKeyedSubscript: object.name as NSString)
++            }
++        }
++        context.setObject(configs, forKeyedSubscript: "__weInitialConfigs" as NSString)
++        context.setObject(order, forKeyedSubscript: "__weLayerOrder" as NSString)
++    }
++
++    /// What scripts asked `thisScene.createLayer` for since the last call (asset paths, or a
++    /// word for a configuration without one), which it also clears.
++    public func takeCreatedLayerRequests() -> [String] {
++        guard let value = context.evaluateScript("(function(){var k=globalThis.__weCreatedLayers;globalThis.__weCreatedLayers=[];return k;})()"),
++              value.isArray, let names = value.toArray() as? [String] else { return [] }
++        return names
++    }
++
++    /// The sound state scripts set per layer (`playing`, `paused`, `stopped`) when one changed
++    /// since the last call, else nil.
++    public func takeSoundStates() -> [String: String]? {
++        guard let dirty = globalThis?.objectForKeyedSubscript("__weSoundDirty"), dirty.toBool() else { return nil }
++        context.evaluateScript("globalThis.__weSoundDirty = false;")
++        guard let states = globalThis?.objectForKeyedSubscript("__weSoundStates"),
++              let dictionary = states.toDictionary() as? [String: String] else { return [:] }
++        return dictionary
++    }
++
+     /// Layer names a script has written to since this was last called, which it
+     /// also clears. Seeding counts as a write, so the caller clears it once
+     /// after setting a scene up.
+@@ -399,7 +443,12 @@
+         // it alone would be overwritten with the stored default every frame.
+         if record.lastCurrent != current {
+             record.lastCurrent = current
+-            record.layer.setObject(jsValue(for: current, isVector: record.isVectorValued),
++            // Driftglass change (i): a value of two to four numbers ("1.00000 1.00000", a
++            // shader constant's) reaches the script as a Vec2/3/4 whatever it is called, as in
++            // Wallpaper Engine; it was handed over as text unless its name was a known vector.
++            let vector = record.isVectorValued
++                || (record.propertyName.lowercased() != "text" && ScriptEngine.isVectorShaped(current))
++            record.layer.setObject(jsValue(for: current, isVector: vector),
+                                    forKeyedSubscript: record.propertyName as NSString)
+         }
+         context.setObject(record.properties, forKeyedSubscript: "__weScriptProperties" as NSString)
+@@ -720,6 +769,14 @@
+             self.persistStorage()
+         }
+         context.setObject(storageClear, forKeyedSubscript: "__weStorageClear" as NSString)
++
++        // Driftglass change (i): removes the keys that start with a prefix (ILocalStorage.clear).
++        let storageClearPrefix: @convention(block) (String) -> Void = { [weak self] prefix in
++            guard let self else { return }
++            for key in self.storage.keys where key.hasPrefix(prefix) { self.storage.removeValue(forKey: key) }
++            self.persistStorage()
++        }
++        context.setObject(storageClearPrefix, forKeyedSubscript: "__weStorageClearPrefix" as NSString)
+     }
+ 
+     private func setStorage(key: String, value: String) {
+@@ -733,9 +790,35 @@
+     }
+ 
+     private func persistStorage() {
+-        UserDefaults.standard.set(storage, forKey: storageKey)
++        guard let file = ScriptEngine.storageFile(key: storageKey) else { return }
++        guard let data = try? JSONSerialization.data(withJSONObject: storage, options: [.sortedKeys]) else { return }
++        do {
++            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
++            try data.write(to: file, options: .atomic)
++        } catch {
++            record("localStorage could not be saved: \(error.localizedDescription)")
++        }
+     }
+ 
++    /// `<script storage directory>/<key>.json`; the key is already restricted to letters, digits,
++    /// `-`, `_` and `.` by `sanitizedIdentifier`.
++    private static func storageFile(key: String) -> URL? {
++        EngineStorage.scriptStorageDirectory?.appendingPathComponent(key + ".json")
++    }
++
++    private static func loadStorage(key: String) -> [String: String] {
++        guard let file = storageFile(key: key),
++              let size = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize,
++              size <= maximumStorageEntries * (maximumStorageValueLength * 4 + 1024),
++              let data = try? Data(contentsOf: file),
++              let object = try? JSONSerialization.jsonObject(with: data) as? [String: String] else { return [:] }
++        var out: [String: String] = [:]
++        for (name, value) in object where out.count < maximumStorageEntries && !name.isEmpty && name.count <= 256 {
++            out[name] = String(value.prefix(maximumStorageValueLength))
++        }
++        return out
++    }
++
+     private static func sanitizedIdentifier(_ value: String?) -> String? {
+         guard let value else { return nil }
+         let allowed = value.filter { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }
+@@ -1257,6 +1340,10 @@
+     globalThis.requestAnimationFrame = function (callback) { return __weSetTimer(callback, 0, false); };
+     globalThis.cancelAnimationFrame = globalThis.clearTimeout;
+ 
++    function __weStorageKey(key, location) {
++        return 'we.' + (location === 'global' ? 'global' : 'screen') + '.' + String(key);
++    }
++
+     globalThis.localStorage = {
+         getItem: function (key) {
+             var value = __weStorageGet(String(key));
+@@ -1264,7 +1351,32 @@
+         },
+         setItem: function (key, value) { __weStorageSet(String(key), __weText(value)); },
+         removeItem: function (key) { __weStorageRemove(String(key)); },
+-        clear: function () { __weStorageClear(); },
++        clear: function (location) {
++            // Driftglass change (i): ILocalStorage.clear(location) clears that location only,
++            // LOCATION_SCREEN when none is given (as get, set and delete); global values stay.
++            __weStorageClearPrefix(__weStorageKey('', location));
++        },
++        // Driftglass change (i): ILocalStorage of the SceneScript reference: values of any kind
++        // (kept as JSON text) under a location, LOCATION_SCREEN by default. This host draws on
++        // one screen, so the two locations are two separate sets of keys of the same store.
++        LOCATION_GLOBAL: 'global',
++        LOCATION_SCREEN: 'screen',
++        get: function (key, location) {
++            var text = __weStorageGet(__weStorageKey(key, location));
++            if (typeof text === 'undefined' || text === null) { return undefined; }
++            try { return JSON.parse(text); } catch (error) { return undefined; }
++        },
++        set: function (key, value, location) {
++            var text = JSON.stringify(value);
++            if (typeof text === 'undefined') { __weStorageRemove(__weStorageKey(key, location)); return; }
++            __weStorageSet(__weStorageKey(key, location), text);
++        },
++        'delete': function (key, location) {
++            var name = __weStorageKey(key, location);
++            var had = __weStorageGet(name);
++            __weStorageRemove(name);
++            return !(typeof had === 'undefined' || had === null);
++        },
+         key: function () { return null; }
+     };
+ 
+@@ -1280,20 +1392,32 @@
+         setInterval: globalThis.setInterval,
+         clearTimeout: globalThis.clearTimeout,
+         clearInterval: globalThis.clearTimeout,
++        AUDIO_RESOLUTION_16: 16,
++        AUDIO_RESOLUTION_32: 32,
++        AUDIO_RESOLUTION_64: 64,
+         registerAudioBuffers: function (resolution) {
+             // Mirage has no system audio capture yet, so the buffer stays flat
+             // rather than missing: scripts read it without a guard.
++            // Driftglass change (i): `average`, `left` and `right` are each a Float32Array of
++            // `resolution` levels, as the SceneScript reference defines AudioBuffers (scripts
++            // index `average[i]` and call `average.forEach`; it was the number 0).
+             var count = Math.max(1, Math.min(4096, Math.floor(__weNumber(resolution, 16))));
+-            var zeros = [];
+-            for (var i = 0; i < count; i++) { zeros.push(0); }
+             return {
+-                average: 0,
++                average: new Float32Array(count),
+                 length: count,
+-                left: zeros.slice(),
+-                right: zeros.slice(),
+-                buffer: zeros.slice()
++                left: new Float32Array(count),
++                right: new Float32Array(count),
++                buffer: new Float32Array(count)
+             };
+         },
++        // Driftglass change (i): `engine.registerAsset(file)` marks an asset as used by layers a
++        // script creates and returns its IAssetHandle, which `thisScene.createLayer` takes.
++        registerAsset: function (file) {
++            var handle = Object.create(null);
++            Object.defineProperty(handle, '__weAsset', { value: String(file), enumerable: false });
++            handle.file = String(file);
++            return handle;
++        },
+         registerNotification: function () {}
+     };
+ 
+@@ -1377,9 +1501,24 @@
+                 setPlaybackSpeed: function () {}
+             };
+         };
++        // Driftglass change (i): ISoundLayer's play, stop, pause and isPlaying. The state of each
++        // layer goes to `__weSoundStates` for the engine's sound player; a layer never told
++        // otherwise plays when it is a sound object (as the scene loads it).
++        var soundCall = function (layer, state) {
++            globalThis.__weSoundStates[String((layer && layer.__weKey) || name)] = state;
++            globalThis.__weSoundDirty = true;
++        };
+         return {
+             name: String(name || ''),
+             visible: true,
++            play: function () { soundCall(this, 'playing'); },
++            stop: function () { soundCall(this, 'stopped'); },
++            pause: function () { soundCall(this, 'paused'); },
++            isPlaying: function () {
++                var state = globalThis.__weSoundStates[String((this && this.__weKey) || name)];
++                if (typeof state === 'undefined') { return !!this && this.__weKind === 'sound'; }
++                return state === 'playing';
++            },
+             alpha: 1,
+             brightness: 1,
+             color: new globalThis.Vec3(1, 1, 1),
+@@ -1439,20 +1578,73 @@
+         return layer;
+     };
+ 
++    globalThis.__weSoundStates = Object.create(null);
++    globalThis.__weSoundDirty = false;
++
+     globalThis.__weGetLayer = function (name) {
+         var key = String(name);
+         if (!globalThis.__weLayers[key]) {
+-            globalThis.__weLayers[key] = globalThis.__weTrackWrites(globalThis.__weMakeLayer(key), key);
++            var layer = globalThis.__weMakeLayer(key);
++            Object.defineProperty(layer, '__weKey', { value: key, enumerable: false });
++            globalThis.__weLayers[key] = globalThis.__weTrackWrites(layer, key);
+         }
+         return globalThis.__weLayers[key];
+     };
+ 
++    // Driftglass change (i): every scene object's configuration as `scene.json` holds it, by the
++    // name scripts address it with, and the objects in scene order (filled by the engine).
++    globalThis.__weInitialConfigs = Object.create(null);
++    globalThis.__weLayerOrder = [];
++    // What scripts asked `createLayer` for, in order; the engine reports it once per asset.
++    globalThis.__weCreatedLayers = [];
++
++    globalThis.__weLayerKey = function (layer) {
++        if (typeof layer === 'string') { return layer; }
++        if (typeof layer === 'number') { return globalThis.__weLayerOrder[Math.floor(layer)]; }
++        if (layer && typeof layer === 'object') { return String(layer.__weKey || layer.name); }
++        return undefined;
++    };
++
++    // Driftglass change (i): a number names the layer at that index in scene order, the same
++    // layer `getInitialLayerConfig(number)` reads, so the layer it returns carries its name.
++    globalThis.__weLayerByNameOrIndex = function (name) {
++        if (typeof name === 'number') {
++            var named = globalThis.__weLayerOrder[Math.floor(name)];
++            if (typeof named === 'string') { return globalThis.__weGetLayer(named); }
++        }
++        return globalThis.__weGetLayer(name);
++    };
++
+     globalThis.thisScene = {
+-        getLayer: function (name) { return globalThis.__weGetLayer(name); },
+-        getObject: function (name) { return globalThis.__weGetLayer(name); },
++        getLayer: function (name) { return globalThis.__weLayerByNameOrIndex(name); },
++        getObject: function (name) { return globalThis.__weLayerByNameOrIndex(name); },
+         getLayerIndex: function () { return 0; },
+         sortLayer: function () {},
+-        createLayer: function (name) { return globalThis.__weMakeLayer(name); },
++        // Driftglass change (i): the initial configuration of an existing layer, a copy of its
++        // object in `scene.json` (SceneScript reference, IScene.getInitialLayerConfig).
++        getInitialLayerConfig: function (layer) {
++            var key = globalThis.__weLayerKey(layer);
++            var config = typeof key === 'undefined' ? undefined : globalThis.__weInitialConfigs[key];
++            return typeof config === 'undefined' ? undefined : JSON.parse(JSON.stringify(config));
++        },
++        // A layer from an asset path, an IAssetHandle or a configuration object. This engine
++        // draws no layer a script creates; what was asked for is reported once.
++        createLayer: function (configuration) {
++            var asset = '';
++            var label = '';
++            if (typeof configuration === 'string') { asset = configuration; }
++            else if (configuration && typeof configuration === 'object') {
++                if (typeof configuration.__weAsset === 'string') { asset = configuration.__weAsset; }
++                else {
++                    var c = configuration;
++                    asset = typeof c.image === 'string' ? c.image : (typeof c.particle === 'string' ? c.particle
++                        : (typeof c.model === 'string' ? c.model : ''));
++                    label = typeof c.text !== 'undefined' ? 'text layer' : (typeof c.name === 'string' ? c.name : 'layer');
++                }
++            }
++            if (globalThis.__weCreatedLayers.length < 256) { globalThis.__weCreatedLayers.push(asset || label || 'layer'); }
++            return globalThis.__weMakeLayer(asset || label);
++        },
+         removeLayer: function () {}
+     };
+ 
+diff -ruN -x SystemAudioCapture.swift -x SpectrumAnalyzer.swift -x ResourceLocator.swift -x Mirage -x wetool _checkouts/mirage/Sources/WEKit/ScriptRuntime.swift mirage/Sources/WEKit/ScriptRuntime.swift
+--- _checkouts/mirage/Sources/WEKit/ScriptRuntime.swift	2026-11-18 02:34:39
++++ mirage/Sources/WEKit/ScriptRuntime.swift	2026-11-29 21:52:12
+@@ -28,6 +28,14 @@
+     ]
+ 
+     private let engine: ScriptEngine
++    /// Driftglass change (i): to tell whether an asset a script creates a layer from exists.
++    private let locator: AssetLocator?
++    private var reportedCreatedLayers = Set<String>()
++
++    /// Driftglass change (i): the sound state scripts gave each layer (`playing`, `paused`,
++    /// `stopped`; ISoundLayer), by layer name, and a counter that moves when it changes.
++    public private(set) var soundStates: [String: String] = [:]
++    public private(set) var soundStatesVersion = 0
+     private let values = ScriptValues()
+     private var bindings: [Int: Binding] = [:]
+     private var registered = Set<Int>()
+@@ -44,6 +52,7 @@
+ 
+     public init(workshopId: String?, canvasSize: SIMD2<Float>, store: PropertyStore?, locator: AssetLocator?) {
+         engine = ScriptEngine(workshopId: workshopId)
++        self.locator = locator
+         engine.canvasSize = canvasSize
+         // Wallpaper Engine's own classes, when the user has the assets folder.
+         // They declare the same names as the built-in fallbacks and shadow
+@@ -78,6 +87,12 @@
+         engine.clearDirtyLayers()
+     }
+ 
++    /// Driftglass change (i): every scene object's configuration, for
++    /// `thisScene.getInitialLayerConfig`. Call before `register`.
++    public func setInitialLayerConfigs(_ objects: [(name: String, configuration: JSON)]) {
++        engine.setInitialLayerConfigs(objects)
++    }
++
+     /// Registers one scripted value. Safe to call twice for the same value.
+     public func register(_ value: DynamicValue, object: String, property: String) {
+         guard let script = value.script, value.scriptID != 0 else { return }
+@@ -106,7 +121,25 @@
+         // Scripts animate layers they do not drive, so their writes only exist
+         // on the JavaScript objects until they are read back here.
+         publishLayerWrites()
++        collectScriptRequests()
+         collectDiagnostics()
++    }
++
++    /// Driftglass change (i): sound states, and the layers scripts created, named once each.
++    private func collectScriptRequests() {
++        if let states = engine.takeSoundStates(), states != soundStates {
++            soundStates = states
++            soundStatesVersion += 1
++        }
++        for asset in engine.takeCreatedLayerRequests() where reportedCreatedLayers.count < 64 {
++            guard reportedCreatedLayers.insert(asset).inserted else { continue }
++            let looksLikeAsset = asset.contains("/") || asset.hasSuffix(".json") || asset.hasSuffix(".mdl")
++            if looksLikeAsset, let locator, !locator.exists(asset) {
++                diagnostics.append("scripts: thisScene.createLayer: \(asset) not found; the scene is drawn without it")
++            } else {
++                diagnostics.append("scripts: thisScene.createLayer(\(asset)): this engine does not draw layers a script creates")
++            }
++        }
+     }
+ 
+     private func publishLayerWrites() {
+diff -ruN -x SystemAudioCapture.swift -x SpectrumAnalyzer.swift -x ResourceLocator.swift -x Mirage -x wetool _checkouts/mirage/Sources/WEKit/ShaderPreprocessor.swift mirage/Sources/WEKit/ShaderPreprocessor.swift
+--- _checkouts/mirage/Sources/WEKit/ShaderPreprocessor.swift	2026-11-18 02:34:39
++++ mirage/Sources/WEKit/ShaderPreprocessor.swift	2026-12-01 20:44:56
+@@ -357,10 +357,51 @@
+     vec4 we_clamp(float x, vec4 a, vec4 b) { return clamp(vec4(x), a, b); }
+     #define clamp we_clamp
+ 
+-    """
++    """ + mixedWidthOverloads
+ 
++    /// Driftglass change (g): HLSL's intrinsics take vectors of different widths and truncate
++    /// every vector argument to the narrowest one (`lerp(float4, float3, float)` is a `float3`
++    /// lerp); GLSL has no such overload and glslang answers "no matching overloaded function".
++    /// One overload per combination of widths that the matched-width wrappers above do not
++    /// cover, each truncating its vector arguments to the narrowest and calling the matched one.
++    static let mixedWidthOverloads: String = {
++        let widths = [2, 3, 4]
++        func type(_ n: Int) -> String { n == 1 ? "float" : "vec\(n)" }
++        func cut(_ name: String, from n: Int, to w: Int) -> String {
++            n == 1 || n == w ? name : "\(name).\(String("xyzw".prefix(w)))"
++        }
++        var out = "// Driftglass change (g): HLSL truncation of vector arguments of different widths.\n"
++        // Two vector arguments of different widths.
++        for function in ["we_min", "we_max", "we_step", "we_pow"] {
++            for a in widths { for b in widths where a != b {
++                let w = min(a, b)
++                out += "\(type(w)) \(function)(\(type(a)) a, \(type(b)) b) { return \(function)(\(cut("a", from: a, to: w)), \(cut("b", from: b, to: w))); }\n"
++            } }
++        }
++        // mix(a, b, t): t is a scalar or a vector; covered already are equal widths with a scalar
++        // or an equal-width t.
++        for a in widths { for b in widths { for t in [1] + widths {
++            if a == b && (t == 1 || t == a) { continue }
++            let w = t == 1 ? min(a, b) : min(a, b, t)
++            out += "\(type(w)) we_mix(\(type(a)) a, \(type(b)) b, \(type(t)) t) { return we_mix(\(cut("a", from: a, to: w)), \(cut("b", from: b, to: w)), \(cut("t", from: t, to: w))); }\n"
++        } } }
++        // clamp(x, lo, hi) and smoothstep(lo, hi, x) with three vectors of not all the same width.
++        for function in ["we_clamp", "we_smoothstep"] {
++            for a in widths { for b in widths { for c in widths where !(a == b && b == c) {
++                let w = min(a, b, c)
++                out += "\(type(w)) \(function)(\(type(a)) a, \(type(b)) b, \(type(c)) c) { return \(function)(\(cut("a", from: a, to: w)), \(cut("b", from: b, to: w)), \(cut("c", from: c, to: w))); }\n"
++            } } }
++        }
++        return out
++    }()
++
+     /// GLSL 4.5 keywords that Wallpaper Engine's dialect allows as identifiers.
+     private static let reservedWordRegex = try! NSRegularExpression(pattern: #"\b(sample|filter|input|output|buffer|shared|resource|patch|precise|half|fixed|unsigned|long|short|common|partition|active|packed|inline|noinline|volatile|static|extern|external|interface|using|this|template|class|union|enum|typedef|goto|sizeof|cast|namespace|superp|public|subroutine|coherent|restrict|readonly|writeonly)\b"#)
++    /// Driftglass change (g): C++'s alternative operator tokens (`and`, `or`, `xor`, ...) are
++    /// identifiers in Wallpaper Engine's shader language and pass glslang and SPIRV-Cross, but
++    /// the Metal compiler reads them as operators (`vec2 or = ...` is refused, "expected
++    /// unqualified-id"). `not` only where it is no call: `not(bvec)` is a GLSL function.
++    private static let operatorWordRegex = try! NSRegularExpression(pattern: #"\b(and|and_eq|bitand|bitor|compl|not_eq|or|or_eq|xor|xor_eq|not(?!\s*\())\b"#)
+     private static let textureIdentRegex = try! NSRegularExpression(pattern: #"\btexture\b(?!\s*\()"#)
+     private static let comboTernaryRegex = try! NSRegularExpression(pattern: #"\b([A-Z][A-Z0-9_]{2,})\s*\?"#)
+ 
+@@ -383,6 +424,7 @@
+                 // are NOT patched here: `ShaderRepair` fixes them from glslang's
+                 // line/column diagnostics, which is precise where a regex is not.
+                 line = reservedWordRegex.stringByReplacingMatches(in: line, range: NSRange(location: 0, length: (line as NSString).length), withTemplate: "we_$1")
++                line = operatorWordRegex.stringByReplacingMatches(in: line, range: NSRange(location: 0, length: (line as NSString).length), withTemplate: "we_$1")
+                 if !trimmed.hasPrefix("#") {
+                     line = comboTernaryRegex.stringByReplacingMatches(in: line, range: NSRange(location: 0, length: (line as NSString).length), withTemplate: "(($1) != 0) ?")
+                 }
+@@ -514,6 +556,13 @@
+         return assignments
+     }
+ 
++    /// Whether `name` occurs in `text` as a whole identifier.
++    static func containsIdentifier(_ text: String, _ name: String) -> Bool {
++        guard !name.isEmpty else { return false }
++        let escaped = NSRegularExpression.escapedPattern(for: name)
++        return text.range(of: "(?<![A-Za-z0-9_])\(escaped)(?![A-Za-z0-9_])", options: .regularExpression) != nil
++    }
++
+     private static func insertPrologue(_ source: inout String, _ statements: [String]) {
+         guard !statements.isEmpty,
+               let m = mainRegex.firstMatch(in: source, range: NSRange(source.startIndex..., in: source)),
+@@ -577,6 +626,26 @@
+         if !extraVertexOutputs.isEmpty {
+             // Declare before main so the interface is complete; values are undefined but never read.
+             vLines.insert(extraVertexOutputs.joined(separator: "\n"), at: 0)
++        }
++        // Driftglass change (g): a varying the vertex shader declares is visible to the fragment
++        // shader of the same pass even when the fragment shader never declares it (Wallpaper
++        // Engine compiles such shaders; `effects/foliagesway` of some packages reads `v_Bounds`
++        // that only its vertex shader declares). It becomes a fragment input at the vertex
++        // shader's location, of the vertex shader's type.
++        let fragmentNames = Set(fVaryings.map(\.name))
++        let fragmentText = fLines.joined(separator: "\n")
++        var implicitInputs: [String] = []
++        for d in vVaryings where !fragmentNames.contains(d.name) {
++            guard let loc = varyingLocations[d.name], containsIdentifier(fragmentText, d.name) else { continue }
++            // A fragment shader that declares a variable of that name itself means its own.
++            let declaration = "\\b(float|int|uint|bool|[iub]?vec[234]|mat[234](x[234])?|sampler[A-Za-z0-9]*)\\s+"
++                + "\(NSRegularExpression.escapedPattern(for: d.name))\\s*[;=\\[,)]"
++            guard fragmentText.range(of: declaration, options: .regularExpression) == nil else { continue }
++            let integer = d.type.hasPrefix("int") || d.type.hasPrefix("uint") || d.type.hasPrefix("ivec") || d.type.hasPrefix("uvec")
++            implicitInputs.append("layout(location = \(loc)) \(integer ? "flat " : "")in \(d.type) \(d.name)\(d.array);")
++        }
++        if !implicitInputs.isEmpty {
++            fLines.insert(implicitInputs.joined(separator: "\n"), at: 0)
+         }
+ 
+         // --- samplers ---
+diff -ruN -x SystemAudioCapture.swift -x SpectrumAnalyzer.swift -x ResourceLocator.swift -x Mirage -x wetool _checkouts/mirage/Sources/WEKit/ShaderRepair.swift mirage/Sources/WEKit/ShaderRepair.swift
+--- _checkouts/mirage/Sources/WEKit/ShaderRepair.swift	2026-11-18 02:34:39
++++ mirage/Sources/WEKit/ShaderRepair.swift	2026-11-29 21:46:55
+@@ -112,7 +112,13 @@
+                 start = i
+                 i -= 1
+                 // A function call: the identifier before '(' belongs to the expression.
++                let parenthesis = start
+                 while i >= 0, isIdentChar(chars[i]) { start = i; i -= 1 }
++                // Driftglass change (g): `return(a) * b` is no call of a function `return`.
++                if ShaderRepair.statementKeywords.contains(String(chars[start..<parenthesis])) {
++                    start = parenthesis
++                    break
++                }
+                 continue
+             }
+             if isIdentChar(c) {
+@@ -188,12 +194,13 @@
+     /// source, or nil when nothing could be done.
+     public static func apply(diagnostics: [Diagnostic], to source: String) -> (String, String)? {
+         var lines = source.components(separatedBy: "\n")
++        let samplers = sampler2DNames(in: lines)
+         for diag in diagnostics where diag.isError {
+             // glslang counts from 1, but has been observed to report the index of
+             // the line as well; try the exact line first, then its neighbours.
+             for candidate in [diag.line - 1, diag.line, diag.line - 2] {
+                 guard candidate >= 0, candidate < lines.count else { continue }
+-                if let (edited, note) = repair(diag, line: lines[candidate]) {
++                if let (edited, note) = repair(diag, line: lines[candidate], samplers2D: samplers) {
+                     lines[candidate] = edited
+                     return (lines.joined(separator: "\n"), "line \(candidate + 1): \(note)")
+                 }
+@@ -206,16 +213,172 @@
+         return nil
+     }
+ 
+-    private static func repair(_ diag: Diagnostic, line: String) -> (String, String)? {
++    private static func repair(_ diag: Diagnostic, line: String, samplers2D: Set<String>) -> (String, String)? {
+         if diag.message.contains("wrong operand types") {
+             return repairBinaryOperator(diag, line: line)
+         }
+         if ShaderRepair.assignmentTokens.contains(diag.token) && diag.message.contains("cannot convert from") {
+             return repairAssignment(diag, line: line)
+         }
++        if diag.token == "[]" && diag.message.contains("scalar integer expression required") {
++            return repairFloatIndex(diag, line: line)
++        }
++        if ShaderRepair.samplingFunctions.contains(diag.token) && diag.message.contains("no matching overloaded function found") {
++            return repairSampleCoordinate(diag, line: line, samplers2D: samplers2D)
++        }
+         return nil
+     }
+ 
++    // MARK: Driftglass change (g)
++
++    /// `uniform sampler2D NAME` declarations of the source, after the preprocessor's rewrite.
++    static func sampler2DNames(in lines: [String]) -> Set<String> {
++        var names = Set<String>()
++        for line in lines {
++            guard let r = line.range(of: #"uniform\s+(?:(?:lowp|mediump|highp)\s+)?sampler2D\s+([A-Za-z_]\w*)"#,
++                                     options: .regularExpression) else { continue }
++            if let name = line[r].split(whereSeparator: { $0 == " " || $0 == "\t" }).last { names.insert(String(name)) }
++        }
++        return names
++    }
++
++    /// Index of the bracket or parenthesis that closes the one opened at `open`, or nil.
++    private static func matchingClose(_ chars: [Character], open: Int) -> Int? {
++        let opening = chars[open]
++        let closing: Character = opening == "[" ? "]" : ")"
++        var depth = 0
++        var i = open
++        while i < chars.count {
++            if chars[i] == opening { depth += 1 }
++            else if chars[i] == closing {
++                depth -= 1
++                if depth == 0 { return i }
++            }
++            i += 1
++        }
++        return nil
++    }
++
++    /// HLSL indexes an array with a float and truncates it; GLSL wants an integer:
++    /// `a[f]` becomes `a[int(f)]` for the subscript nearest the reported column.
++    private static func repairFloatIndex(_ diag: Diagnostic, line: String) -> (String, String)? {
++        var chars = Array(line)
++        let opens = chars.indices.filter { chars[$0] == "[" }
++        let target = max(0, diag.column - 1)
++        for open in opens.sorted(by: { abs($0 - target) < abs($1 - target) }) {
++            guard let close = matchingClose(chars, open: open), close > open + 1 else { continue }
++            let inner = String(chars[(open + 1)..<close]).trimmingCharacters(in: .whitespaces)
++            guard !inner.isEmpty, !inner.hasPrefix("int(") else { continue }
++            chars.replaceSubrange((open + 1)..<close, with: Array("int(\(inner))"))
++            return (String(chars), "cast array index to int")
++        }
++        return nil
++    }
++
++    /// A shader that defines a function with the name and parameter types of a GLSL built-in
++    /// (`float mod(float x, float y)`; Wallpaper Engine's HLSL has no `mod`) is refused by glslang
++    /// ("overloaded functions must have the same parameter precision qualifiers"): its
++    /// parameters take the default precision, the built-in's have none. In Wallpaper Engine
++    /// every call of that name reaches the shader's own function, so the definition and every
++    /// call of the name in this stage are renamed to `we_user_<name>`.
++    private static func repairBuiltInRedefinition(_ diag: Diagnostic, lines: [String]) -> ([String], String)? {
++        let header = try! NSRegularExpression(pattern: #"^\s*(?:(?:lowp|mediump|highp)\s+)?[A-Za-z_]\w*\s+([A-Za-z_]\w*)\s*\("#)
++        for candidate in [diag.line - 1, diag.line, diag.line - 2] {
++            guard candidate >= 0, candidate < lines.count else { continue }
++            let line = lines[candidate]
++            guard let m = header.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)),
++                  let r = Range(m.range(at: 1), in: line) else { continue }
++            let name = String(line[r])
++            guard !name.hasPrefix("we_") else { return nil }
++            let call = try! NSRegularExpression(pattern: "(?<![A-Za-z0-9_.])\(NSRegularExpression.escapedPattern(for: name))(\\s*\\()")
++            let edited = lines.map { text in
++                call.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text),
++                                              withTemplate: "we_user_\(name)$1")
++            }
++            guard edited != lines else { return nil }
++            return (edited, "rename the shader's own \(name)() that redefines a built-in")
++        }
++        return nil
++    }
++
++    /// HLSL lets a pixel shader assign to its inputs; GLSL does not ("l-value required … can't
++    /// modify shader input"). The input is renamed `<name>_we_in` and a global of the old name,
++    /// copied from it at the top of `main`, takes the writes.
++    private static func repairWrittenInput(_ diag: Diagnostic, lines: [String]) -> ([String], String)? {
++        guard let r = diag.message.range(of: #"l-value required "([A-Za-z_]\w*)""#, options: .regularExpression) else { return nil }
++        let name = String(diag.message[r].dropFirst("l-value required \"".count).dropLast())
++        let escaped = NSRegularExpression.escapedPattern(for: name)
++        let declaration = try! NSRegularExpression(
++            pattern: #"^(\s*layout\s*\([^)]*\)\s*(?:flat\s+|smooth\s+|noperspective\s+)?in\s+([A-Za-z_]\w*)\s+)"# + escaped + #"\s*;\s*$"#)
++        var edited = lines
++        var found = false
++        for (index, line) in lines.enumerated() {
++            guard let m = declaration.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)),
++                  let head = Range(m.range(at: 1), in: line), let type = Range(m.range(at: 2), in: line) else { continue }
++            edited[index] = "\(line[head])\(name)_we_in;\n\(line[type]) \(name);"
++            found = true
++            break
++        }
++        guard found else { return nil }
++        let main = try! NSRegularExpression(pattern: #"void\s+main\s*\(\s*(?:void)?\s*\)\s*\{"#)
++        for (index, line) in edited.enumerated() {
++            guard let m = main.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)),
++                  let r = Range(m.range, in: line) else { continue }
++            var text = line
++            text.replaceSubrange(r, with: String(line[r]) + "\n\(name) = \(name)_we_in;")
++            edited[index] = text
++            return (edited, "copy the input \(name), which the shader writes, into a global")
++        }
++        return nil
++    }
++
++    /// Words that can stand before a parenthesis without being the name of a called function.
++    static let statementKeywords: Set<String> = ["return", "if", "while", "for", "switch", "else", "case", "do"]
++
++    /// glslang's names of the sampling calls the prelude's `texSample2D` family expands to.
++    static let samplingFunctions: Set<String> = ["texture", "textureLod", "textureGrad"]
++
++    /// HLSL's `tex2D` takes a float3 or float4 coordinate and uses its first two components;
++    /// GLSL's `texture(sampler2D, …)` takes a vec2 only. For the sampling call nearest the
++    /// reported column whose sampler is a declared `sampler2D`, the coordinate gets `.xy`.
++    private static func repairSampleCoordinate(_ diag: Diagnostic, line: String, samplers2D: Set<String>) -> (String, String)? {
++        var chars = Array(line)
++        let name = Array(diag.token)
++        var starts: [Int] = []
++        var i = 0
++        while i + name.count < chars.count {
++            if Array(chars[i..<(i + name.count)]) == name,
++               i == 0 || !(chars[i - 1].isLetter || chars[i - 1].isNumber || chars[i - 1] == "_"),
++               chars[i + name.count] == "(" {
++                starts.append(i)
++            }
++            i += 1
++        }
++        let target = max(0, diag.column - 1)
++        for start in starts.sorted(by: { abs($0 - target) < abs($1 - target) }) {
++            let open = start + name.count
++            guard let close = matchingClose(chars, open: open) else { continue }
++            // Split the arguments at depth zero.
++            var arguments: [(Int, Int)] = []
++            var depth = 0
++            var from = open + 1
++            for j in (open + 1)..<close {
++                let c = chars[j]
++                if c == "(" || c == "[" { depth += 1 } else if c == ")" || c == "]" { depth -= 1 }
++                else if c == ",", depth == 0 { arguments.append((from, j)); from = j + 1 }
++            }
++            arguments.append((from, close))
++            guard arguments.count >= 2 else { continue }
++            let sampler = String(chars[arguments[0].0..<arguments[0].1]).trimmingCharacters(in: .whitespaces)
++            guard samplers2D.contains(sampler) else { continue }
++            let coordinate = String(chars[arguments[1].0..<arguments[1].1]).trimmingCharacters(in: .whitespaces)
++            guard !coordinate.isEmpty, !coordinate.hasSuffix(".xy") else { continue }
++            chars.replaceSubrange(arguments[1].0..<arguments[1].1, with: Array(" (\(coordinate)).xy"))
++            return (String(chars), "take the first two components of the coordinate of \(diag.token)()")
++        }
++        return nil
++    }
++
+     /// glslang names a declaration initializer `'='` and a statement assignment `'assign'`.
+     static let assignmentTokens: Set<String> = ["=", "assign", "+=", "-=", "*=", "/=", "%="]
+ 
+@@ -241,6 +404,23 @@
+             return i
+         }()
+ 
++        // Driftglass change (g): HLSL computes with bools as numbers (`(f >= 0) * (f < 1)`);
++        // GLSL has no arithmetic on bool. A bool operand of an arithmetic operator becomes a
++        // float of its width.
++        if ["*", "/", "+", "-"].contains(diag.token), leftType.base == "bool" || rightType.base == "bool" {
++            var out = chars
++            if rightType.base == "bool" {
++                let name = TypeInfo(components: rightType.components, base: "float", isMatrix: false).glslName
++                out.replaceSubrange(rightStart..<rightEnd, with: Array("\(name)(" + String(chars[rightStart..<rightEnd]) + ")"))
++            }
++            if leftType.base == "bool" {
++                let name = TypeInfo(components: leftType.components, base: "float", isMatrix: false).glslName
++                let gap = leftStart > 0 && (chars[leftStart - 1].isLetter || chars[leftStart - 1].isNumber || chars[leftStart - 1] == "_") ? " " : ""
++                out.replaceSubrange(leftStart..<opIndex, with: Array(gap + "\(name)(" + String(chars[leftStart..<opIndex]).trimmingCharacters(in: .whitespaces) + ") "))
++            }
++            return (String(out), "make bool operands of '\(diag.token)' numbers")
++        }
++
+         // `%` needs integers in GLSL; WE relies on HLSL's float modulo.
+         if diag.token == "%" && (leftType.base == "float" || rightType.base == "float") {
+             var out = chars
+@@ -337,6 +517,12 @@
+ 
+     /// `function does not return a value: NAME`, HLSL tolerates it, GLSL does not.
+     private static func repairWholeSource(_ diag: Diagnostic, lines: [String]) -> ([String], String)? {
++        if diag.message.contains("overloaded functions must have the same parameter precision qualifiers") {
++            return repairBuiltInRedefinition(diag, lines: lines)
++        }
++        if diag.message.contains("can't modify shader input") {
++            return repairWrittenInput(diag, lines: lines)
++        }
+         guard let range = diag.message.range(of: "function does not return a value:") else { return nil }
+         let name = diag.message[range.upperBound...].trimmingCharacters(in: .whitespaces)
+         guard !name.isEmpty else { return nil }
+diff -ruN -x SystemAudioCapture.swift -x SpectrumAnalyzer.swift -x ResourceLocator.swift -x Mirage -x wetool _checkouts/mirage/Sources/WEKit/WEProject.swift mirage/Sources/WEKit/WEProject.swift
+--- _checkouts/mirage/Sources/WEKit/WEProject.swift	2026-11-18 02:34:39
++++ mirage/Sources/WEKit/WEProject.swift	2026-11-29 22:20:57
+@@ -121,9 +121,19 @@
+         guard let preview, !preview.isEmpty, let url = localURL(for: preview) else { return nil }
+         return FileManager.default.fileExists(atPath: url.path) ? url : nil
+     }
++    /// Driftglass change (j): the package is named after the scene file (`gifscene.json` is in
++    /// `gifscene.pkg`, as the editor's GIF template writes it); `scene.pkg` is the usual case
++    /// of that rule and the fallback.
+     public var packageURL: URL? {
+-        let url = directory.appendingPathComponent("scene.pkg")
+-        return FileManager.default.fileExists(atPath: url.path) ? url : nil
++        var names: [String] = []
++        let base = (WEPackage.normalize(file) as NSString).deletingPathExtension
++        if !base.isEmpty, !base.contains("/"), base != "scene" { names.append(base + ".pkg") }
++        names.append("scene.pkg")
++        for name in names {
++            let url = directory.appendingPathComponent(name)
++            if FileManager.default.fileExists(atPath: url.path) { return url }
++        }
++        return nil
+     }
+ 
+     private func localURL(for path: String) -> URL? {
+diff -ruN -x SystemAudioCapture.swift -x SpectrumAnalyzer.swift -x ResourceLocator.swift -x Mirage -x wetool _checkouts/mirage/Sources/WEKit/WETexture.swift mirage/Sources/WEKit/WETexture.swift
+--- _checkouts/mirage/Sources/WEKit/WETexture.swift	2026-11-18 02:34:39
++++ mirage/Sources/WEKit/WETexture.swift	2026-11-29 22:36:19
+@@ -141,7 +141,11 @@
+     public var description: String {
+         switch self {
+         case .truncated: return "texture data is truncated"
+-        case .badMagic(let m): return "not a Wallpaper Engine texture (\(m))"
++        // Driftglass change (j): the stamp as printable text (a text file in place of a texture
++        // starts with braces, returns and tabs).
++        case .badMagic(let m):
++            let shown = m.unicodeScalars.map { $0.value >= 0x20 && $0.value < 0x7f ? String($0) : "." }.joined()
++            return "not a Wallpaper Engine texture: the file starts with \"\(shown)\""
+         case .unsupportedFormat(let f): return "unsupported texture format \(f)"
+         case .unsupportedContainer(let c): return "unsupported texture container \(c)"
+         case .decompressionFailed: return "LZ4 decompression failed"
+@@ -204,6 +208,18 @@
+         self.spriteWidth = spriteWidth; self.spriteHeight = spriteHeight; self.videoData = videoData
+     }
+ 
++    /// Driftglass change (j): the same texture description with the pixel data of its levels
++    /// dropped (sizes, frames and flags kept). What a GPU texture keeps after its upload: the
++    /// pixels are on the GPU, and a copy in memory cost as much again (256 MiB for one 8192 x
++    /// 8192 sheet).
++    public func withoutPixels() -> WETexture {
++        WETexture(format: format, flags: flags, headerTextureWidth: headerTextureWidth, headerTextureHeight: headerTextureHeight,
++                  imageWidth: imageWidth, imageHeight: imageHeight, containerVersion: containerVersion,
++                  freeImageFormat: freeImageFormat, layout: layout,
++                  images: images.map { $0.map { WEMipLevel(width: $0.width, height: $0.height, data: Data()) } },
++                  frames: frames, spriteWidth: spriteWidth, spriteHeight: spriteHeight, videoData: videoData)
++    }
++
+     /// Frame active at `time` (seconds), looping.
+     public func frame(at time: Double) -> WESpriteFrame? {
+         guard !frames.isEmpty else { return nil }
+@@ -261,7 +277,10 @@
+ }
+ 
+ public extension WETexture {
+-    static func decode(_ data: Data) throws -> WETexture {
++    /// Driftglass change (j): `imageLimit` decodes only the first images of a multi-image
++    /// texture (their payloads are skipped, not decompressed, and do not count against the
++    /// allocation limit); the frame table is kept whole.
++    static func decode(_ data: Data, imageLimit: Int = Int.max) throws -> WETexture {
+         var r = ByteReader(data)
+         let magic = try r.cString(9)
+         guard magic.hasPrefix("TEXV") else { throw WETextureError.badMagic(magic) }
+@@ -286,7 +305,8 @@
+         struct RawMip { let w: Int; let h: Int; let payload: Data }
+         var rawImages: [[RawMip]] = []
+         var totalPayloadByteCount = 0
+-        for _ in 0..<imageCount {
++        for imageIndex in 0..<imageCount {
++            let skipped = imageIndex >= max(1, imageLimit)
+             let mipCount = Int(try r.u32())
+             let minimumMipBytes = hasCompressionFields ? 20 : 12
+             guard mipCount > 0, mipCount <= 32, mipCount <= r.remaining / minimumMipBytes else {
+@@ -308,6 +328,11 @@
+                 guard compression == 0 || compression == 1 else { throw WETextureError.decompressionFailed }
+                 let size = Int(try r.i32())
+                 let storedSize = compression == 1 ? uncompressedSize : size
++                if skipped {
++                    guard size >= 0 else { throw WETextureError.truncated }
++                    _ = try r.bytes(size)
++                    continue
++                }
+                 guard size >= 0, size <= WEPixelLayout.maximumAllocationByteCount,
+                       storedSize > 0, storedSize <= WEPixelLayout.maximumAllocationByteCount,
+                       totalPayloadByteCount <= WEPixelLayout.maximumAllocationByteCount - storedSize else {
+@@ -320,7 +345,7 @@
+                 totalPayloadByteCount += storedSize
+                 mips.append(RawMip(w: mw, h: mh, payload: payload))
+             }
+-            rawImages.append(mips)
++            if !skipped { rawImages.append(mips) }
+         }
+ 
+         // Sprite sheet / animation frames.

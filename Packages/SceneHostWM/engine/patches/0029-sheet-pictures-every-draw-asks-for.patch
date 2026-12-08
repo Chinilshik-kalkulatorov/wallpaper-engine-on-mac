@@ -1,0 +1,107 @@
+Driftglass patch 0029: a streamed sprite sheet keeps the pictures every draw of it asks for.
+
+Patch 0021 holds a large sprite sheet two pictures at a time: the picture a draw shows and the
+one after it, and lets every other picture go. It kept one such pair per sheet, the pair of
+whichever draw asked last. When two draws show one sheet at different pictures (two layers
+with the same texture, or one layer whose script sets or pauses its texture animation, which
+the engine supports), each draw let the other's pictures go, and both were decoded again on the
+render thread on every frame: with two layers on a sheet of 6144 x 6144 pictures the host used
+92 per cent of a core and more memory than the whole sheet held at once, and on a sheet of
+8192 x 8192 pictures it went over its memory budget and was given up.
+
+With this patch the renderer counts the frames it draws, and each picture of a streamed sheet
+remembers the last frame in which any draw asked for it, to show it or as the one after the
+one it shows. A picture is let go once no draw has asked for it in the current frame or the
+one before. One draw keeps its two pictures as before (the one it showed last stays a frame
+longer); several draws keep the union of theirs, never more than the whole sheet, and no
+picture is decoded again while a draw still shows it.
+
+Not from upstream. Licence: GPL-3.0-only.
+
+diff --git a/Renderer/Engine/src/Scene/MetalRender/MetalRender.mm b/Renderer/Engine/src/Scene/MetalRender/MetalRender.mm
+--- a/Renderer/Engine/src/Scene/MetalRender/MetalRender.mm
++++ b/Renderer/Engine/src/Scene/MetalRender/MetalRender.mm
+@@ -1874,6 +1874,11 @@
+         std::unordered_set<std::size_t>                pending;
+     };
+     std::shared_ptr<Exchange> exchange { std::make_shared<Exchange>() };
++    /// Driftglass patch 0029: per picture, the last frame (counted from 1) in which a draw asked
++    /// for it, as the picture it shows or as the one after it; 0 when none has. Several draws
++    /// may show one sheet at different pictures (two layers, or a script that sets or pauses
++    /// one layer's animation); each keeps what it asked for.
++    std::vector<uint64_t> asked;
+ };
+ 
+ /// Decodes one picture of a streamed sheet into a texture. A picture of one level whose pixels
+@@ -1921,16 +1926,22 @@
+ }
+ 
+ /// The texture of picture `image_slot` of a streamed sheet, decoded here when the worker has not
+-/// brought it. Every picture but that one and the next is let go, and the next is asked for.
+-id<MTLTexture> PickStreamedSheet(id<MTLDevice> device, const StreamedSheet& sheet, std::vector<id<MTLTexture>>& slots,
+-                                 int image_slot)
++/// brought it. The next picture is asked for. Driftglass patch 0029: a picture is let go once no
++/// draw has asked for it (to show it, or as the one after the one it shows) in frame `frame` or
++/// the one before; until then every draw of the sheet asked for its own two and released the
++/// others', so two draws at different pictures decoded both again on every frame.
++id<MTLTexture> PickStreamedSheet(id<MTLDevice> device, StreamedSheet& sheet, std::vector<id<MTLTexture>>& slots,
++                                 int image_slot, uint64_t frame)
+ {
+     const std::size_t count = slots.size();
+     if (count == 0) return nil;
+     const std::size_t now  = image_slot >= 0 && static_cast<std::size_t>(image_slot) < count
+                                  ? static_cast<std::size_t>(image_slot)
+                                  : 0;
+-    const std::size_t next = (now + 1) % count;
++    const std::size_t next  = (now + 1) % count;
++    const uint64_t    stamp = frame + 1;
++    if (sheet.asked.size() != count) sheet.asked.assign(count, 0);
++    sheet.asked[now] = sheet.asked[next] = stamp;
+     {
+         const std::lock_guard lock { sheet.exchange->mutex };
+         for (const auto& [picture, texture] : sheet.exchange->ready) {
+@@ -1940,7 +1951,7 @@
+     }
+     if (slots[now] == nil) slots[now] = DecodeSheetPicture(device, sheet, now);
+     for (std::size_t picture = 0; picture < count; ++picture) {
+-        if (picture != now && picture != next) slots[picture] = nil;
++        if (sheet.asked[picture] + 1 < stamp) slots[picture] = nil;
+     }
+     if (slots[next] == nil && next != now) {
+         bool ask = false;
+@@ -2407,6 +2418,8 @@
+     std::unordered_set<std::string> unloadable_images;
+     /// Driftglass patch 0021: the sheets of `images` that hold only some of their pictures.
+     std::unordered_map<std::string, StreamedSheet> streamed_sheets;
++    /// Driftglass patch 0029: frames drawn, counted for the streamed sheets (`StreamedSheet::asked`).
++    uint64_t sheet_frame { 0 };
+     bool cookie_sources_ready { false }, cookie_binding_ready { false }, cookie_projection_read { false };
+ #ifdef WESCENE_BUILD_TESTS
+     uint64_t light_feature_updates { 0 };
+@@ -3755,7 +3768,7 @@
+                                                                        : TextureSample {});
+         }
+         if (auto streamed = streamed_sheets.find(key); streamed != streamed_sheets.end())
+-            return PickStreamedSheet(device, streamed->second, image->second, image_slot);
++            return PickStreamedSheet(device, streamed->second, image->second, image_slot, sheet_frame);
+         return pick(image->second);
+     }
+ 
+@@ -3833,7 +3846,7 @@
+                     *sampler_out     = samplerFor(found != scene.textures.end() ? found->second.sample
+                                                                                : parsed->header.sample);
+                 }
+-                return PickStreamedSheet(device, streamed, inserted->second, image_slot);
++                return PickStreamedSheet(device, streamed, inserted->second, image_slot, sheet_frame);
+             }
+         }
+     }
+@@ -8127,6 +8140,8 @@
+         pImpl->raster_window_stale = true;
+         return false;
+     }
++    // Driftglass patch 0029: a new frame for the streamed sheets' bookkeeping.
++    ++pImpl->sheet_frame;
+     UpdateSceneReflection(scene);
+     // The host calls FrameBegin before scripts tick. Shadow cameras must see the
+     // resulting transforms in this draw, before the static-cache keys are read.

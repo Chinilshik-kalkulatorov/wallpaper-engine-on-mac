@@ -1,0 +1,89 @@
+Driftglass patch 0024: a local array declared without a size takes the size of its initializer.
+
+A local array declared without a size and copied from a uniform array (`float a[] = u;`, as a
+Workshop audio-bars effect does with an audio spectrum) and one sized by its initializer list
+(`float w[] = {0.25, 0.5};`) are both declared without a size. naga made an array of no fixed
+size of each and refused the program ("Local variable has a type that can't be stored in a local
+variable"); the layer was drawn with the fallback shader.
+
+With this patch the converter gives such a declaration the size of what initializes it: the
+length of an initializer list, or the size of the array type of the expression. Tests in
+`legalize/tests/layout.rs`.
+
+Not from upstream. Licence: GPL-3.0-only.
+
+diff --git a/Renderer/Shader/src/dialect/convert/stmt.rs b/Renderer/Shader/src/dialect/convert/stmt.rs
+index c65b096..beac5bc 100644
+--- a/Renderer/Shader/src/dialect/convert/stmt.rs
++++ b/Renderer/Shader/src/dialect/convert/stmt.rs
+@@ -82,8 +82,40 @@ impl Converter {
+         let declarators = std::mem::take(&mut d.declarators);
+         let mut out = Vec::with_capacity(declarators.len());
+         for mut decl in declarators {
++            // Driftglass patch 0024: a local array declared without a size (`float a[] = b;`,
++            // `float a[] = {1.0, 2.0};`) takes the size of its initializer, as Wallpaper Engine's
++            // compiler sizes it: naga would make an array of no fixed size of it, which a local
++            // variable cannot hold ("has a type that can't be stored in a local variable").
++            let no_size = d.ty.dims.is_empty() && decl.dims.len() == 1 && decl.dims[0].is_none();
++            let mut typed_init = None;
++            if no_size && let Some(e) = decl.init.take() {
++                let span = e.span.clone();
++                let length = match &e.kind {
++                    ExprKind::InitList(list) => {
++                        let n = list.len() as u32;
++                        decl.init = Some(e);
++                        Some(n)
++                    }
++                    _ => {
++                        let ty = self.resolve_type(&d.ty, &decl.dims);
++                        let t = self.expr_target(e, Some(&ty));
++                        let length = match &t.ty {
++                            Ty::Array(_, Some(n)) => Some(*n),
++                            _ => None,
++                        };
++                        typed_init = Some(t);
++                        length
++                    }
++                };
++                if let Some(n) = length.filter(|n| *n > 0) {
++                    decl.dims[0] = Some(Expr::new(ExprKind::Number(n.to_string()), span));
++                }
++            }
+             let ty = self.resolve_type(&d.ty, &decl.dims);
+-            let init = decl.init.take().map(|e| self.convert_init(e, &ty));
++            let init = match typed_init {
++                Some(t) => Some(self.coerce(t, &ty)),
++                None => decl.init.take().map(|e| self.convert_init(e, &ty)),
++            };
+             let int_value = match (&init, &ty) {
+                 (Some(e), Ty::Scalar(Sc::Int | Sc::Uint)) if is_const => self.eval_const_int(e),
+                 _ => None,
+diff --git a/Renderer/Shader/src/legalize/tests/layout.rs b/Renderer/Shader/src/legalize/tests/layout.rs
+index 6064eff..3e1b24a 100644
+--- a/Renderer/Shader/src/legalize/tests/layout.rs
++++ b/Renderer/Shader/src/legalize/tests/layout.rs
+@@ -520,3 +520,24 @@ fn unsupported_uniform_types_name_the_type() {
+     let e = legalize_err("uniform double g_D;\nvoid main() { gl_Position = CAST4(1.0); }", PASS_F);
+     assert!(matches!(e, LegalizeError::Uniform(UniformError::UnsupportedType { .. })), "{e}");
+ }
++
++// Driftglass patch 0024: a uniform array copied into a local array declared without a size
++// (`float a[] = g_AudioSpectrum16Left;`): the local takes the uniform's size and naga accepts it.
++#[test]
++fn a_local_array_without_a_size_takes_the_size_of_the_uniform_array_it_copies() {
++    let f = "uniform float g_Spectrum16Left[16];\nuniform float g_Spectrum16Right[16];\nvarying vec2 v_TexCoord;\n\
++             void main() {\n\tfloat left[] = g_Spectrum16Left;\n\tfloat right[] = g_Spectrum16Right;\n\
++             \tuint i = uint(v_TexCoord.x * 15.0);\n\tgl_FragColor = vec4(left[i], right[i], 0.0, 1.0);\n}";
++    let v = "attribute vec3 a_Position; attribute vec2 a_TexCoord; varying vec2 v_TexCoord;\n\
++             void main() { v_TexCoord = a_TexCoord; gl_Position = vec4(a_Position, 1.0); }";
++    let both = compile_program(v, f);
++    let ft = &both.program.fragment.as_ref().unwrap().text;
++    assert!(ft.contains("left[16]") && ft.contains("right[16]"), "{ft}");
++}
++
++#[test]
++fn a_local_array_without_a_size_takes_the_length_of_its_initializer_list() {
++    let f = "void main() {\n\tfloat w[] = {0.25, 0.5, 0.25};\n\tgl_FragColor = CAST4(w[0] + w[1] + w[2]);\n}";
++    let _compiled = compile_frag(f);
++    assert!(frag(f).contains("w[3]"), "{}", frag(f));
++}

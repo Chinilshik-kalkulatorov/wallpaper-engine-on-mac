@@ -1,0 +1,14 @@
+{
+	"emitter": [ { "id": 1, "name": "boxrandom", "distancemax": "0 0 0", "distancemin": "0 0 0", "origin": "0 0 0", "rate": 50 } ],
+	"initializer": [
+		{ "id": 2, "name": "lifetimerandom", "min": 1000, "max": 1000 },
+		{ "id": 3, "name": "sizerandom", "min": 200, "max": 200 },
+		{ "id": 4, "name": "colorrandom", "min": "0 0 0", "max": "0 0 0" },
+		{ "id": 5, "name": "velocityrandom", "min": "0 0 0", "max": "0 0 0" }
+	],
+	"operator": [ { "id": 6, "name": "movement", "gravity": "0 0 0" } ],
+	"renderer": [ { "id": 7, "name": "sprite" } ],
+	"material": "materials/wm_mote.json",
+	"maxcount": 8,
+	"starttime": 2
+}

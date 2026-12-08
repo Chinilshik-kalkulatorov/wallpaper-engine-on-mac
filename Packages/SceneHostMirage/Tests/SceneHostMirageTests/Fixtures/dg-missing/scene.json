@@ -1,0 +1,8 @@
+{
+	"general": { "orthogonalprojection": { "width": 1280, "height": 720 }, "clearcolor": "0.2 0.4 0.6" },
+	"objects": [
+		{ "id": 1, "name": "needs stock model", "image": "models/util/solidlayer.json", "origin": "640 360 0", "size": "1280 720" },
+		{ "id": 2, "name": "needs stock particle", "particle": "particles/presets/rain.json", "origin": "640 360 0" },
+		{ "id": 3, "name": "text", "text": "hello", "font": "systemfont_arial", "origin": "640 360 0", "pointsize": 32 }
+	]
+}

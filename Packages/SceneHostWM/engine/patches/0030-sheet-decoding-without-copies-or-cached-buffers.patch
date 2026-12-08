@@ -1,0 +1,170 @@
+Driftglass patch 0030: a streamed sprite sheet is decoded without copying its file, and a picture it lets go is given back at once.
+
+Patch 0021 decodes the pictures of a large sprite sheet one at a time from a copy of the file
+held in memory, and makes the texture of a large picture over the very buffer the TEX reader
+decoded it into. Two costs were left:
+- each decode copied the whole held file once more into a stream of its own, and the check for
+  variant records copied it too: a sheet file near the 64 MB limit of a streamed sheet allocated
+  and copied up to 64 MB for every picture decoded, on the worker and on the render thread;
+- the reader took a buffer of a megabyte or more from malloc (posix_memalign). When the renderer
+  let a picture go, malloc kept the freed block in its cache of large blocks, still counted in
+  the process's footprint, until a block of that size was asked for again. With patch 0029 a
+  picture shown last is kept one frame longer, so the worker asks for the next block before the
+  last one is freed, and a sheet of four 8192 x 8192 pictures held a third picture's 256 MB for
+  a second at a time: at 2560 x 1664 the host stayed above its budget of 1024 MB for up to 3.4 s
+  and was given up in one of eight runs (it peaked at 800 MB before patch 0029).
+
+With this patch every decode reads the held bytes through a read stream of its own over the same
+shared, never written buffer (`SharedBytesStream`), and the check reads them the same way; and a
+buffer of a megabyte or more is an anonymous mapping of its own (page-aligned and whole pages as
+before), unmapped the moment it is let go. What is decoded does not change.
+
+Not from upstream. Licence: GPL-3.0-only.
+
+diff --git a/Renderer/Engine/src/Scene/Parse/WPTexImageParser.cpp b/Renderer/Engine/src/Scene/Parse/WPTexImageParser.cpp
+--- a/Renderer/Engine/src/Scene/Parse/WPTexImageParser.cpp
++++ b/Renderer/Engine/src/Scene/Parse/WPTexImageParser.cpp
+@@ -17,7 +17,6 @@
+ #include "Fs/VFS.h"
+ #include "Utils/BitFlags.hpp"
+ #include "Fs/CBinaryStream.h"
+-#include "Fs/MemBinaryStream.h"
+ #include "Media/ByteSource.hpp"
+ #include "WPVideoCache.hpp"
+ 
+@@ -52,6 +51,7 @@
+ #include <utility>
+ #include <vector>
+ #include <unistd.h>
++#include <sys/mman.h>
+ #include <cstdlib>
+ 
+ using namespace wallpaper;
+@@ -483,14 +483,26 @@
+     return longest;
+ }
+ 
++// Driftglass patch 0030: a buffer is let go with free, or, when it is a mapping of its own
++// (`mapped` bytes long), unmapped.
+ struct FreeBytes {
+-    void operator()(uint8_t* p) const noexcept { std::free(p); }
++    std::size_t mapped { 0 };
++    void operator()(uint8_t* p) const noexcept {
++        if (p == nullptr) return;
++        if (mapped > 0) munmap(p, mapped);
++        else std::free(p);
++    }
+ };
+ using Bytes = std::unique_ptr<uint8_t[], FreeBytes>;
+ 
+ // Driftglass patch 0021: a buffer of a megabyte or more starts on a page and spans whole pages,
+ // so that the renderer can make a texture over the pixels of a large picture without copying
+-// them (a streamed sprite sheet). Smaller ones are plain allocations; all are let go with free.
++// them (a streamed sprite sheet). Smaller ones are plain allocations.
++// Driftglass patch 0030: such a buffer is an anonymous mapping of its own, given back to the
++// system the moment it is let go. Taken from malloc, a let-go picture of a streamed sheet stayed
++// in the process as malloc's cache of large blocks (counted in its footprint) until a block of
++// that size was asked for again: a sheet of 8192 x 8192 pictures held a third picture's 256 MB
++// for a second at a time.
+ constexpr u64 kPagedFromBytes = u64 { 1 } << 20;
+ 
+ Bytes MakeBytes(u64 size)
+@@ -498,16 +510,17 @@
+     if (size >= kPagedFromBytes) {
+         const u64 page    = static_cast<u64>(getpagesize());
+         const u64 rounded = (size + page - 1) / page * page;
+-        void*     memory  = nullptr;
+-        if (posix_memalign(&memory, static_cast<std::size_t>(page), static_cast<std::size_t>(rounded)) != 0) return Bytes();
+-        return Bytes(static_cast<uint8_t*>(memory));
++        void*     memory  = mmap(nullptr, static_cast<std::size_t>(rounded), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
++        if (memory == MAP_FAILED) return Bytes();
++        return Bytes(static_cast<uint8_t*>(memory), FreeBytes { static_cast<std::size_t>(rounded) });
+     }
+     return Bytes(static_cast<uint8_t*>(std::malloc(static_cast<std::size_t>(std::max<u64>(size, 1)))));
+ }
+ 
+ ImageDataPtr OwnArray(Bytes bytes)
+ {
+-    return ImageDataPtr(bytes.release(), [](uint8_t* p) { std::free(p); });
++    const FreeBytes release = bytes.get_deleter();
++    return ImageDataPtr(bytes.release(), [release](uint8_t* p) { release(p); });
+ }
+ 
+ // The bytes of one level, expanded when the level is compressed. The compressed
+@@ -1223,6 +1236,52 @@
+     image->header = std::move(header);
+     return image;
+ }
++
++// Driftglass patch 0030: a read stream over bytes held elsewhere and shared, so that a streamed
++// sheet's decoder (patch 0021) reads its file held in memory without copying it for each picture.
++// The bytes are never written; every stream has a position of its own, so several threads can
++// each read through a stream of their own at once.
++class SharedBytesStream final : public fs::IBinaryStream {
++public:
++    explicit SharedBytesStream(std::shared_ptr<const std::vector<uint8_t>> bytes): m_bytes(std::move(bytes)) {}
++
++    usize Read(void* buffer, usize size) override {
++        const usize n = std::min(size, remaining());
++        if (n > 0) std::memcpy(buffer, m_bytes->data() + m_pos, n);
++        m_pos += static_cast<idx>(n);
++        return n;
++    }
++    char* Gets(char* buffer, usize size) override {
++        if (size == 0 || remaining() == 0) return nullptr;
++        usize n = 0;
++        while (n + 1 < size && remaining() > 0) {
++            const char c = static_cast<char>((*m_bytes)[static_cast<usize>(m_pos++)]);
++            buffer[n++]  = c;
++            if (c == '\n') break;
++        }
++        buffer[n] = '\0';
++        return buffer;
++    }
++    idx   Tell() const override { return m_pos; }
++    bool  SeekSet(idx offset) override { return seekTo(offset); }
++    bool  SeekCur(idx offset) override { return seekTo(m_pos + offset); }
++    bool  SeekEnd(idx offset) override { return seekTo(Size() + offset); }
++    isize Size() const override { return static_cast<isize>(m_bytes->size()); }
++
++protected:
++    usize Write_impl(const void*, usize) override { return 0; }
++
++private:
++    usize remaining() const noexcept { return static_cast<usize>(Size() - m_pos); }
++    bool  seekTo(idx target) noexcept {
++        if (target < 0 || target > Size()) return false;
++        m_pos = target;
++        return true;
++    }
++
++    std::shared_ptr<const std::vector<uint8_t>> m_bytes;
++    idx                                         m_pos { 0 };
++};
+ } // namespace
+ 
+ std::shared_ptr<Image> WPTexImageParser::Parse(const std::string& name) {
+@@ -1258,17 +1317,19 @@
+     if (! stream || stream->Size() <= 0 || static_cast<std::size_t>(stream->Size()) > file_limit) return {};
+     auto bytes = std::make_shared<std::vector<uint8_t>>(static_cast<std::size_t>(stream->Size()));
+     if (stream->Read(bytes->data(), bytes->size()) != bytes->size()) return {};
++    std::shared_ptr<const std::vector<uint8_t>> held = std::move(bytes);
+     {
+         // A container with variant records chooses its pixels by the user properties of the
+         // moment: it is decoded on the thread that knows them, never here.
+-        fs::MemBinaryStream probe { std::vector<uint8_t>(*bytes) };
++        SharedBytesStream probe { held };
+         Container c;
+         if (! ReadContainer(probe, c, {}) || ! c.variants.empty()) return {};
+     }
+     const uint64_t side = m_texture_surface_longest_side;
+-    return [bytes, name, side](std::size_t slot) -> std::shared_ptr<Image> {
+-        auto copy = std::make_shared<fs::MemBinaryStream>(std::vector<uint8_t>(*bytes));
+-        return LoadContainer(std::move(copy), name, side, {}, slot);
++    // Driftglass patch 0030: each call reads the held file through a stream of its own over the
++    // same bytes; until then each call copied the whole file first.
++    return [held, name, side](std::size_t slot) -> std::shared_ptr<Image> {
++        return LoadContainer(std::make_shared<SharedBytesStream>(held), name, side, {}, slot);
+     };
+ }
+ 

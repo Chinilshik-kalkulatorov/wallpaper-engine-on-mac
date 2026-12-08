@@ -1,0 +1,139 @@
+diff --git a/Renderer/Engine/src/Scripting/ScriptEngine.cpp b/Renderer/Engine/src/Scripting/ScriptEngine.cpp
+index 28765d5..b3c7cc0 100644
+--- a/Renderer/Engine/src/Scripting/ScriptEngine.cpp
++++ b/Renderer/Engine/src/Scripting/ScriptEngine.cpp
+@@ -15,6 +15,7 @@
+ 
+ #if defined(__APPLE__)
+ #include <pthread.h>
++#include <time.h> // Driftglass patch 0005: the processor time of a script call
+ #endif
+ 
+ #include <algorithm>
+@@ -1186,6 +1187,9 @@ struct ScriptEngineContext : std::enable_shared_from_this<ScriptEngineContext> {
+     uint64_t                                  next_program_id { 1 };
+     int64_t                                   deadline_ns { 0 };
+     bool                                      interrupted { false };
++    // Driftglass patch 0005: a script error reported during the call in progress was the
++    // runtime's "out of memory" (the memory limit of `ScriptLimits` was reached).
++    bool                                      dg_out_of_memory { false };
+     // How many call scopes are open on this context; the outermost one is the host's entry.
+     int                                       call_depth { 0 };
+     LibFn                                     active_call { kLibFnCount };
+@@ -1215,6 +1219,10 @@ struct ScriptEngineContext : std::enable_shared_from_this<ScriptEngineContext> {
+     void     AdoptThreadStack();
+     // One interrupted call or step: its error, and a strike against the program.
+     void     RecordInterrupt(ScriptGuard* guard, const char* entry, double budget_ms);
++    // Driftglass patch 0005: a call that ended by itself but broke a limit the interrupt cannot
++    // enforce (see `Call`). A strike against the program, like an interruption.
++    void     DgRecordStrike(ScriptGuard* guard, const char* entry, bool out_of_memory, int64_t used_ns,
++                            double budget_ms);
+     // Script code that ran in the open scope outside `Call` (an accessor the script
+     // defined, a getter on the value it returned) ran out of its budget.
+     bool     Overran(ScriptGuard* guard, const char* entry, double budget_ms);
+@@ -1537,6 +1545,49 @@ void ScriptEngineContext::RecordInterrupt(ScriptGuard* guard, const char* entry,
+     ReportError(entry, message, "");
+ }
+ 
++// Driftglass patch 0005. The interrupt handler is asked only between bytecodes, and only every
++// few thousand of them, so two kinds of call are never interrupted and, unpatched, are repeated on
++// every frame for as long as the scene is loaded:
++//   - a call that spends its time inside one built-in function (`new Array(1e8).join('')`): it
++//     returns by itself, long after its budget;
++//   - a call that reaches the memory limit: the allocation fails with "out of memory" before the
++//     handler is asked, the script library catches the exception and the call counts as complete.
++//     Every such call fills the heap up to the limit first, so it is slow and it leaves the
++//     process's allocator with as much freed memory as the limit allows, again and again.
++// Both now count like an interruption: `max_consecutive_interrupts` of them in a row switch the
++// program off. A call that was merely slow keeps its result.
++//
++// The time of a call is measured as the processor time its thread used, not as wall time: this
++// check looks at every call, also the ones that take microseconds, and a call must not be
++// counted against a script because the process was suspended or its thread waited for a page.
++namespace
++{
++int64_t DgThreadCpuNanoseconds() {
++    return static_cast<int64_t>(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID));
++}
++} // namespace
++
++void ScriptEngineContext::DgRecordStrike(ScriptGuard* guard, const char* entry, bool out_of_memory,
++                                         int64_t used_ns, double budget_ms) {
++    // The out-of-memory error itself was reported when it happened; an overrun is said here.
++    if (! out_of_memory) {
++        ReportError(entry,
++                    "used " + std::to_string(static_cast<long long>(used_ns / 1000000)) +
++                        " ms of processor time, past its limit of " +
++                        std::to_string(static_cast<long long>(budget_ms)) +
++                        " ms (inside a built-in function, where a call cannot be interrupted)",
++                    "");
++    }
++    if (guard == nullptr || guard->disabled) return;
++    if (++guard->interrupts < limits.max_consecutive_interrupts) return;
++    guard->disabled = true;
++    ReportError("disabled",
++                "script " + guard->name + " broke its time or memory limit on " +
++                    std::to_string(guard->interrupts) + " consecutive calls and is switched off (the last one " +
++                    (out_of_memory ? "ran out of memory" : "ran past its time limit") + ")",
++                "");
++}
++
+ bool ScriptEngineContext::Overran(ScriptGuard* guard, const char* entry, double budget_ms) {
+     if (! interrupted) return false;
+     interrupted = false;
+@@ -1555,6 +1606,9 @@ bool ScriptEngineContext::Call(ScriptGuard* guard, const char* entry, LibFn fn,
+     // The call consumes its arguments whatever happens.
+     JSValue answer = JS_UNDEFINED;
+     bool    expired = false;
++    // Driftglass patch 0005: what the call really cost, and whether it ran out of memory.
++    const bool    dg_outer_out_of_memory = std::exchange(dg_out_of_memory, false);
++    const int64_t dg_started             = DgThreadCpuNanoseconds();
+     {
+         CallScope scope(*this, nullptr, budget_ms);
+         const auto previous_call = std::exchange(active_call, fn);
+@@ -1573,6 +1627,10 @@ bool ScriptEngineContext::Call(ScriptGuard* guard, const char* entry, LibFn fn,
+         }
+         expired = interrupted;
+     }
++    // Driftglass patch 0005.
++    const int64_t dg_elapsed = DgThreadCpuNanoseconds() - dg_started;
++    bool          dg_memory  = std::exchange(dg_out_of_memory, dg_outer_out_of_memory);
++    const bool    dg_slow    = budget_ms > 0.0 && dg_elapsed > static_cast<int64_t>(budget_ms * 1.0e6);
+     for (int i = 0; i < argc; ++i) JS_FreeValue(ctx, argv[i]);
+     if (JS_IsException(answer)) {
+         if (expired) {
+@@ -1583,10 +1641,17 @@ bool ScriptEngineContext::Call(ScriptGuard* guard, const char* entry, LibFn fn,
+             std::string stack;
+             const auto  message = TakeException(&stack);
+             ReportError(entry, message, stack);
++            dg_memory = dg_memory || message == "out of memory";
++            if (dg_memory || dg_slow) DgRecordStrike(guard, entry, dg_memory, dg_elapsed, budget_ms);
+         }
+         return false;
+     }
+-    if (guard != nullptr) guard->interrupts = 0;
++    if (dg_memory || dg_slow) {
++        // The call completed and its answer is used, but it does not clear the program's record.
++        DgRecordStrike(guard, entry, dg_memory, dg_elapsed, budget_ms);
++    } else if (guard != nullptr) {
++        guard->interrupts = 0;
++    }
+     if (result != nullptr) {
+         *result = answer;
+     } else {
+@@ -1890,7 +1955,14 @@ JSValue ScriptEngineContext::NativeCall(int id, int argc, JSValueConst* argv) {
+     const auto node_known = [&] { return rt_ != nullptr && argc > 0 && rt_->HasNodeNamed(str(0)); };
+ 
+     switch (id) {
+-    case kNative_error: ReportError(str(0), str(1), str(2)); return JS_UNDEFINED;
++    case kNative_error: {
++        // Driftglass patch 0005: the script library caught an exception of the script and reports
++        // it here. The runtime's own out-of-memory error is remembered for the call in progress.
++        const std::string dg_message = str(1);
++        if (dg_message == "out of memory") dg_out_of_memory = true;
++        ReportError(str(0), dg_message, str(2));
++        return JS_UNDEFINED;
++    }
+     case kNative_waiting:
+         // A missing or unreadable time is "due now": the host then keeps calling.
+         timer_due     = has(0) ? num(0) : -std::numeric_limits<double>::infinity();

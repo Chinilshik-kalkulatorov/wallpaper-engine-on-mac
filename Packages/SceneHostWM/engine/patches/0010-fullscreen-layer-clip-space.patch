@@ -1,0 +1,105 @@
+Driftglass patch 0010: the quad of a fullscreen layer in clip space.
+
+A model that says `"fullscreen": true` is a quad over the whole picture, and Wallpaper Engine
+gives its corners in clip space, from -1 to 1: its own `passthrough` vertex shader writes them
+out as they come (`gl_Position = vec4(a_Position, 1.0)`), and so does the sky of a stock scene.
+The engine builds such a layer as a card of the canvas size under a camera of its own. For a
+vertex shader that multiplies by its matrix the result is the same; one that does not was
+handed canvas pixels as clip coordinates, so only the middle of the card, one texel wide,
+covered the screen: the whole sky had the colour of its centre.
+
+With this patch a fullscreen layer whose vertex stage hands its position out untransformed
+gets the card from -1 to 1. Every other layer is built as before (the engine's own treatment
+of the shader called `passthrough` on a passthrough card is untouched).
+
+Which shader that is, is asked of the variant that is compiled, not of the shader's text
+(review of increment 5: the first form of this patch looked for the word "Matrix" anywhere in
+the source, so a transform inside a switched-off `#ifdef`, which is the layout of the stock
+`passthrough` shader, or a comment that names the uniform brought the flat picture back). The
+shader translator's reflection of the compiled program says it:
+
+    "vertex_position": {"input": "a_Position"}                       the position as it comes
+    "vertex_position": {"input": "a_Position", "matrix": "g_..."}    the position times a matrix
+    no "vertex_position"                                             not proven either way
+
+In the third case the program's `read_uniforms` decide (the uniforms anything it produces can
+depend on, with the types from `uniform_blocks`): a program that reads no matrix cannot
+transform a position and gets the clip-space card. Left as the engine built it: a program
+whose position is not proven and that reads a matrix somewhere, even if only in its fragment
+stage.
+
+Not from upstream: efd8723 builds the layer the same way. Licence: GPL-3.0-only.
+
+diff --git a/Renderer/Engine/src/Scene/Parse/WPSceneParser.cpp b/Renderer/Engine/src/Scene/Parse/WPSceneParser.cpp
+index 78ec291..b547939 100644
+--- a/Renderer/Engine/src/Scene/Parse/WPSceneParser.cpp
++++ b/Renderer/Engine/src/Scene/Parse/WPSceneParser.cpp
+@@ -705,6 +705,52 @@ std::shared_ptr<SceneMesh> MakeCardMesh(float width, float height, float u = 1.0
+                         { 0.0f, v, 0.0f, 0.0f, u, v, u, 0.0f });
+ }
+ 
++/// Driftglass patch 0010. Whether the vertex stage of the program `material` was compiled to
++/// hands its position out as it comes (`gl_Position = vec4(a_Position, 1.0)`), so that the
++/// corners of its quad have to arrive in clip space. Asked of the variant that is in use, not
++/// of the shader's text: the translator's reflection of the compiled program says where the
++/// position comes from (`vertex_position`: the input alone, or the input times a matrix
++/// uniform), with the combos of the pass applied, and a comment or a switched-off branch that
++/// names a matrix is not in it. Where the translator could not prove the position's source,
++/// the program still says which uniforms anything it produces can depend on
++/// (`read_uniforms`): a program that reads no matrix cannot transform a position. A program
++/// without a readable reflection, and one whose position is not proven and that reads a
++/// matrix somewhere, answer no, which leaves the layer as the engine built it before.
++bool WritesPositionUntransformed(const SceneMaterial& material) {
++    const auto& shader = material.customShader.shader;
++    if (shader == nullptr || ! shader->rust_reflection_json.has_value()) return false;
++    const auto reflection = nlohmann::json::parse(*shader->rust_reflection_json, nullptr, false);
++    if (! reflection.is_object()) return false;
++    if (const auto position = reflection.find("vertex_position");
++        position != reflection.end() && position->is_object()) {
++        const auto matrix = position->find("matrix");
++        return matrix == position->end() || ! matrix->is_string() || matrix->get<std::string>().empty();
++    }
++    const auto read = reflection.find("read_uniforms");
++    if (read == reflection.end() || ! read->is_array()) return false;
++    std::unordered_set<std::string> names;
++    for (const auto& name : *read) {
++        if (! name.is_string()) return false;
++        names.insert(name.get<std::string>());
++    }
++    const auto blocks = reflection.find("uniform_blocks");
++    if (blocks == reflection.end() || ! blocks->is_array()) return names.empty();
++    for (const auto& block : *blocks) {
++        const auto members = block.is_object() ? block.find("members") : block.end();
++        if (! block.is_object() || members == block.end() || ! members->is_array()) return false;
++        for (const auto& member : *members) {
++            if (! member.is_object()) return false;
++            const auto name  = member.find("name");
++            const auto count = member.find("element_count");
++            if (name == member.end() || ! name->is_string() || count == member.end() ||
++                ! count->is_number_unsigned()) return false;
++            // More scalars than a vector has: a matrix (9 or 16), alone or in an array.
++            if (count->get<uint32_t>() > 4 && names.contains(name->get<std::string>())) return false;
++        }
++    }
++    return true;
++}
++
+ /// A text layer's card over the box `[left, right] x [bottom, top]`, with the whole
+ /// texture across it. A text card is rewritten when the text is laid out again, and
+ /// never otherwise.
+@@ -4265,6 +4311,15 @@ bool LoadImageEntry(ParseContext& context, std::size_t at, const nlohmann::json&
+                                    WorldTransformMayChange(context, entry) ? MeshUpdate::OnEvent
+                                                                            : MeshUpdate::Fixed);
+         passthrough_shape = shape;
++    } else if (kind.fullscreen && WritesPositionUntransformed(own)) {
++        // Driftglass patch 0010: the quad of a fullscreen layer is given in clip space, from -1
++        // to 1, as Wallpaper Engine gives it. A vertex shader that transforms its position sees
++        // no difference here (the canvas-sized card under the fullscreen camera lands on the
++        // same corners), so that card stays for those. One that writes the position out as it
++        // comes (`gl_Position = vec4(a_Position, 1.0)`: the sky of a stock scene, and the stock
++        // `passthrough` shader without its TRANSFORM combo) was handed canvas pixels, and only
++        // the middle of the card, one texel wide, reached the screen.
++        mesh = MakeCardMesh(2.0f, 2.0f, geometry.u, geometry.v);
+     } else {
+         mesh = MakeCardMesh(card_size[0], card_size[1], geometry.u, geometry.v);
+     }

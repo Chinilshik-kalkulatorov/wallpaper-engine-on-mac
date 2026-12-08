@@ -1,0 +1,124 @@
+Driftglass patch 0027: createLayer looks for a model without file-system errors and names a missing one once.
+
+A script of a Workshop asset declares the Workshop id of the item it came from (an exported
+`__workshopId`) and makes layers of `models/<name>.json`, which the scene's package holds where
+Wallpaper Engine's editor puts an imported asset, `models/workshop/<id>/<name>.json`. The
+runtime asked for the plain path first, and the file system logged "not found
+"/assets/models/<name>.json" in any mounted file system" before the item's own path was found;
+five of the owner's scenes said so on every load. A model that no spelling finds was not
+named at all.
+
+With this patch the loader of a layer template asks whether a spelling exists before it reads
+it (`VFS::Contains`, which logs nothing), and the runtime names a requested path that no
+spelling finds once per scene: "createLayer: model not found: <path> (in neither the item nor
+the assets folder[, nor as <path of the item the script names>]); the script gets no layer".
+The script's call fails as it did ("Unable to create layer").
+
+Not from upstream. Licence: GPL-3.0-only.
+
+diff --git a/Renderer/Engine/src/Runtime/SceneRuntimeContext.cpp b/Renderer/Engine/src/Runtime/SceneRuntimeContext.cpp
+index 75ab9ec..9623988 100644
+--- a/Renderer/Engine/src/Runtime/SceneRuntimeContext.cpp
++++ b/Renderer/Engine/src/Runtime/SceneRuntimeContext.cpp
+@@ -1872,12 +1872,18 @@ void SceneRuntimeContext::SetLayerTemplateLoader(std::function<bool(std::string_
+     m_layer_template_loader = std::move(loader);
+     m_failed_layer_templates.clear();
+     m_unsupported_layer_templates.clear();
++    m_absent_layer_templates.clear();
++    m_named_missing_layer_templates.clear();
+ }
+ 
+ void SceneRuntimeContext::ReportUnsupportedLayerTemplate(std::string_view template_path) {
+     m_unsupported_layer_templates.emplace(template_path);
+ }
+ 
++void SceneRuntimeContext::ReportAbsentLayerTemplate(std::string_view template_path) {
++    m_absent_layer_templates.emplace(template_path);
++}
++
+ // A layer the render graph left out may be effectively visible now; one new graph shows it.
+ void SceneRuntimeContext::RequestShownLayerGraph() {
+     if (m_scene == nullptr) return;
+@@ -3255,15 +3261,34 @@ std::string SceneRuntimeContext::CreateLayerFromTemplate(std::string_view reques
+         }
+     }
+     // Only when every spelling above failed does the item the script declares come into it.
++    std::string declared;
+     if (entry == nullptr) {
+-        const std::string declared = MakeWorkshopAssetPath(path, script_workshop_id);
++        declared = MakeWorkshopAssetPath(path, script_workshop_id);
+         if (! declared.empty()) {
+             entry = find_template(declared);
+             if (entry == nullptr && try_load(declared)) entry = find_template(declared);
+             if (entry != nullptr) found_path = declared;
+         }
+     }
+-    if (entry == nullptr) return {};
++    if (entry == nullptr) {
++        // Driftglass patch 0027: a model that no spelling finds is named once, in words the
++        // host reports as a missing model; the script's call fails as it does in Wallpaper
++        // Engine ("Unable to create layer"), and the scene goes on without the layer.
++        if (m_absent_layer_templates.contains(path) &&
++            (declared.empty() || m_absent_layer_templates.contains(declared)) &&
++            m_named_missing_layer_templates.insert(path).second) {
++            if (declared.empty()) {
++                LOG_ERROR("createLayer: model not found: %s (in neither the item nor the assets folder); the "
++                          "script gets no layer",
++                          path.c_str());
++            } else {
++                LOG_ERROR("createLayer: model not found: %s (in neither the item nor the assets folder, nor as %s "
++                          "of the item the script names); the script gets no layer",
++                          path.c_str(), declared.c_str());
++            }
++        }
++        return {};
++    }
+ 
+     // A layer with an effect chain or layers below it is not copied: the model itself is loaded,
+     // replacing the registration, so later calls copy it directly.
+diff --git a/Renderer/Engine/src/Runtime/SceneRuntimeContext.hpp b/Renderer/Engine/src/Runtime/SceneRuntimeContext.hpp
+index 111ecf7..ee50e4f 100644
+--- a/Renderer/Engine/src/Runtime/SceneRuntimeContext.hpp
++++ b/Renderer/Engine/src/Runtime/SceneRuntimeContext.hpp
+@@ -360,6 +360,9 @@ public:
+     /// cannot be copied (a passthrough or compose model), so the refusal that follows is
+     /// logged as that and not as a missing template.
+     void          ReportUnsupportedLayerTemplate(std::string_view template_path);
++    /// Called by the loader when no file is at `template_path` (Driftglass patch 0027): when no
++    /// spelling of a requested path has a file, the model is named once as missing.
++    void          ReportAbsentLayerTemplate(std::string_view template_path);
+     void          RegisterNodeVisibility(std::string name, SceneNode* node,
+                                          std::unique_ptr<DynamicValue> value);
+     /// An effect whose `visible` a script decides, as Wallpaper Engine's
+@@ -1407,6 +1410,10 @@ private:
+     std::unordered_set<std::string>                               m_loading_layer_templates;
+     std::unordered_set<std::string>                               m_failed_layer_templates;
+     std::unordered_set<std::string>                               m_unsupported_layer_templates;
++    // Driftglass patch 0027: spellings the loader found no file at, and the requested paths
++    // already named as missing (once each).
++    std::unordered_set<std::string>                               m_absent_layer_templates;
++    std::unordered_set<std::string>                               m_named_missing_layer_templates;
+     std::unordered_map<std::string, VideoTexturePlaybackBinding, StringHash, std::equal_to<>>
+         m_video_texture_playback;
+     std::unordered_map<std::string, std::weak_ptr<WPSoundStream>>  m_sound_layers;
+diff --git a/Renderer/Engine/src/Scene/Parse/WPSceneParser.cpp b/Renderer/Engine/src/Scene/Parse/WPSceneParser.cpp
+index 9eba5f6..2f5d1ae 100644
+--- a/Renderer/Engine/src/Scene/Parse/WPSceneParser.cpp
++++ b/Renderer/Engine/src/Scene/Parse/WPSceneParser.cpp
+@@ -5861,7 +5861,15 @@ bool LoadLayerTemplate(const std::shared_ptr<Scene>& scene, fs::VFS* vfs,
+     if (scene == nullptr || scene->runtime == nullptr || vfs == nullptr) return false;
+     const std::string path(requested);
+     nlohmann::json    model;
+-    if (path.empty() || ! ReadAssetObject(*vfs, path, model)) return false;
++    // Driftglass patch 0027: the runtime asks for several spellings of one path (the plain one,
++    // then the one under the item the script names), so a spelling that is not there is an
++    // answer, not an error of the file system; the runtime names a model that no spelling finds.
++    if (path.empty()) return false;
++    if (! vfs->Contains("/assets/" + path)) {
++        scene->runtime->ReportAbsentLayerTemplate(path);
++        return false;
++    }
++    if (! ReadAssetObject(*vfs, path, model)) return false;
+     const auto flag = [&model](const char* key) {
+         const auto found = model.find(key);
+         return found != model.end() && found->is_boolean() && found->get<bool>();

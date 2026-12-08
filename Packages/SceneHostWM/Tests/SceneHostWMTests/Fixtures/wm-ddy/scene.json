@@ -1,0 +1,15 @@
+{
+	"camera": { "center": "0 0 -1", "eye": "0 0 0", "up": "0 1 0" },
+	"general": {
+		"orthogonalprojection": { "width": 1280, "height": 720 },
+		"clearcolor": "0.05 0.05 0.08",
+		"bloom": false
+	},
+	"objects": [
+		{
+			"id": 10, "name": "slope", "image": "models/wm_slope.json",
+			"origin": "640 360 0", "scale": "1 1 1", "angles": "0 0 0", "size": "1280 720"
+		}
+	],
+	"version": 1
+}

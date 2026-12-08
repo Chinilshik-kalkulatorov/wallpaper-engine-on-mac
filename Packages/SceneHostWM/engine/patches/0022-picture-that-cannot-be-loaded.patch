@@ -1,0 +1,110 @@
+Driftglass patch 0022: a picture a layer cannot load leaves the scene drawn without it, named once.
+
+A material that names a picture that cannot be loaded made the renderer give the whole scene
+up ("an image a layer needs could not be loaded"), so one stale texture reference kept a scene
+off the screen. A Workshop item ships a `materials/<name>.tex` that holds JSON text: the
+texture's import settings (what Wallpaper Engine's editor keeps as `<name>.tex-json`: format,
+power-of-two, clamping) saved under the container's name. It has no pixels; the reader said
+"the stamps are not TEXV and TEXI" three times and the scene could not be drawn.
+
+With this patch the TEX reader names such a file for what it is ("the file holds a texture's
+import settings (JSON text), not a TEX container: it has no pixels"), and the renderer binds a
+picture it cannot load as the transparent stand-in of the slot's type, says once per scene
+"texture not loaded: <name> (slot N of <material>); the layer is drawn without it, the slot
+reads transparent black", and does not try the file again on every frame. This is what the
+mirage engine draws there. When not even the stand-in can be made the scene is given up as
+before.
+
+Not from upstream. Licence: GPL-3.0-only.
+
+diff --git a/Renderer/Engine/src/Scene/MetalRender/MetalRender.mm b/Renderer/Engine/src/Scene/MetalRender/MetalRender.mm
+index 0546fad..5e36758 100644
+--- a/Renderer/Engine/src/Scene/MetalRender/MetalRender.mm
++++ b/Renderer/Engine/src/Scene/MetalRender/MetalRender.mm
+@@ -2398,6 +2398,13 @@ void prepareOverwriteProof(const ScenePassDescription& desc, PreparedPass& out,
+     /// a sprite sheet spread over several images has one per sheet, and the
+     /// frame's `imageId` chooses between them.
+     std::unordered_map<std::string, std::vector<id<MTLTexture>>> images;
++    /// Driftglass patch 0022: images a layer names that could not be loaded (no file, or a file
++    /// that holds no pixels). Each is named once and bound as the transparent stand-in of its
++    /// slot's type, the way the other engine (mirage) draws a scene with one stale texture
++    /// reference: the scene is drawn without that picture. What Wallpaper Engine itself draws
++    /// there is not known; it does play such scenes.
++    /// Kept over a new graph of the same scene: a file does not appear while a scene plays.
++    std::unordered_set<std::string> unloadable_images;
+     /// Driftglass patch 0021: the sheets of `images` that hold only some of their pictures.
+     std::unordered_map<std::string, StreamedSheet> streamed_sheets;
+     bool cookie_sources_ready { false }, cookie_binding_ready { false }, cookie_projection_read { false };
+@@ -3762,6 +3769,12 @@ WallpaperScalingLayout scalingLayout(const Scene& scene, uint32_t width,
+         return nil;
+     }
+ 
++    // Driftglass patch 0022: an image that could not be loaded once is not parsed again on every
++    // frame; its slot reads the transparent stand-in.
++    if (unloadable_images.contains(key)) {
++        if (sampler_out != nullptr) *sampler_out = samplerFor(TextureSample {});
++        return standInTexture(MetalDescriptorBinding::Image::D2);
++    }
+     if (scene.imageParser == nullptr) return nil;
+     // Driftglass patch 0021: a sheet the scene knows as one is read one picture at a time, and
+     // each picture's pixels are let go as soon as its texture holds them. Read whole, a sheet of
+@@ -5500,7 +5513,19 @@ WallpaperScalingLayout scalingLayout(const Scene& scene, uint32_t width,
+         // A video texture has no frame yet at compile time, which is not a
+         // missing image: the first `beginFrame` produces one.
+         if (texture == nil && ! video.owns(desc.texture_keys[i])) {
+-            return missing_image(i);
++            // Driftglass patch 0022: a picture that cannot be loaded no longer gives the whole
++            // scene up. It is named once, in words the host reports as a texture issue, and its
++            // slot reads transparent black. When not even the stand-in can be made, the scene is
++            // given up as before.
++            const auto& key = desc.texture_keys[i];
++            texture = standInTexture(MetalDescriptorBinding::Image::D2);
++            if (texture == nil) return missing_image(i);
++            if (unloadable_images.insert(key).second) {
++                LOG_ERROR("texture not loaded: %s (slot %zu of %s); the layer is drawn without it, the slot reads "
++                          "transparent black",
++                          key.c_str(), i, material->name.c_str());
++            }
++            sampler = samplerFor(TextureSample {});
+         }
+         // A comparison sampler compares with D3D's func 5 (GREATER), filters linearly and reads
+         // the border, transparent black, outside the texture (E 1.3).
+@@ -5532,7 +5557,7 @@ WallpaperScalingLayout scalingLayout(const Scene& scene, uint32_t width,
+         // A sheet spread over several images must have every one of them, or a
+         // frame would silently fall back to the first sheet mid-animation.
+         const auto sprite = out.sprites.find(i);
+-        if (sprite == out.sprites.end()) continue;
++        if (sprite == out.sprites.end() || unloadable_images.contains(desc.texture_keys[i])) continue;
+         const auto imported = images.find(desc.texture_keys[i]);
+         std::size_t needed = 1;
+         for (std::size_t frame = 0; frame < sprite->second.numFrames(); ++frame) {
+diff --git a/Renderer/Engine/src/Scene/Parse/WPTexImageParser.cpp b/Renderer/Engine/src/Scene/Parse/WPTexImageParser.cpp
+index f5da4f8..7d9cac8 100644
+--- a/Renderer/Engine/src/Scene/Parse/WPTexImageParser.cpp
++++ b/Renderer/Engine/src/Scene/Parse/WPTexImageParser.cpp
+@@ -237,6 +237,25 @@ void ChooseVariants(Container& c, const IImageParser::VariantCondition& holds)
+ // file that is not a texture this reader understands.
+ bool ReadContainer(fs::IBinaryStream& file, Container& c, const IImageParser::VariantCondition& holds)
+ {
++    // Driftglass patch 0022: a `.tex` whose bytes are JSON text is the texture's import settings
++    // (what Wallpaper Engine's editor keeps as `<name>.tex-json`: format, mipmaps, clamping),
++    // saved under the container's name. It carries no pixels; it is named for what it is.
++    {
++        const idx at = file.Tell();
++        std::array<char, 16> head {};
++        const auto got = file.Read(head.data(), head.size());
++        file.SeekSet(at);
++        std::size_t i = 0;
++        if (got >= 3 && static_cast<unsigned char>(head[0]) == 0xEF && static_cast<unsigned char>(head[1]) == 0xBB &&
++            static_cast<unsigned char>(head[2]) == 0xBF)
++            i = 3;
++        while (i < got && (head[i] == ' ' || head[i] == '\t' || head[i] == '\r' || head[i] == '\n')) ++i;
++        if (i < got && head[i] == '{') {
++            LOG_ERROR("texture: the file holds a texture's import settings (JSON text), not a TEX container: it "
++                      "has no pixels");
++            return false;
++        }
++    }
+     c.texv = ReadStamp(file, 'V', false);
+     c.texi = ReadStamp(file, 'I', false);
+     if (c.texv < 0 || c.texi < 0) {

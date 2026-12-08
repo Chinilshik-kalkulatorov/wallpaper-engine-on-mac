@@ -1,0 +1,126 @@
+Driftglass patch 0028: a rope fed at its rate is measured against rate x lifetime, not the frame rate.
+
+A rope renderer with `uvsmoothing` (on by default for "rope") measures its texture against the
+count it holds once steady, rate x lifetime less one. The engine bounded that rate by the scene's
+frame-rate cap whenever the rope held fewer particles than rate x lifetime (0x1402309B5). That
+bound describes an emitter that gives at most one particle a frame (emitter flag 2, which the
+stock vapour and trail presets set): such a rope at a rate above the frame rate never holds
+rate x lifetime. A rope whose emitter is fed at its rate does reach it, but on frame steps of
+uneven length it holds a particle or a frame's births fewer most of the time, and always when
+its object's `instanceoverride.count` lowers the rate. It was then measured against frame rate
+x lifetime: a bolt of 20 particles at 30 frames a second against 5, so its texture coordinate
+ran from 1 to below -3 and every piece after the fifth took the clamped end of the texture
+(transparent for the stock beam textures). Lightning along a sword (`discharge.json`: rate 100,
+lifetime 0.2, `mapsequencebetweencontrolpoints`) showed as a short streak instead of a bolt along
+the whole blade, as the scene's preview shows it.
+
+With this patch the frame-rate bound applies only to a rope whose first emitter gives at most
+one particle a frame. Any other rope is steady at rate x lifetime; until it holds that less one
+it is drawn as without smoothing (texture over the particles it holds), as before. Scrolling
+ropes (`uvscrolling`) are unchanged.
+
+Not from upstream. Licence: GPL-3.0-only.
+
+diff --git a/Renderer/Engine/src/Interface/IParticleRawGener.h b/Renderer/Engine/src/Interface/IParticleRawGener.h
+index 0c22409..9d6cb4d 100644
+--- a/Renderer/Engine/src/Interface/IParticleRawGener.h
++++ b/Renderer/Engine/src/Interface/IParticleRawGener.h
+@@ -43,6 +43,10 @@ struct ParticleRenderScale {
+     float    rope_rate { 0.0f };
+     float    rope_lifetime { 0.0f };
+     uint32_t target_fps { 0 };
++    /// Driftglass patch 0028: whether the rope's first emitter gives at most one particle a
++    /// frame (emitter flag 2). Only such a rope is bounded by the frame-rate cap when it is
++    /// measured for `uvsmoothing`; a rope fed at its rate holds rate x lifetime once steady.
++    bool     rope_frame_bound { false };
+     /// World event emitters store the instance origin in each birth position.
+     bool positions_include_binding { false };
+     /// Native rope-trail fade bits, applied by the existing vertex preparation.
+diff --git a/Renderer/Engine/src/Scene/Parse/WPSceneParser.cpp b/Renderer/Engine/src/Scene/Parse/WPSceneParser.cpp
+index 2f5d1ae..212ee26 100644
+--- a/Renderer/Engine/src/Scene/Parse/WPSceneParser.cpp
++++ b/Renderer/Engine/src/Scene/Parse/WPSceneParser.cpp
+@@ -5970,6 +5970,13 @@ float RopeEmissionRate(const wpscene::Particle& file) {
+     return file.emitters.empty() ? 0.0f : file.emitters.front().rate;
+ }
+ 
++/// Driftglass patch 0028: whether the file's first emitter gives at most one particle a
++/// frame (its flag 2), so that the frame rate bounds what its rope can hold.
++bool RopeEmitsOnePerFrame(const wpscene::Particle& file) {
++    return ! file.emitters.empty() &&
++           file.emitters.front().flags[wpscene::Emitter::FlagEnum::one_per_frame];
++}
++
+ float RopeAverageLifetime(const wpscene::Particle& file, const wpscene::ParticleInstanceoverride* over) {
+     float lifetime = 0.0f;
+     for (const auto& initializer : file.initializers) {
+@@ -6782,7 +6789,8 @@ std::unique_ptr<ParticleSubSystem> CommitParticleSystem(
+         }
+         if (IsRopeKind(renderer.kind)) {
+             target->SetRopeSubdivision(renderer.pieces_per_pair);
+-            target->SetRopeSteady(RopeEmissionRate(file), RopeAverageLifetime(file, over.get()));
++            target->SetRopeSteady(RopeEmissionRate(file), RopeAverageLifetime(file, over.get()),
++                                  RopeEmitsOnePerFrame(file));
+             target->SetRopeUv(render.uvscale, render.uvscrolling, render.uvsmoothing && ! render.uvscrolling);
+         }
+         if (renderer.kind == ParticleRendererKind::RopeTrail)
+diff --git a/Renderer/Engine/src/Scene/Particle/ParticleSystem.cpp b/Renderer/Engine/src/Scene/Particle/ParticleSystem.cpp
+index 06dae74..e6c405f 100644
+--- a/Renderer/Engine/src/Scene/Particle/ParticleSystem.cpp
++++ b/Renderer/Engine/src/Scene/Particle/ParticleSystem.cpp
+@@ -301,6 +301,7 @@ ParticleRenderScale ParticleSubSystem::RenderScale(float trail_fraction) const {
+     scale.rope_subdivision = m_rope_subdivision;
+     scale.rope_rate        = m_rope_rate;
+     scale.rope_lifetime    = m_rope_lifetime;
++    scale.rope_frame_bound = m_rope_frame_bound;
+     scale.target_fps       = m_sys.scene.targetFps;
+     scale.trail_fraction   = trail_fraction;
+     scale.trail_fade_flags = m_trail_fade_flags;
+diff --git a/Renderer/Engine/src/Scene/Particle/WPParticleRawGener.cpp b/Renderer/Engine/src/Scene/Particle/WPParticleRawGener.cpp
+index 1314c13..d1e765a 100644
+--- a/Renderer/Engine/src/Scene/Particle/WPParticleRawGener.cpp
++++ b/Renderer/Engine/src/Scene/Particle/WPParticleRawGener.cpp
+@@ -365,8 +365,16 @@ void GenerateRopes(std::span<const std::unique_ptr<ParticleInstance>> instances,
+         params.along_offset   = 0.0;
+         // The steady count is rate x lifetime with the rate bounded by the frame-rate cap
+         // while the rope holds fewer (0x1402309B5), as for scrolling.
++        // Driftglass patch 0028: the bound only for a rope whose emitter gives at most one
++        // particle a frame. A rope fed at its rate (above the frame rate) is steady at rate x
++        // lifetime; here, with frame steps of uneven length, it holds a particle or a frame's
++        // births fewer most of the time, and with the bound it was measured against frame rate
++        // x lifetime: its texture then covered only the first few pieces, the rest drawn with
++        // the clamped end of the texture (a rope of 20 particles at 30 frames a second measured
++        // against 5). One that holds fewer than its steady count less one is drawn as without.
+         double steady_rate = scale.rope_rate;
+-        if (steady_rate * scale.rope_lifetime > static_cast<double>(strip.size()) && scale.target_fps > 0)
++        if (scale.rope_frame_bound && steady_rate * scale.rope_lifetime > static_cast<double>(strip.size()) &&
++            scale.target_fps > 0)
+             steady_rate = std::min<double>(scale.target_fps, steady_rate);
+         const double steady = steady_rate * scale.rope_lifetime;
+         if (scale.uv_smoothing && ! scale.uv_scrolling && steady > 0.0 &&
+diff --git a/Renderer/Engine/src/Scene/Particle/include/Particle/ParticleSystem.h b/Renderer/Engine/src/Scene/Particle/include/Particle/ParticleSystem.h
+index a0ae22f..9d0822b 100644
+--- a/Renderer/Engine/src/Scene/Particle/include/Particle/ParticleSystem.h
++++ b/Renderer/Engine/src/Scene/Particle/include/Particle/ParticleSystem.h
+@@ -248,8 +248,11 @@ public:
+     /// Rope renderers only: how many straight pieces join two connected
+     /// particles. Values below one are treated as one.
+     void SetRopeSubdivision(u32 subdivision);
+-    /// A scrolling rope's measure: its file's rate and average lifetime (0x1402308A0).
+-    void SetRopeSteady(float rate, float lifetime) { m_rope_rate = rate; m_rope_lifetime = lifetime; }
++    /// A scrolling rope's measure: its file's rate and average lifetime (0x1402308A0), and
++    /// (Driftglass patch 0028) whether its first emitter gives at most one particle a frame.
++    void SetRopeSteady(float rate, float lifetime, bool frame_bound = false) {
++        m_rope_rate = rate; m_rope_lifetime = lifetime; m_rope_frame_bound = frame_bound;
++    }
+     void SetRopeUv(float scale, bool scrolling, bool smoothing);
+     void SetTrailFades(bool alpha, bool size) { m_trail_fade_flags = (alpha ? 1u : 0u) | (size ? 2u : 0u); }
+     float UvScale() const { return m_uv_scale; }
+@@ -377,6 +380,7 @@ private:
+     u32                 m_rope_subdivision { 1 };
+     float               m_rope_rate { 0.0f };
+     float               m_rope_lifetime { 0.0f };
++    bool                m_rope_frame_bound { false };
+     float               m_uv_scale { 1.0f };
+     bool                m_uv_scrolling { false };
+     bool                m_uv_smoothing { false };

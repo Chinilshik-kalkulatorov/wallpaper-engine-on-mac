@@ -1,0 +1,150 @@
+Driftglass patch 0023: the fragment stage sees the varyings of its vertex stage.
+
+Wallpaper Engine gives the two stages of a program one set of varyings, those either stage
+declares. A Workshop copy of the effect `foliagesway` reads `v_Bounds` in its fragment shader,
+which only its vertex shader declares; the translator refused it ("GLSL parse failed: Unknown
+variable: v_Bounds") and the layer was drawn with the fallback shader (or not at all).
+
+With this patch a varying (or vertex `out`) the vertex stage declares and the fragment stage
+names without declaring it is declared in the fragment stage as the vertex stage declares it,
+ahead of its first function, before the stages are matched. A varying the fragment stage does
+not name is left alone. Tests in `legalize/tests/interface.rs`.
+
+Not from upstream. Licence: GPL-3.0-only.
+
+diff --git a/Renderer/Shader/src/legalize/interface.rs b/Renderer/Shader/src/legalize/interface.rs
+index 50f5921..d81b117 100644
+--- a/Renderer/Shader/src/legalize/interface.rs
++++ b/Renderer/Shader/src/legalize/interface.rs
+@@ -176,6 +176,74 @@ fn decide(v: &IfaceDecl, f: &IfaceDecl, vu: UseFacts, fu: UseFacts) -> Verdict {
+     Verdict::Mismatch
+ }
+ 
++/// Whether a top-level item of `module` declares `name` (a variable, a block or its instance, a
++/// struct or its instances, a function).
++fn declares_top_level(module: &Module, name: &str) -> bool {
++    module.items.iter().any(|item| match item {
++        Item::Var(d) => d.declarators.iter().any(|x| x.name == name),
++        Item::Block(b) => b.name == name || b.instance.as_ref().is_some_and(|i| i.name == name),
++        Item::Struct(s) => s.name.as_deref() == Some(name) || s.declarators.iter().any(|x| x.name == name),
++        Item::Function(f) => f.name == name,
++        _ => false,
++    })
++}
++
++/// Driftglass patch 0023: a varying the vertex stage declares and the fragment stage reads without
++/// declaring it. Wallpaper Engine gives both stages of a program one set of varyings, the ones
++/// either stage declares, so a fragment shader may read `v_Bounds` that only its vertex shader
++/// declares (a Workshop copy of the effect `foliagesway` does). Such a varying is declared in the
++/// fragment stage as the vertex stage declares it, ahead of its first function, before the stages
++/// are matched; one the fragment stage does not name is left alone. Returns the names it declared.
++pub(crate) fn share_vertex_varyings(vertex: &Module, fragment: &mut Module) -> Vec<String> {
++    let mut added: Vec<Item> = Vec::new();
++    let mut names: Vec<String> = Vec::new();
++    for item in &vertex.items {
++        let Item::Var(d) = item else { continue };
++        if !(d.has_word("varying") || d.has_word("out")) || d.has_word("uniform") || d.has_word("in") {
++            continue;
++        }
++        for x in &d.declarators {
++            if declares_top_level(fragment, &x.name) || names.contains(&x.name) {
++                continue;
++            }
++            let facts = use_facts(fragment, &x.name);
++            if facts.max_component == 0 && !facts.read_whole && !facts.assigned_whole {
++                continue;
++            }
++            // Only the words that say what the variable is and how it is interpolated travel.
++            let quals = d
++                .quals
++                .iter()
++                .filter(|q| {
++                    ["varying", "flat", "smooth", "noperspective", "centroid", "lowp", "mediump", "highp"]
++                        .iter()
++                        .any(|w| q.is_word(w))
++                })
++                .cloned()
++                .collect::<Vec<_>>();
++            // A vertex `out` arrives as a fragment input: `varying` says that in either stage.
++            let mut quals = quals;
++            if !quals.iter().any(|q| q.is_word("varying")) {
++                quals.insert(0, crate::dialect::ast::Qualifier::Word("varying".to_string()));
++            }
++            let declarator =
++                crate::dialect::ast::Declarator { name: x.name.clone(), name_span: 0..0, dims: x.dims.clone(), init: None };
++            added.push(Item::Var(crate::dialect::ast::VarDecl {
++                quals,
++                ty: d.ty.clone(),
++                declarators: vec![declarator],
++                span: 0..0,
++            }));
++            names.push(x.name.clone());
++        }
++    }
++    if !added.is_empty() {
++        let at = fragment.items.iter().position(|i| matches!(i, Item::Function(_))).unwrap_or(fragment.items.len());
++        fragment.items.splice(at..at, added);
++    }
++    names
++}
++
+ fn set_type(module: &mut Module, item: usize, ty: &str) {
+     if let Some(Item::Var(d)) = module.items.get_mut(item) {
+         d.ty.name = ty.to_string();
+diff --git a/Renderer/Shader/src/legalize/mod.rs b/Renderer/Shader/src/legalize/mod.rs
+index f2d822c..8a52a12 100644
+--- a/Renderer/Shader/src/legalize/mod.rs
++++ b/Renderer/Shader/src/legalize/mod.rs
+@@ -42,7 +42,7 @@ use bindings::{Bindings, allocate_program, allocate_standalone};
+ use block::{Member, plan_block};
+ use collect::{StageDecls, collect, normalize};
+ pub use collect::TexKind;
+-use interface::{StageInterface, assign_program, assign_standalone, input_plans, output_plans, reconcile};
++use interface::{StageInterface, assign_program, assign_standalone, input_plans, output_plans, reconcile, share_vertex_varyings};
+ 
+ /// What to legalize. A missing stage means the other one is legalized alone.
+ #[derive(Clone, Copy, Debug)]
+@@ -203,6 +203,10 @@ pub fn legalize(input: &ProgramInput<'_>) -> Result<LegalProgram, LegalizeError>
+         collect(&parsed[0].module, parsed[0].kind)?.check_interface_bounds(&parsed[0].text)?;
+     } else {
+         let (v, f) = parsed.split_at_mut(1);
++        // Driftglass patch 0023: the fragment stage sees the vertex stage's varyings.
++        for name in share_vertex_varyings(&v[0].module, &mut f[0].module) {
++            f[0].taken.insert(name);
++        }
+         reconcile(&mut v[0].module, &mut f[0].module, &v[0].text, &f[0].text)?;
+     }
+ 
+diff --git a/Renderer/Shader/src/legalize/tests/interface.rs b/Renderer/Shader/src/legalize/tests/interface.rs
+index 2eee14f..bb97eda 100644
+--- a/Renderer/Shader/src/legalize/tests/interface.rs
++++ b/Renderer/Shader/src/legalize/tests/interface.rs
+@@ -355,3 +355,28 @@ fn the_cap_of_a_vertex_input_location_stays() {
+     let e = crate::legalize::legalize_stage(StageKind::Vertex, &source).unwrap_err();
+     assert!(e.message().contains("highest location 31") && e.message().contains("vertex"), "{e}");
+ }
++
++// Driftglass patch 0023: a varying only the vertex stage declares, read by the fragment stage.
++#[test]
++fn a_varying_only_the_vertex_stage_declares_reaches_the_fragment_stage_that_reads_it() {
++    let v = "varying vec2 v_Bounds; varying vec4 v_TexCoord; varying float v_unused;\nvoid main() { v_Bounds = vec2(0.25, 2.0); v_TexCoord = CAST4(0.0); v_unused = 1.0; gl_Position = CAST4(1.0); }";
++    let f = "varying vec4 v_TexCoord;\nvoid main() { float o = (v_TexCoord.x - v_Bounds.x) * v_Bounds.y; gl_FragColor = CAST4(o); }";
++    let both = compile_program(v, f);
++    let (vt, ft) = (&both.program.vertex.as_ref().unwrap().text, &both.program.fragment.as_ref().unwrap().text);
++    assert!(ft.contains("in vec2 v_Bounds;"), "{ft}");
++    assert_eq!(location_of(vt, "v_Bounds"), location_of(ft, "v_Bounds"));
++    // What the fragment stage does not name stays the vertex stage's alone.
++    assert!(!ft.contains("v_unused"), "{ft}");
++    let plan = &both.program.layout.varyings;
++    let bounds = plan.iter().find(|p| p.name == "v_Bounds").unwrap();
++    assert!(bounds.in_vertex && bounds.in_fragment && bounds.synthesized.is_none(), "{bounds:?}");
++}
++
++#[test]
++fn a_fragment_stage_that_declares_its_own_varying_keeps_its_declaration() {
++    let v = "varying vec4 v_a;\nvoid main() { v_a = CAST4(1.0); gl_Position = CAST4(1.0); }";
++    let f = "varying vec2 v_a;\nvoid main() { gl_FragColor = vec4(v_a, 0.0, 1.0); }";
++    let both = compile_program(v, f);
++    let ft = &both.program.fragment.as_ref().unwrap().text;
++    assert_eq!(count(ft, "v_a;"), 1, "{ft}");
++}

@@ -1,0 +1,83 @@
+Driftglass patch 0014: a scene that names no orthogonal projection is a 3D scene.
+
+`general.orthogonalprojection` is how a scene file says that it is a flat canvas (a width and
+a height, or `"auto"`); `null` says that it is a 3D scene seen through its `camera` block.
+The scene files of Wallpaper Engine's first years say nothing at all: no such member. They are
+3D scenes too (a camera a few units from models of a few units). The engine read a missing
+member as a canvas of 1920 by 1080, drew the whole model inside one pixel in the middle of the
+clear colour and reported the load as complete: three stock scenes were black or one flat
+colour, and three more would have been once their models were read.
+
+With this patch a scene is a canvas only when its `general` block has the member and the
+member is not null. A `general` block without it, and a scene file without a `general` block
+at all (review of increment 5: the first form of this patch set the two flags only inside the
+reader of the block, and the defaults of the structure still said "canvas"), are read exactly
+like one that writes `null`: perspective camera, no pixel canvas.
+
+A member that is neither null nor an object (`false`, a number, text) is still taken for a
+canvas of the size an object without a size gets, as before; the engine now says so in an
+error line that begins "scene file: ", which the host turns into an issue of the load.
+
+Not from upstream: efd8723 has the same default. Licence: GPL-3.0-only.
+
+diff --git a/Renderer/Engine/src/Scene/Parse/wpscene/WPScene.cpp b/Renderer/Engine/src/Scene/Parse/wpscene/WPScene.cpp
+index 6badbe9..f738423 100644
+--- a/Renderer/Engine/src/Scene/Parse/wpscene/WPScene.cpp
++++ b/Renderer/Engine/src/Scene/Parse/wpscene/WPScene.cpp
+@@ -102,16 +102,22 @@ bool WPSceneGeneral::FromJson(const nlohmann::json& json, uint16_t pkg_version)
+     ReadPlainFlag(json, "clearenabled", clearenabled);
+     ReadPlainFlag(json, "camerafade", camerafade);
+ 
+-    if (const auto found = json.find("orthogonalprojection"); found != json.end()) {
+-        if (found->is_null()) {
+-            isOrtho     = false;
+-            pixelCanvas = false;
+-        } else {
+-            isOrtho = true;
+-            orthogonalprojection.FromJson(*found);
+-            pixelCanvas = orthogonalprojection.auto_ ||
+-                          (orthogonalprojection.width != 0 && orthogonalprojection.height != 0);
++    // Driftglass patch 0014: a scene that says nothing about an orthogonal projection has
++    // none, and the members start that way (WPScene.h). Only a member that is there and is
++    // not null makes the scene a canvas.
++    isOrtho     = false;
++    pixelCanvas = false;
++    if (const auto found = json.find("orthogonalprojection"); found != json.end() && ! found->is_null()) {
++        isOrtho = true;
++        if (! orthogonalprojection.FromJson(*found)) {
++            // Neither null nor an object: the engine goes on with the canvas it assumes for
++            // an object that states no size, and says so (the host makes an issue of it).
++            LOG_ERROR("scene file: general.orthogonalprojection is neither null nor an object (%s); "
++                      "a canvas of %d by %d is assumed",
++                      found->type_name(), orthogonalprojection.width, orthogonalprojection.height);
+         }
++        pixelCanvas = orthogonalprojection.auto_ ||
++                      (orthogonalprojection.width != 0 && orthogonalprojection.height != 0);
+     }
+ 
+     ReadScalarSetting(json, "zoom", zoom, zoom_setting);
+diff --git a/Renderer/Engine/src/Scene/Parse/wpscene/WPScene.h b/Renderer/Engine/src/Scene/Parse/wpscene/WPScene.h
+index 7c12972..8304a5d 100644
+--- a/Renderer/Engine/src/Scene/Parse/wpscene/WPScene.h
++++ b/Renderer/Engine/src/Scene/Parse/wpscene/WPScene.h
+@@ -59,12 +59,18 @@ public:
+     nlohmann::json       cameraparallaxamount_setting;
+     nlohmann::json       cameraparallaxdelay_setting;
+     nlohmann::json       cameraparallaxmouseinfluence_setting;
+-    bool                 isOrtho { true };
++    /// Driftglass patch 0014: a scene is a canvas only when its `general` block has an
++    /// `orthogonalprojection` that is not null. Without that member, and without a `general`
++    /// block at all, it is a 3D scene seen through its `camera` block: the scene files of
++    /// Wallpaper Engine's first years say nothing here (a camera a few units from models of a
++    /// few units). Read as a canvas of 1920 by 1080 such a scene is one pixel in the middle
++    /// of its clear colour.
++    bool                 isOrtho { false };
+     /// Wallpaper Engine's "pixel canvas" flag: an orthogonal projection that is
+     /// automatic or has a nonzero width and height. It decides which defaults a
+     /// particle file's omitted keys take (pixel units or scene units). Without
+     /// an `orthogonalprojection` key it follows `isOrtho`.
+-    bool                 pixelCanvas { true };
++    bool                 pixelCanvas { false };
+     Orthogonalprojection orthogonalprojection { 1920, 1080 };
+     float                zoom { 1.0f };
+     nlohmann::json       zoom_setting;

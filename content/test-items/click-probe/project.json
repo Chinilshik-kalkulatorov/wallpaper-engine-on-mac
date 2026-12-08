@@ -1,0 +1,9 @@
+{
+	"contentrating" : "Everyone",
+	"description" : "Driftglass test wallpaper: shows where it was clicked.",
+	"file" : "index.html",
+	"preview" : "preview.svg",
+	"title" : "Driftglass click probe",
+	"type" : "web",
+	"visibility" : "private"
+}

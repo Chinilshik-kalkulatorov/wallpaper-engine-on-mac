@@ -1,0 +1,163 @@
+Driftglass patch 0007: a project without a type is what its file is.
+
+Wallpaper Engine ships projects whose project.json names no `type` (two of its own stock
+scenes do). The engine's manifest reader took such a project for "unknown" and its scene
+source resolver refused it; a `type` that was not text failed the read. With this patch a
+project without a usable type (absent, not text, blank, or no kind word) is a scene when its
+`file` is a `.json` scene file or a `.pkg` package, unless it only refers to another Workshop
+item (`dependency`: a preset). A project that names another kind (video, web, application,
+preset) is refused as before, now with the word it names. This is the rule of Packages/WEKit
+(`Project.Kind`), which the library, the agent and both scene hosts follow.
+
+A `dependency` refers to an item when it is text that is not blank or a whole number that is
+not negative, as WEKit reads the member (`Project.identifier`). A negative or fractional
+number, a boolean or an object names nothing and is ignored (review of increment 5: with any
+number counted, `"dependency": -1` made a preset of a scene the library lists).
+
+Not from upstream: at efd8723 the reader is unchanged. Licence: GPL-3.0-only, as the engine.
+
+diff --git a/Renderer/Engine/src/Project/ProjectManifest.cpp b/Renderer/Engine/src/Project/ProjectManifest.cpp
+index 69c26ba..a0cecf4 100644
+--- a/Renderer/Engine/src/Project/ProjectManifest.cpp
++++ b/Renderer/Engine/src/Project/ProjectManifest.cpp
+@@ -4,6 +4,7 @@
+ 
+ #include <algorithm>
+ #include <cctype>
++#include <cmath>
+ #include <fstream>
+ #include <iterator>
+ #include <nlohmann/json.hpp>
+@@ -40,6 +41,66 @@ WallpaperProjectType TypeFromWord(const std::string& word)
+     return WallpaperProjectType::Unknown;
+ }
+ 
++// Driftglass patch 0007. Wallpaper Engine ships projects that name no `type` at all (two of
++// its own stock scenes do), and shows them by what their `file` is. The words a project can
++// name: the three kinds this renderer tells apart, and the two it only refuses.
++std::string Trimmed(const std::string& text)
++{
++    const auto blank = [](unsigned char c) { return std::isspace(c) != 0; };
++    const auto first = std::find_if_not(text.begin(), text.end(), blank);
++    const auto last  = std::find_if_not(text.rbegin(), text.rend(), blank).base();
++    return first < last ? std::string(first, last) : std::string();
++}
++
++std::string LowerCase(std::string text)
++{
++    std::transform(text.begin(), text.end(), text.begin(),
++                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
++    return text;
++}
++
++bool IsKindWord(const std::string& word)
++{
++    for (const char* known : { "scene", "video", "web", "application", "preset" }) {
++        if (word == known) return true;
++    }
++    return false;
++}
++
++// The extension of the last path component of `file`, lower case, without its dot.
++std::string PayloadExtension(const std::string& file)
++{
++    std::string name = file;
++    std::replace(name.begin(), name.end(), '\\', '/');
++    const auto slash = name.find_last_of('/');
++    if (slash != std::string::npos) name.erase(0, slash + 1);
++    const auto dot = name.find_last_of('.');
++    if (dot == std::string::npos) return {};
++    return LowerCase(name.substr(dot + 1));
++}
++
++// A project without a usable type is a scene when its payload is a scene file or a package.
++bool PayloadIsScene(const std::string& file)
++{
++    const std::string extension = PayloadExtension(file);
++    return extension == "json" || extension == "pkg";
++}
++
++// A reference to another Workshop item: text that is not blank, or a whole number that is not
++// negative. A negative or fractional number, like every other value, names nothing and is
++// ignored, as `Packages/WEKit` reads the member (`Project.identifier`).
++bool NamesDependency(const nlohmann::json& root)
++{
++    const auto found = root.find("dependency");
++    if (found == root.end()) return false;
++    if (found->is_string()) return ! Trimmed(found->get<std::string>()).empty();
++    if (found->is_number_unsigned()) return true;
++    if (found->is_number_integer()) return found->get<std::int64_t>() >= 0;
++    if (! found->is_number_float()) return false;
++    const double number = found->get<double>();
++    return std::isfinite(number) && number >= 0.0 && number == std::floor(number) && number < 9.0e15;
++}
++
+ // A workshop id is written either as text or as a whole number; anything else
+ // (a fraction, an object, null) is treated as absent.
+ std::string WorkshopIdFrom(const nlohmann::json& value)
+@@ -95,16 +156,28 @@ bool ParseProjectManifest(const std::string& project_path,
+ 
+     ProjectManifest parsed;
+     if (root.is_object()) {
+-        if (const auto it = root.find("type"); it != root.end()) {
+-            if (! it->is_string()) return Fail(error, "project type must be a string");
+-            parsed.type = TypeFromWord(it->get<std::string>());
++        // Driftglass patch 0007: a `type` that is not text, is blank or is no kind word is no
++        // usable type (it used to fail the read when it was not text, and to refuse the
++        // project otherwise).
++        if (const auto it = root.find("type"); it != root.end() && it->is_string()) {
++            const std::string word = LowerCase(Trimmed(it->get<std::string>()));
++            if (IsKindWord(word)) {
++                parsed.declared_type = word;
++                parsed.type          = TypeFromWord(word);
++            }
+         }
+         if (const auto it = root.find("file"); it != root.end()) {
+             if (! it->is_string()) return Fail(error, "project file entry must be a string");
+             parsed.file = it->get<std::string>();
++            if (Trimmed(parsed.file).empty()) parsed.file.clear();
+         }
+         if (const auto it = root.find("workshopid"); it != root.end())
+             parsed.workshop_id = WorkshopIdFrom(*it);
++        // Without a usable type the kind follows from the payload: a preset when the project
++        // only refers to another item, a scene when `file` is a scene file or a package.
++        if (parsed.declared_type.empty() && ! NamesDependency(root) && PayloadIsScene(parsed.file)) {
++            parsed.type = WallpaperProjectType::Scene;
++        }
+     }
+ 
+     *manifest = std::move(parsed);
+diff --git a/Renderer/Engine/src/Project/ProjectManifest.hpp b/Renderer/Engine/src/Project/ProjectManifest.hpp
+index ad092d3..2b853be 100644
+--- a/Renderer/Engine/src/Project/ProjectManifest.hpp
++++ b/Renderer/Engine/src/Project/ProjectManifest.hpp
+@@ -17,6 +17,10 @@ struct ProjectManifest {
+     WallpaperProjectType type { WallpaperProjectType::Unknown };
+     std::string          file;
+     std::string          workshop_id;
++    // Driftglass patch 0007: the kind word the file itself gives (`application`, `preset`, ...),
++    // lower case, when it names one this reader knows; empty when the project names no usable
++    // type and `type` was decided by the extension of `file` or stayed unknown.
++    std::string          declared_type;
+ };
+ 
+ const char* ToString(WallpaperProjectType type);
+diff --git a/Renderer/Engine/src/Scene/SceneWallpaper.cpp b/Renderer/Engine/src/Scene/SceneWallpaper.cpp
+index 2202018..7289a24 100644
+--- a/Renderer/Engine/src/Scene/SceneWallpaper.cpp
++++ b/Renderer/Engine/src/Scene/SceneWallpaper.cpp
+@@ -2482,9 +2482,11 @@ void MainHandler::loadScene() {
+ }
+ 
+ bool MainHandler::loadNonSceneProject(const ProjectManifest& manifest) {
+-    LOG_ERROR("scene not loaded, the project is not a scene (%s)", ToString(manifest.type));
+-    DgReportLoad(std::string("the project is not a scene (") + ToString(manifest.type) + ")",
+-                 nullptr); // Driftglass patch 0003
++    // Driftglass patch 0007: the word the project names, when it names one.
++    const std::string kind = manifest.declared_type.empty() ? std::string("it names no type and its file is no scene file")
++                                                            : manifest.declared_type;
++    LOG_ERROR("scene not loaded, the project is not a scene (%s)", kind.c_str());
++    DgReportLoad("the project is not a scene (" + kind + ")", nullptr); // Driftglass patch 0003
+     return false;
+ }
+ 

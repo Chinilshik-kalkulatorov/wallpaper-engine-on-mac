@@ -1,0 +1,41 @@
+Driftglass patch 0017: a uniform value never runs past the uniform it is written to.
+
+A shader may declare a uniform narrower than the value the engine has for it. A stock scene's
+floor is drawn with `uniform mat3 g_ModelMatrix;` (declared, never used); the engine has a
+matrix of four columns for that name. Direct3D and OpenGL hand a narrower uniform the part
+of the value that fits. The renderer copied all sixteen floats into the uniform block, so the
+fourth column was written over whatever the shader declares next: here the first column of
+`g_ViewProjectionMatrix`. The floor, with its mirror image of the car, came out as a sliver
+through the scene, culled from most views; the load said that everything was built.
+
+With this patch the contiguous copy of a value that is no array stops at the size the
+shader's reflection gives for the member. The columns of a three-column matrix lie four
+floats apart in the block, as the engine's own do, so what fits is the upper left of the
+matrix; a vector keeps its first lanes. Arrays (bones, light tables, the audio spectrum) are
+written element by element as before.
+
+Not from upstream: efd8723 has the same copy. Licence: GPL-3.0-only.
+
+diff --git a/Renderer/Engine/src/Scene/MetalRender/MetalRender.mm b/Renderer/Engine/src/Scene/MetalRender/MetalRender.mm
+index 0d602f6..a3bdbb0 100644
+--- a/Renderer/Engine/src/Scene/MetalRender/MetalRender.mm
++++ b/Renderer/Engine/src/Scene/MetalRender/MetalRender.mm
+@@ -6162,8 +6162,17 @@ WallpaperScalingLayout scalingLayout(const Scene& scene, uint32_t width,
+                 return;
+             }
+         }
+-        const std::size_t copy = std::min<std::size_t>(bytes, block->size - member->offset);
+         if (member->offset >= block->size) return;
++        std::size_t copy = std::min<std::size_t>(bytes, block->size - member->offset);
++        // Driftglass patch 0017: a value never runs past the member it is written to. A
++        // shader may declare a uniform narrower than the value the engine has for it
++        // (`uniform mat3 g_ModelMatrix`, where the engine has four columns): Direct3D and
++        // OpenGL hand such a uniform the part that fits. The contiguous copy wrote all
++        // sixteen floats, and the fourth column landed in the uniform declared next (the
++        // first column of the view projection: the mesh was drawn as a sliver through the
++        // scene). The columns of a 3-column matrix are four floats apart, as the engine's
++        // are, so the part that fits is the upper left of the matrix.
++        if (member->array_count == 0 && member->size > 0) copy = std::min<std::size_t>(copy, member->size);
+         std::memcpy(destination + member->offset, data, copy);
+     };
+ 

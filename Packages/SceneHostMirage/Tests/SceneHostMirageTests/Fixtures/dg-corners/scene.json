@@ -1,0 +1,46 @@
+{
+	"camera": {
+		"center": "0 0 -1",
+		"eye": "0 0 0",
+		"up": "0 1 0"
+	},
+	"general": {
+		"orthogonalprojection": {
+			"width": 1280,
+			"height": 720
+		},
+		"clearcolor": "0.05 0.05 0.08"
+	},
+	"objects": [
+		{
+			"id": 10,
+			"name": "backdrop",
+			"image": "models/dg_backdrop.json",
+			"origin": "640 360 0",
+			"scale": "1 1 1",
+			"angles": "0 0 0",
+			"size": "1280 720"
+		},
+		{
+			"id": 20,
+			"name": "top-left red",
+			"image": "models/dg_tile.json",
+			"origin": "160 630 0",
+			"scale": "1 1 1",
+			"angles": "0 0 0",
+			"size": "200 100",
+			"color": "1 0 0"
+		},
+		{
+			"id": 21,
+			"name": "bottom-right blue",
+			"image": "models/dg_tile.json",
+			"origin": "1120 90 0",
+			"scale": "1 1 1",
+			"angles": "0 0 0",
+			"size": "200 100",
+			"color": "0 0 1"
+		}
+	],
+	"version": 1
+}

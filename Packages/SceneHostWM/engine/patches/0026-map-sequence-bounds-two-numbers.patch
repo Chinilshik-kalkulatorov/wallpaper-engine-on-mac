@@ -1,0 +1,80 @@
+Driftglass patch 0026: the bounds of a map sequence are two numbers.
+
+The particle initializers `mapsequencearoundcontrolpoint` and `mapsequencebetweencontrolpoints`
+read `bounds` as three numbers; Wallpaper Engine's editor writes two ("0 1"), the start and the
+end of the sequence on [0, 1]. Every such initializer logged "ReadVec3: "bounds" has the wrong
+number of elements" and fell back to 0 and 1.
+
+With this patch `bounds` is read as two numbers; three are still taken, by their first two.
+The sequence is the one it was for "0 1", and follows other bounds now.
+
+Not from upstream. Licence: GPL-3.0-only.
+
+diff --git a/Renderer/Engine/src/Scene/Parse/WPParticleParser.cpp b/Renderer/Engine/src/Scene/Parse/WPParticleParser.cpp
+index a914c09..07fa494 100644
+--- a/Renderer/Engine/src/Scene/Parse/WPParticleParser.cpp
++++ b/Renderer/Engine/src/Scene/Parse/WPParticleParser.cpp
+@@ -230,6 +230,27 @@ std::array<double, 2> ReadVec2(const Json& j, const char* key, const std::array<
+     return { value[0], value[1] };
+ }
+ 
++/// Driftglass patch 0026: a range of two numbers (`"bounds": "0 1"` of the map-sequence
++/// initializers, a start and an end of the sequence on [0, 1]). Wallpaper Engine's editor writes
++/// it as two numbers; a value of three (the shape this reader used to expect) is still taken,
++/// by its first two, so neither form is refused with an error line.
++std::array<double, 2> ReadRange(const Json& j, const char* key, const std::array<double, 2>& fallback) {
++    const auto found = j.find(key);
++    if (found == j.end()) return fallback;
++    std::size_t count = 0;
++    if (found->is_string()) {
++        std::istringstream words(found->get<std::string>());
++        for (std::string word; words >> word;) ++count;
++    } else if (found->is_array()) {
++        count = found->size();
++    }
++    if (count == 3) {
++        const Vec3d three = ReadVec3(j, key, { fallback[0], fallback[1], 0.0 });
++        return { three.x(), three.y() };
++    }
++    return ReadVec2(j, key, fallback);
++}
++
+ /// Control point numbers: 0..6 name themselves, anything else names the last.
+ std::size_t ClampPoint(int index) {
+     return (index >= 0 && index <= 6) ? static_cast<std::size_t>(index) : 7u;
+@@ -722,7 +743,7 @@ ParticleInitOp WPParticleParser::genParticleInitOp(const nlohmann::json&
+     }
+     if (name == "mapsequencearoundcontrolpoint") {
+         const double count = ReadKey<double>(wpj, "count", 32.0);
+-        const Vec3d  bounds = ReadVec3(wpj, "bounds", { 0, 1, 0 });
++        const auto   bounds = ReadRange(wpj, "bounds", { 0.0, 1.0 });
+         const bool   mirror = ReadKey<std::string>(wpj, "limitbehavior", "repeat") == "mirror";
+         const int    index  = ReadKey<int32_t>(wpj, "controlpoint", 0);
+         const Vec3d  axis_in = ReadVec3(wpj, "axis", { 0, 0, 1 });
+@@ -764,7 +785,7 @@ ParticleInitOp WPParticleParser::genParticleInitOp(const nlohmann::json&
+                 v = axis.cross(u);
+                 v = v.norm() > 0.0 ? Vec3d(v.normalized()) : Vec3d(0, 1, 0);
+             }
+-            const double angle = 2.0 * Pi * (bounds.x() + phase * (bounds.y() - bounds.x()));
++            const double angle = 2.0 * Pi * (bounds[0] + phase * (bounds[1] - bounds[0]));
+             const Vec3d  d1 = u * std::cos(angle) + v * std::sin(angle);
+             const Vec3d  d2 = u * -std::sin(angle) + v * std::cos(angle);
+             const Vec3d  rel    = PM::GetPos(p).cast<double>() - centre;
+@@ -779,7 +800,7 @@ ParticleInitOp WPParticleParser::genParticleInitOp(const nlohmann::json&
+     }
+     if (name == "mapsequencebetweencontrolpoints") {
+         const double count  = ReadKey<double>(wpj, "count", 32.0);
+-        const Vec3d  bounds = ReadVec3(wpj, "bounds", { 0, 1, 0 });
++        const auto   bounds = ReadRange(wpj, "bounds", { 0.0, 1.0 });
+         const bool   mirror = ReadKey<std::string>(wpj, "limitbehavior", "repeat") == "mirror";
+         const int    first  = ReadKey<int32_t>(wpj, "controlpointstart", 0);
+         const int    last   = ReadKey<int32_t>(wpj, "controlpointend", 1);
+@@ -816,7 +837,7 @@ ParticleInitOp WPParticleParser::genParticleInitOp(const nlohmann::json&
+             const Vec3d dir  = (b - a) / length;
+             const Vec3d pos  = PM::GetPos(p).cast<double>();
+             const Vec3d perp = pos - dir * pos.dot(dir);
+-            const double t   = bounds.x() + phase * (bounds.y() - bounds.x());
++            const double t   = bounds[0] + phase * (bounds[1] - bounds[0]);
+             const double g   = 1.0 - (2.0 * phase - 1.0) * (2.0 * phase - 1.0);
+             Vec3d place = a + dir * (t * length) + perp * ((flags & 1) ? g : 1.0);
+             if (flags & 8) place += arc_direction * (g * length * arc_amount);

@@ -1,0 +1,40 @@
+Driftglass patch 0012: a layer a script makes from a sprite sheet has the size of one frame.
+
+`thisScene.createLayer(engine.registerAsset('models/<name>.json'))` builds a layer from a
+model file. A model that gives no size of its own (`"autosize": true`) takes the size of the
+picture of its first texture. For a sprite sheet that picture is one frame; the engine took
+the sheet. A stock scene makes its coins this way: four frames of 16 x 16 on a sheet of
+256 x 64, so every coin was drawn sixteen times too wide and four times too high.
+
+With this patch the template of such a layer is sized by the first frame of the sheet's frame
+table. A texture that is no sprite sheet is sized as before.
+
+Not from upstream: efd8723 sizes the template by the sheet. Licence: GPL-3.0-only.
+
+diff --git a/Renderer/Engine/src/Scene/Parse/WPSceneParser.cpp b/Renderer/Engine/src/Scene/Parse/WPSceneParser.cpp
+index b547939..7f30a79 100644
+--- a/Renderer/Engine/src/Scene/Parse/WPSceneParser.cpp
++++ b/Renderer/Engine/src/Scene/Parse/WPSceneParser.cpp
+@@ -5791,8 +5791,20 @@ bool LoadLayerTemplate(const std::shared_ptr<Scene>& scene, fs::VFS* vfs,
+                 if (textures != passes->front().end() && textures->is_array() && ! textures->empty() &&
+                     textures->front().is_string()) {
+                     const auto& header = TextureHeaderOf(lazy, textures->front().get<std::string>());
+-                    const int32_t width  = header.mapWidth > 0 ? header.mapWidth : header.width;
+-                    const int32_t height = header.mapHeight > 0 ? header.mapHeight : header.height;
++                    int32_t width  = header.mapWidth > 0 ? header.mapWidth : header.width;
++                    int32_t height = header.mapHeight > 0 ? header.mapHeight : header.height;
++                    // Driftglass patch 0012: the picture of a sprite sheet is one of its frames,
++                    // not the sheet. A layer a script makes from such a model (a coin of four
++                    // 16 x 16 frames on a 256 x 64 sheet) was sized by the sheet and drawn sixteen
++                    // times too wide.
++                    if (header.isSprite && header.spriteAnim.numFrames() > 0) {
++                        const auto& frame = header.spriteAnim.FrameAt(0);
++                        if (std::isfinite(frame.width) && std::isfinite(frame.height) && frame.width >= 1.0f &&
++                            frame.height >= 1.0f) {
++                            width  = static_cast<int32_t>(std::trunc(frame.width));
++                            height = static_cast<int32_t>(std::trunc(frame.height));
++                        }
++                    }
+                     if (width > 0 && height > 0) entry["size"] = { width, height };
+                 }
+             }

@@ -1,0 +1,62 @@
+Driftglass patch 0019: the meshes of a model that blend are drawn after its other meshes.
+
+A model file lists its meshes in the order its author's tool wrote them, and the engine drew
+them in that order. A draw whose material blends (`"blending": "translucent"` or
+`"additive"`) tests the depth buffer and writes none (the engine's `ResolveSceneDepthState`,
+which follows Wallpaper Engine's device). So a pane that the file lists before the opaque
+meshes behind it was painted over by every one of them: the glass of a stock car, the second
+of six meshes and the only one that blends, was not on the picture at all (no window panes,
+no cover over the headlight), with a load that reported the model as complete. Wallpaper
+Engine shows the glass over the seats (the item's own preview).
+
+With this patch the meshes of a model object are drawn in two groups: first the ones that do
+not blend, then the ones that do, each group in the order of the file. Both views of a scene
+with a mirror floor follow it (the reflected pass walks the same way). Nothing else changes:
+a puppet's parts, a text's glyphs and every node that is not a model object keep the order of
+their submeshes, where the order is the picture; the order of the objects of a scene among
+each other is the scene file's, as before (and `transparentsorting`, where a scene asks for
+it).
+
+Found by the review of increment 5 with a model of two meshes: a near square that blends
+listed before a far opaque one gave the far colour alone. Not from upstream: efd8723 walks the
+submeshes in the same order. Licence: GPL-3.0-only.
+
+diff --git a/Renderer/Engine/src/Scene/RenderCommon/SceneToRenderGraph.cpp b/Renderer/Engine/src/Scene/RenderCommon/SceneToRenderGraph.cpp
+index 7717a1d..21af3ce 100644
+--- a/Renderer/Engine/src/Scene/RenderCommon/SceneToRenderGraph.cpp
++++ b/Renderer/Engine/src/Scene/RenderCommon/SceneToRenderGraph.cpp
+@@ -682,12 +682,28 @@ private:
+         }
+         const auto& submeshes = mesh->Submeshes();
+         if (submeshes.size() > 1) {
+-            for (std::size_t index = 0; index < submeshes.size(); ++index) {
+-                const uint32_t slot = submeshes[index].material_slot;
+-                if (mesh->MaterialForSlot(slot) == nullptr) continue;
+-                if (submeshes[index].clear_output && ! submeshes[index].output_override.empty())
+-                    clearTarget(resolve(submeshes[index].output_override));
+-                emitDraw(source, index, slot, submeshes[index].output_override);
++            // Driftglass patch 0019: the meshes of a model object that blend (translucent,
++            // additive) are drawn after its other meshes, each group in the order of the model
++            // file. A draw that blends tests the depth and writes none
++            // (`ResolveSceneDepthState`), so a pane of glass that the file lists before the
++            // seats behind it was painted over by them. Every other node (a puppet's parts, a
++            // text's glyphs, a channel painter) keeps the order of its submeshes: there the
++            // order is the picture.
++            const bool model = node->PlanarReflectionKind() == SceneNode::ReflectionKind::Model;
++            const auto blends = [&](std::size_t index) {
++                const SceneMaterial* material = mesh->MaterialForSlot(submeshes[index].material_slot);
++                return model && material != nullptr &&
++                       (material->blenmode == BlendMode::Translucent || material->blenmode == BlendMode::Additive);
++            };
++            for (const bool blended : { false, true }) {
++                for (std::size_t index = 0; index < submeshes.size(); ++index) {
++                    if (blends(index) != blended) continue;
++                    const uint32_t slot = submeshes[index].material_slot;
++                    if (mesh->MaterialForSlot(slot) == nullptr) continue;
++                    if (submeshes[index].clear_output && ! submeshes[index].output_override.empty())
++                        clearTarget(resolve(submeshes[index].output_override));
++                    emitDraw(source, index, slot, submeshes[index].output_override);
++                }
+             }
+         } else if (mesh->MaterialForSlot(0) != nullptr) {
+             emitDraw(source, 0, 0, {});

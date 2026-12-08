@@ -1,0 +1,10 @@
+{
+	"title": "Driftglass synthetic probe (not Wallpaper Engine content)",
+	"type": "scene",
+	"file": "scene.json",
+	"general": {
+		"properties": {
+			"tilecolor": { "order": 100, "text": "Tile colour", "type": "color", "value": "1 0.5 0" }
+		}
+	}
+}

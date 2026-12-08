@@ -1,0 +1,62 @@
+Driftglass patch 0015: an object that states no id is an object all the same.
+
+The scene files of Wallpaper Engine's first years are written by hand: an object is
+`{"model": "models/x.mdl"}` and nothing more, with no `id` and no `name`. The engine's plan
+of the object list skipped every image, model, particle and text entry without an id (an id
+is what it keys a layer by), so such a scene had no object at all: two stock scenes loaded
+as "nothing to draw".
+
+With this patch every such entry is given an id before the list is planned: above the
+highest id the file states, in the order of the list, the way the editor numbers the objects
+of an old file when it opens one. Entries that state an id are untouched; groups, sounds and
+lights are as before.
+
+Not from upstream: efd8723 skips the same entries. Licence: GPL-3.0-only.
+
+diff --git a/Renderer/Engine/src/Scene/Parse/WPSceneParser.cpp b/Renderer/Engine/src/Scene/Parse/WPSceneParser.cpp
+index ddeb21c..a7d47a0 100644
+--- a/Renderer/Engine/src/Scene/Parse/WPSceneParser.cpp
++++ b/Renderer/Engine/src/Scene/Parse/WPSceneParser.cpp
+@@ -3278,6 +3278,34 @@ int32_t EntryId(const nlohmann::json& entry) {
+     return id;
+ }
+ 
++/// Driftglass patch 0015: an image, model, particle or text object that states no `id` is an
++/// object all the same. The scene files of Wallpaper Engine's first years are written by hand
++/// (`{"model": "models/x.mdl"}` and nothing else); the editor numbers such objects when it
++/// opens the file. Everything further on keys an object by its id, so each gets one here,
++/// above every id the file states, in the order of the list.
++void GiveMissingObjectIds(nlohmann::json& objects) {
++    if (! objects.is_array()) return;
++    int32_t highest = 0;
++    bool    missing = false;
++    const auto drawable = [](const nlohmann::json& entry) {
++        const EntryKind kind = ClassifyEntry(entry);
++        return kind == EntryKind::Image || kind == EntryKind::Model || kind == EntryKind::Particle ||
++               kind == EntryKind::Text;
++    };
++    for (const auto& entry : objects) {
++        if (! entry.is_object()) continue;
++        const int32_t id = EntryId(entry);
++        highest = std::max(highest, id);
++        if (id == 0 && drawable(entry)) missing = true;
++    }
++    if (! missing) return;
++    for (auto& entry : objects) {
++        if (! entry.is_object() || EntryId(entry) != 0 || ! drawable(entry)) continue;
++        if (highest == std::numeric_limits<int32_t>::max()) return;
++        entry["id"] = ++highest;
++    }
++}
++
+ /// The object list with the files of each image object read into it: under
+ /// `__external`, the model the object names and the material that model names. The
+ /// layers those files sample are sources like the ones the object names itself (P2 R60),
+@@ -8453,6 +8481,7 @@ std::shared_ptr<Scene> ParseSceneDocument(const SceneParseRequest& request, cons
+         return nullptr;
+     }
+     auto& objects = *objects_found;
++    GiveMissingObjectIds(objects); // Driftglass patch 0015
+     ParseSession session;
+     // The leftover constants of every material of this scene, said in one line when the
+     // parse ends, however it ends.

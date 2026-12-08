@@ -1,0 +1,71 @@
+Driftglass patch 0011: `ddy` as Direct3D has it.
+
+Wallpaper Engine's shaders are written against Direct3D, where `ddy(v)` is the change of `v`
+one pixel further down the picture. The shader translator wrote `ddy(v)` as `dFdy(-(v))`,
+which is what keeps that orientation on an OpenGL target (window origin at the bottom). The
+text is compiled for Metal, whose `dfdy` runs down the picture like Direct3D's, so the
+negation turned the derivative round: measured with a layer whose texture coordinate grows
+downwards, `ddy` of it was negative, in a layer's own pass and in an effect pass alike. A
+normal that a shader builds from `cross(ddy(position), ddx(position))` pointed into the
+surface, and the faces of a stock scene's terrain were lit from behind.
+
+With this patch `ddy` is `dFdy` as it stands. The translator's identity gains `-dg1`, so a
+translated program that an earlier build stored in a cache directory is not used again.
+
+Not from upstream: efd8723 still negates. Licence: GPL-3.0-only.
+
+diff --git a/Renderer/Shader/src/dialect/convert/call.rs b/Renderer/Shader/src/dialect/convert/call.rs
+index 384e04e..86046ac 100644
+--- a/Renderer/Shader/src/dialect/convert/call.rs
++++ b/Renderer/Shader/src/dialect/convert/call.rs
+@@ -334,12 +334,16 @@ impl Converter {
+             ("lerp", 3) => return self.shaped("mix", Class::Mix, targs, span),
+             ("atan2", 2) => return self.shaped("atan", Class::Pair, targs, span),
+             ("ddx", 1) => return self.shaped("dFdx", Class::Unary, targs, span),
++            // Driftglass patch 0011. `ddy` is Direct3D's: the change of a value one pixel further
++            // down the picture. The text made here is compiled for Metal, whose `dfdy` runs down
++            // the picture as well, so `ddy` is `dFdy` as it stands. It used to be written as the
++            // derivative of the negated value, which is how an OpenGL target (window origin at
++            // the bottom) keeps the author's orientation and turns it round on Metal: a normal a
++            // shader builds from `cross(ddy(position), ddx(position))` pointed into the surface.
+             ("ddy", 1) => {
+-                // `ddy` keeps the author's orientation: the derivative of the negated value.
+                 let x = targs.pop().unwrap();
+                 let ty = self.float_shape_ty(&x.ty);
+-                let neg = Expr::new(ExprKind::Unary(Operator::Sub, Box::new(x.e.paren())), span.clone());
+-                return T::new(Expr::call("dFdy", vec![neg], span), ty);
++                return T::new(Expr::call("dFdy", vec![x.e], span), ty);
+             }
+             ("log10", 1) => {
+                 let x = targs.pop().unwrap();
+diff --git a/Renderer/Shader/src/dialect/tests/vocabulary.rs b/Renderer/Shader/src/dialect/tests/vocabulary.rs
+index 2e0e0a3..3990906 100644
+--- a/Renderer/Shader/src/dialect/tests/vocabulary.rs
++++ b/Renderer/Shader/src/dialect/tests/vocabulary.rs
+@@ -217,7 +217,7 @@ fn frac_lerp_and_atan2_map_to_their_glsl_names_and_argument_order() {
+ fn ddx_and_ddy_are_screen_derivatives() {
+     let t = text("", "float a = ddx(i1); float b = ddy(i1); o = CAST4(a * a + b * b);");
+     assert!(t.contains("dFdx(i1)"), "{t}");
+-    assert!(t.contains("dFdy(-(i1))"), "{t}");
++    assert!(t.contains("dFdy(i1)"), "{t}"); // Driftglass patch 0011: not negated on Metal
+     compile_glsl(StageKind::Fragment, &t).unwrap();
+ }
+ 
+diff --git a/Renderer/Shader/src/identity.rs b/Renderer/Shader/src/identity.rs
+index 82a3aa9..c435a7b 100644
+--- a/Renderer/Shader/src/identity.rs
++++ b/Renderer/Shader/src/identity.rs
+@@ -35,8 +35,12 @@ pub const MSL_LANGUAGE_VERSION: &str = "2.0";
+ 
+ /// The set of compile options in force: the source is left untransformed
+ /// (all three conventions of R26 are false).
++///
++/// Driftglass patch 0011: `-dg1` marks the translation as ours (the sign of `ddy`), so that a
++/// program stored by the unpatched translator, or by a later upstream revision that happens to
++/// carry the same number, is never taken for one of this build.
+ #[cfg(not(feature = "observer-uniform-layout"))]
+-pub const COMPILE_OPTIONS: &str = "untransformed";
++pub const COMPILE_OPTIONS: &str = "untransformed-dg1";
+ /// Diagnostic reflection must never hit an ordinary cached response without typed metadata.
+ #[cfg(feature = "observer-uniform-layout")]
+ pub const COMPILE_OPTIONS: &str = "untransformed-observer-uniform-layout-v1";

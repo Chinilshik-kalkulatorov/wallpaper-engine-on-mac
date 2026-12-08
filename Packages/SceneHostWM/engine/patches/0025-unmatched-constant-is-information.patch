@@ -1,0 +1,35 @@
+Driftglass patch 0025: a material constant that names no uniform is not an error.
+
+A scene parse collects the material constants whose key names no uniform of their shader and
+says them once, as information ("ignored as authored leftovers"). A material loaded outside a
+parse said each as an error, "ShaderValue: <key> not found in glsl": the material of a layer
+a script makes with `createLayer` is one. A Workshop audio-bars asset hides its shader's
+uniforms behind blank material names, so two scroll constants its material sets name nothing,
+as Wallpaper Engine's editor wrote them.
+
+With this patch such a constant is said in the tally's words and at its level, information,
+wherever the material is loaded. Nothing else changes: the constant was ignored before too.
+
+Not from upstream. Licence: GPL-3.0-only.
+
+diff --git a/Renderer/Engine/src/Scene/Parse/WPSceneParser.cpp b/Renderer/Engine/src/Scene/Parse/WPSceneParser.cpp
+index d143871..9eba5f6 100644
+--- a/Renderer/Engine/src/Scene/Parse/WPSceneParser.cpp
++++ b/Renderer/Engine/src/Scene/Parse/WPSceneParser.cpp
+@@ -1349,8 +1349,15 @@ void LoadStaticMaterialConstants(SceneMaterial& material, const wpscene::WPMater
+     const auto resolved = ResolveConstantUniforms(wpmat, info, report_unmatched ? &unmatched : nullptr);
+     // A scene parse gathers these and says them once (`UnmatchedConstantTally`); one
+     // loaded on its own is reported here.
++    // Driftglass patch 0025: in the same words and at the same level as the tally. Wallpaper
++    // Engine ignores a constant whose key names no uniform of the shader (a material that
++    // outlived a renamed uniform; a shader whose authors hid its uniforms behind blank material
++    // names), and so does this engine: it is not an error. The material of a layer a script
++    // makes with `createLayer` is loaded after the scene parse, without a tally.
+     for (const auto& key : unmatched) {
+-        if (! UnmatchedConstantTally::Note(key)) LOG_ERROR("ShaderValue: %s not found in glsl", key.c_str());
++        if (! UnmatchedConstantTally::Note(key))
++            LOG_INFO("material constant that names no uniform of its shader, ignored as an authored leftover: %s",
++                     key.c_str());
+     }
+     for (const auto& entry : resolved) {
+         if (entry.constant->value.empty()) continue;

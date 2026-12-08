@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Driftglass click probe</title>
+<style>
+  /* Plain colours and sizes in CSS pixels, so that a picture of the page can be checked:
+     background (40, 40, 48); the panel dark red (128, 0, 0) and, after a click on it, yellow
+     (255, 255, 0); a press leaves a blue (0, 0, 255) square of 120x120 centred where the button
+     went down; a release a white (255, 255, 255) bar of 120x12 centred 80 below where it came up;
+     a click a green (0, 200, 0) square of 60x60 centred where it was, above the blue one. */
+  html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: rgb(40, 40, 48); }
+  #panel { position: absolute; left: 10%; top: 10%; width: 30%; height: 20%; background: rgb(128, 0, 0); }
+  #panel.on { background: rgb(255, 255, 0); }
+  .mark { position: absolute; pointer-events: none; }
+  .down { width: 120px; height: 120px; background: rgb(0, 0, 255); z-index: 1; }
+  .up { width: 120px; height: 12px; background: rgb(255, 255, 255); z-index: 2; }
+  .click { width: 60px; height: 60px; background: rgb(0, 200, 0); z-index: 3; }
+  #counts { position: absolute; right: 16px; bottom: 16px; color: rgb(200, 200, 200); font: 14px monospace; }
+</style>
+</head>
+<body>
+<div id="panel"></div>
+<div id="counts">no click yet</div>
+<script>
+'use strict';
+// What the page saw, for the tests (read in the page) and for people (the marks and the text).
+var seen = { downs: 0, ups: 0, clicks: 0, panelClicks: 0, moves: 0, events: [] };
+window.driftglassTest = seen;
+
+function mark(kind, x, y, width, height, below) {
+  var node = document.createElement('div');
+  node.className = 'mark ' + kind;
+  node.style.left = (x - width / 2) + 'px';
+  node.style.top = (y - height / 2 + (below || 0)) + 'px';
+  document.body.appendChild(node);
+  // Never more than the last 60 marks.
+  var marks = document.getElementsByClassName('mark');
+  while (marks.length > 60) { marks[0].remove(); }
+}
+
+function note(event) {
+  seen.events.push({ type: event.type, x: event.clientX, y: event.clientY, button: event.button, buttons: event.buttons,
+    trusted: event.isTrusted, target: event.target && event.target.id ? event.target.id : (event.target && event.target.tagName) || '' });
+  if (seen.events.length > 200) { seen.events.shift(); }
+  document.getElementById('counts').textContent =
+    seen.downs + ' down, ' + seen.ups + ' up, ' + seen.clicks + ' click(s), ' + seen.panelClicks + ' on the panel; last ' +
+    event.type + ' at ' + Math.round(event.clientX) + ', ' + Math.round(event.clientY);
+}
+
+document.addEventListener('mousedown', function (event) {
+  seen.downs += 1;
+  mark('down', event.clientX, event.clientY, 120, 120);
+  note(event);
+});
+document.addEventListener('mouseup', function (event) {
+  seen.ups += 1;
+  mark('up', event.clientX, event.clientY, 120, 12, 80);
+  note(event);
+});
+document.addEventListener('click', function (event) {
+  seen.clicks += 1;
+  mark('click', event.clientX, event.clientY, 60, 60);
+  note(event);
+});
+document.addEventListener('mousemove', function () { seen.moves += 1; });
+// On the element itself: only a click that is dispatched at the panel (or inside it) arrives here.
+document.getElementById('panel').addEventListener('click', function () {
+  seen.panelClicks += 1;
+  this.classList.toggle('on');
+});
+</script>
+</body>
+</html>
