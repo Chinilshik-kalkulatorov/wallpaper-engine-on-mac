@@ -32,6 +32,8 @@ exhaust memory. Some end-to-end tests of `Packages/WallpaperAgent` capture hidde
 ScreenCaptureKit; they fail with "no display" while the display sleeps or the screen is locked.
 A few window-model tests use short debounce delays (0.2 s) and can fail under very heavy CPU load;
 rerun them on an idle machine before reporting.
+Clone into a path without symbolic links (not under `/tmp`, which is a link to `/private/tmp`):
+one agent end-to-end test compares a host path literally and fails there.
 
 ## Pull requests
 
