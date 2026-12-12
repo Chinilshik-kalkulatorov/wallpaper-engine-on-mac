@@ -61,6 +61,11 @@ extension AppModel {
         return nil
     }
 
+    /// 1.1.1 touch-up: «Включить «X» на мониторе» of the place pop-up: on the display the strip is for.
+    public func playPlaylistOnTarget(_ name: String) {
+        perform(.assignPlaylist(name, display: stripTarget?.display))
+    }
+
     /// The names of the playlists that hold every one of these wallpapers.
     public func playlistsHoldingAll(_ keys: [String]) -> Set<String> {
         guard !keys.isEmpty else { return [] }
@@ -78,13 +83,22 @@ extension AppModel {
     func executePlaylist(_ action: Action) async {
         switch action {
         case .createPlaylist(let name, let keys):
-            await changePlaylists(success: { Text.playlistCreated(name, added: $0) }) { try $0.createPlaylist(name, keys: keys) }
+            // Review fix (1.1.1 touch-up): a ticked wallpaper removed meanwhile is left out, the
+            // others still go in.
+            await changePlaylists(success: { Text.playlistCreated(name, added: $0) }) { service in
+                try service.createPlaylist(name, keys: keys.filter { (try? service.entry(key: $0)) != nil })
+            }
         case .createPlaylistFromCollection(let name, let collection):
             await changePlaylists(success: { Text.playlistCreated(name, added: $0) }) { try $0.createPlaylist(name, fromCollection: collection) }
         case .renamePlaylist(let old, let new):
             await changePlaylists(success: { _ in Text.playlistRenamed(old, new) }) {
                 try $0.renamePlaylist(old, to: new)
                 return 0
+            } beforeReload: { [weak self] in
+                // The place follows its playlist (1.1.1 touch-up), once the rename was made
+                // (review fix: a refused name keeps the place shown).
+                guard let self, let current = self.filter.place.playlistName, PlaylistInfo.nameKey(current) == PlaylistInfo.nameKey(old) else { return }
+                self.filter.place = .playlist(new.trimmingCharacters(in: .whitespacesAndNewlines))
             } afterwards: { [weak self] in
                 // The displays that play it still report the old name: they get it under the new one.
                 let clean = new.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -98,7 +112,9 @@ extension AppModel {
                 return 0
             }
         case .addToPlaylist(let name, let keys):
-            await changePlaylists(success: { Text.playlistAdded(name, added: $0, asked: keys.count) }) { try $0.addToPlaylist(name, keys: keys) }
+            await changePlaylists(success: { Text.playlistAdded(name, added: $0, asked: keys.count) }) { service in
+                try service.addToPlaylist(name, keys: keys.filter { (try? service.entry(key: $0)) != nil })
+            }
         case .removeFromPlaylist(let name, let keys):
             await changePlaylists(success: { Text.playlistRemoved(name, removed: $0) }) { try $0.removeFromPlaylist(name, keys: keys) }
         case .movePlaylistItem(let name, let key, let index):
@@ -127,8 +143,11 @@ extension AppModel {
     }
 
     private func changePlaylists(success: @escaping (Int) -> String, _ work: @escaping @Sendable (LibraryService) throws -> Int,
-                                 afterwards: (() -> Void)? = nil) async {
+                                 beforeReload: (() -> Void)? = nil, afterwards: (() -> Void)? = nil) async {
         let result = await library.run(work)
+        // What follows the change only when it was made, before the library is read again (the
+        // place of a renamed playlist, 1.1.1 touch-up).
+        if case .success = result { beforeReload?() }
         await reloadLibrary(report: false)
         // After the library was read again, not before: the regular look hands over what is due
         // every two seconds, and a rename recorded before `playlists` knows the new name was

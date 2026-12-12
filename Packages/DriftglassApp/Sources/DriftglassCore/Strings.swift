@@ -33,7 +33,26 @@ public enum Text {
     public static let confirmCancel = "Отмена"
     public static let applyTargetLabel = "Применить на:"
     public static let allDisplays = "Все дисплеи"
-    public static let searchPlaceholder = "Название, описание, тег"
+    /// 1.1.1 touch-up: just «Поиск», as Wallpaper Engine (what it looks in is the tip).
+    public static let searchPlaceholder = "Поиск"
+    // 1.1.1 touch-up (the owner's word, 11 Dec): playlists are places; ticked wallpapers go into them.
+    public static let placeMain = "Главная"
+    public static let placeAll = "Все обои"
+    public static func placePlaylist(_ name: String, _ count: Int) -> String { "\(name) (\(count))" }
+    public static let placeTip = "Главная — обои, которых нет ни в одном плейлисте; «Все обои» — вся библиотека; плейлист — его обои"
+    public static let placeNewPlaylist = "Новый плейлист…"
+    public static func placePlay(_ name: String) -> String { "Включить «\(name)» на мониторе" }
+    public static func placeRename(_ name: String) -> String { "Переименовать «\(name)»…" }
+    public static func placeDelete(_ name: String) -> String { "Удалить плейлист «\(name)»…" }
+    public static func ticksCount(_ count: Int) -> String { "Отмечено: \(count)" }
+    public static let ticksToPlaylist = "В плейлист"
+    public static let ticksNewPlaylist = "Новый плейлист…"
+    public static func ticksIntoPlaylist(_ name: String) -> String { "«\(name)»" }
+    public static let ticksIntoMonitor = "Плейлист монитора"
+    public static func ticksRemoveFrom(_ name: String) -> String { "Убрать из «\(name)»" }
+    public static let ticksClear = "Снять отметки"
+    /// Review fix: Steam's «ЗАПУСТИТЬ» reached the open window while the wallpapers were stopped.
+    public static let logSteamLaunchStartsWallpapers = "«ЗАПУСТИТЬ» в Steam при открытом окне: обои были остановлены и запускаются"
     public static let searchTip = "Поиск по названию, описанию и тегам: каждое слово должно встретиться, можно набирать начало слова."
     public static let addPanelMessage = "Выберите папку обоев (с файлом project.json), папку с несколькими обоями или видеофайл. Всё выбранное будет скопировано в библиотеку \(appName); исходные файлы не изменятся."
     public static let addPanelPrompt = "Добавить в библиотеку"
@@ -232,7 +251,7 @@ public enum Text {
     public static func andMore(_ count: Int) -> String { "и ещё \(count)" }
 
     public static let libraryLoading = "Читаю библиотеку…"
-    public static let libraryEmpty = "Библиотека пуста.\nОткройте вкладку «Мастерская» и подпишитесь на обои: Steam загрузит их сам, и они появятся здесь.\nПрежний путь через консоль Steam: «Файл» → «Получение обоев…». Свои обои и видеофайлы добавляются кнопкой «Добавить…» или перетаскиванием в это окно."
+    public static let libraryEmpty = "Библиотека пуста.\nОткройте вкладку «Мастерская» и подпишитесь на обои: Steam загрузит их сам, и они появятся здесь.\nПрежний путь через консоль Steam: «Файл» → «Получение обоев…». Свои обои и видеофайлы добавляются через «Файл» → «Добавить…» или перетаскиванием в это окно."
     public static let filterFoundNothing = "Под эти условия поиска и фильтров не подходят никакие обои."
     public static func itemCount(shown: Int, present: Int, missing: Int) -> String {
         var text = "обоев в библиотеке: \(present)"
@@ -288,7 +307,7 @@ public enum Text {
     public static let itemGone = "Этих обоев больше нет в библиотеке. Нажмите «Обновить»."
     public static func itemNotDownloaded(_ title: String, command: String?) -> String {
         var text = "«\(title)» ещё не загружены: показывать нечего."
-        if let command { text += " Команда для консоли Steam: \(command) (кнопка «Скопировать команду»)." }
+        if let command { text += " Команда для консоли Steam: \(command) («Скопировать команду» в меню плитки или в «≡» справа)." }
         return text
     }
     public static func historyNotWritten(_ reason: String) -> String { "В историю не записано: \(reason)" }
@@ -641,7 +660,7 @@ public enum Text {
         }
     }
     public static let stepItemsTitle = "Шаг 3. Обои"
-    public static let stepItemsText = "На каждые обои одна строка workshop_download_item 431960 <номер>. Набирать их не нужно: на вкладке «Установлено» выберите плитки «не загружено» и нажмите «Скопировать команду», или скопируйте ниже следующие по плану. Загруженное \(appName) заберёт сам."
+    public static let stepItemsText = "На каждые обои одна строка workshop_download_item 431960 <номер>. Набирать их не нужно: на вкладке «Установлено» выберите плитки «не загружено» и в меню плитки (правый щелчок) выберите «Скопировать команду», или скопируйте ниже следующие по плану. Загруженное \(appName) заберёт сам."
     public static let stepLiveTitle = "Что видно в папках Steam"
     public static let wantedTitle = "Списки желаемого: подписки, избранное, коллекции"
     public static let wantedIntro = "Список говорит приложению, какие обои у вас есть в Steam, но ещё не загружены сюда. Они появятся в сетке плитками «не загружено» с картинками и названиями из Мастерской."
@@ -1927,6 +1946,27 @@ extension Text {
     public static let buttonAuthorWorks = "Другие работы автора"
     public static let workshopPresetsHeading = "Пресеты Мастерской"
     public static let buttonWorkshopPresets = "Найти пресеты в Мастерской"
+    // 1.1.1 touch-up: the details of «Установлено» in the look of Wallpaper Engine.
+    public static let subscribedButton = "Вы подписаны"
+    public static let detailsMoreTip = "Ещё: ссылка, автор, Finder, коллекции, плейлист, удаление"
+    public static let authorWorksTip = "Другие работы автора в Мастерской"
+    public static let authorUnknownShort = "Автор неизвестен"
+    public static func authorSteamProfile(_ id: String) -> String { "Профиль Steam \(id)" }
+    public static func starsTip(_ stars: Int?, count: Int64?) -> String {
+        guard let stars else { return "Оценок в Мастерской пока мало (или они ещё не прочитаны)" }
+        return "Оценка в Мастерской: \(stars) из 5" + (count.map { " (\($0) оценок)" } ?? "")
+    }
+    public static let heartOnTip = "В избранном. Нажмите, чтобы убрать"
+    public static let heartOffTip = "Добавить в избранное"
+    public static let presetsBlockHeading = "Пресеты"
+    public static let workshopPresetsBrowse = "Обзор"
+    public static let presetsMoreTip = "Применить ко всем обоям, поделиться JSON’ом, сбросить"
+    public static let presetsHelpTip = "Что такое пресеты"
+    public static let presetsHelp = "Пресет — сохранённый набор настроек этих обоев (свойства, громкость, скорость и другое).\n\n"
+        + "«Обзор» ищет пресеты других людей к этим обоям в Мастерской Steam (вкладка «Мастерская»).\n"
+        + "«Загрузить» и «Сохранить» — ваши пресеты на этом Mac: из списка, из файла или из буфера обмена.\n"
+        + "«▾» — применить настройки ко всем обоям, поделиться ими JSON’ом или сбросить их.\n\n"
+        + "Публиковать пресеты в Мастерскую отсюда нельзя: для этого нужен вход в Steam."
     public static let workshopPresetsTip = "Поиск пресетов этих обоев в Мастерской (вкладка «Мастерская»). Публиковать пресеты нельзя: для этого нужен вход в Steam."
     public static let notAWorkshopFile = "Это не обои из Мастерской."
     public static func workshopLinkCopied(_ link: String) -> String { "Ссылка скопирована: \(link)" }
@@ -2992,6 +3032,11 @@ extension Text {
     public static func logShowPlace(_ place: String) -> String { "просьба показать: \(place)" }
     public static let logQuitWindow = "просьба закрыть окно (--quit-window): окно закрывается, обои продолжают играть"
     public static let logQuitWindowNobody = "--quit-window: окно не открыто, закрывать нечего"
+    // 1.1.1 touch-up: Steam's «ЗАКРЫТЬ» stops the wallpapers too.
+    public static let logSteamClose = "«ЗАКРЫТЬ» в Steam (--steam-close): окно закрывается, обои останавливаются"
+    public static let logSteamCloseDuringRestart = "«ЗАКРЫТЬ» в Steam пришло во время перезапуска Steam самой программой: обои продолжают играть"
+    public static let logSteamCloseNoWindow = "«ЗАКРЫТЬ» в Steam (--steam-close), окна нет: обои останавливаются"
+    public static func logSteamCloseStopFailed(_ why: String) -> String { "«ЗАКРЫТЬ» в Steam: обои остановить не удалось (\(DisplayText.clean(why, limit: 200)))" }
     public static func logUnknownPlace(_ place: String) -> String { "--show \(place): такого места нет, окно открыто как обычно" }
 
     // «Настройки».
@@ -3128,14 +3173,22 @@ extension Text {
     // The tab «Мастерская».
     public static let workshopSearchPlaceholder = "Поиск в Мастерской"
     public static let workshopExactPhrase = "Точная фраза"
-    public static func workshopFiltersButton(filtered: Bool) -> String { filtered ? "Фильтры (Отфильтровано)" : "Фильтры" }
+    /// 1.1.1 touch-up: no counts on the button (the owner's word); a filter in force tints it and
+    /// is said in its tip.
+    public static func workshopFiltersButton(filtered: Bool) -> String { "Фильтры" }
+    public static func filtersButtonTip(filtering: Bool) -> String { filtering ? "Фильтры: часть обоев скрыта" : "Фильтры" }
     public static let workshopResetFilters = "Сбросить фильтры"
     public static let filterShowOnly = "Показать только"
     public static let filterType = "Тип"
     public static let filterCategory = "Обои / Пресет"
     public static let filterRating = "Возрастной рейтинг"
-    public static let filterResolution = "Разрешение"
-    public static let filterTags = "Метки"
+    // 1.1.1 touch-up: the words of Wallpaper Engine's Russian filter panel.
+    public static let filterResolution = "Разрешение экрана"
+    public static let filterTags = "Жанр"
+    /// «Реагирующие на звук» of «Показать только» (the tag itself is «Реагирует на звук»).
+    public static let filterAudioResponsive = "Реагирующие на звук"
+    public static let filterSectionOpenTip = "Свернуть"
+    public static let filterSectionClosedTip = "Развернуть"
     public static let workshopFilterAll = "Все"
     public static let workshopFilterNone = "Ничего"
     public static let resolutionWide = "Широкий экран"
@@ -3148,7 +3201,7 @@ extension Text {
     /// no word for is shown as it is.
     public static func workshopTag(_ tag: String) -> String {
         switch tag {
-        case "Approved": return "Одобренные"
+        case "Approved": return "Рекомендованные"
         case "Audio responsive": return "Реагирует на звук"
         case "Customizable": return "Настраиваемые"
         case "Scene": return "Сцена"
@@ -3215,6 +3268,8 @@ extension Text {
     public static func workshopCount(_ count: Int, page: Int, pages: Int) -> String { "Найдено: \(count) · страница \(page) из \(pages)" }
     public static let pagerGap = "…"
     public static let pagerPrompt = "Номер страницы"
+    public static let pagerPrevious = "Предыдущая страница"
+    public static let pagerNext = "Следующая страница"
     public static func pagerBad(_ typed: String) -> String { "«\(DisplayText.clean(typed, limit: 20))» — не номер страницы." }
     public static let workshopNothingSelected = "Не выбрано ни одной плитки Мастерской."
     public static let workshopDetailsLoading = "Загружаю страницу обоев…"
@@ -3259,7 +3314,8 @@ extension Text {
     }
     public static let buttonComment = "Комментировать"
     public static let buttonRateInSteam = "Оценить в Steam…"
-    public static func buttonHeart(_ on: Bool) -> String { on ? "♥ В избранном" : "♡ В избранное" }
+    /// 1.1.0: the heart is a symbol (heart / heart.fill), not a character of the label.
+    public static func buttonHeart(_ on: Bool) -> String { heartLabel(on) }
     public static let heartTip = "Избранное этой программы: хранится в её библиотеке, в Steam ничего не меняется."
     public static let steamOnlyTip = "Комментарии и оценки ставятся на странице обоев в клиенте Steam."
     public static let steamItemPageOpened = "Клиент Steam показывает страницу обоев."
@@ -3311,8 +3367,9 @@ extension Text {
         case keptOnDisplay(goesWithSteam: Bool)
     }
 
-    public static func unsubscribed(_ title: String, copy: UnsubscribedCopy, playlists: Int, displays: Int, opened: Bool) -> String {
-        var text = opened ? "Клиент Steam показывает страницу «\(title)»: нажмите там «Отписаться»."
+    public static func unsubscribed(_ title: String, copy: UnsubscribedCopy, playlists: Int, displays: Int, opened: Bool, oneClick: Bool = false) -> String {
+        var text = oneClick ? "Подписка на «\(title)» отменена в Steam."
+            : opened ? "Клиент Steam показывает страницу «\(title)»: нажмите там «Отписаться»."
             : "«\(title)» отмечены как отписываемые, но страницу в Steam открыть не удалось: откройте её в Steam сами и нажмите «Отписаться»."
         switch copy {
         case .none: break
@@ -3382,8 +3439,11 @@ extension Text {
     public static func installedPageLine(shown: Int, filtered: Int, page: Int, pages: Int) -> String {
         pages > 1 ? "Показано: \(shown) из \(filtered) · страница \(page) из \(pages)" : "Показано: \(shown)"
     }
-    public static let tileInPlaylistTip = "В плейлисте выбранного монитора. Щелчок добавляет обои в плейлист или убирает их из него."
-    public static let markApproved = "Одобренные"
+    public static let tileInPlaylistTip = "Отметить: отмеченные обои кладутся в плейлист кнопкой «В плейлист»"
+    public static let markApproved = "Рекомендованные"
+    /// 1.1.1 touch-up: the red mark of a wallpaper its author removed from the Workshop.
+    public static let markGone = "Автор удалил эти обои из Мастерской: они остались только здесь, на этом Mac"
+    public static let detailsGone = "Удалено автором из Мастерской — копия только на этом Mac"
     public static let markPortrait = "Портретная ориентация"
     public static let markFavourite = "Избранное"
     public static let addToPlaylistMenu = "Добавить в плейлист"
@@ -3409,7 +3469,7 @@ extension Text {
     public static let stripSaveNote = "Если плейлист с тем же именем уже существует, он будет перезаписан."
     public static let stripSaveNeedsTwo = "Сохранить можно плейлист из двух и более обоев."
     public static let stripTooMany = "Слишком много обоев в плейлисте для отображения."
-    public static let stripEmptyHint = "Отметьте обои в сетке или нажмите «Добавить обои», чтобы собрать плейлист этого монитора."
+    public static let stripEmptyHint = "Отметьте обои квадратиком и выберите «В плейлист» → «Плейлист монитора» или нажмите «Добавить обои», чтобы собрать плейлист этого монитора."
     public static let stripNotPlaying = "Сейчас на мониторе обои вне плейлиста; плейлист продолжится после щелчка по его миниатюре или любого изменения."
     public static let stripNeedsPlaylistModes = "Эта версия программы обоев не знает режимов «При входе в систему», «Время суток», «День недели» и переключателей плейлиста: выберите «По таймеру» или «Никогда»."
     public static let stripNeedsDisplay = "Плейлист принадлежит монитору, а ни один монитор сейчас не известен: запустите обои."
@@ -3574,6 +3634,7 @@ extension Text {
         case (_, "run"), (_, "keep"): return "Продолжать работу"
         case (_, "mute"): return "Заглушить"
         case (_, "pause"): return "Пауза"
+        case (_, "pause-picture"): return "Пауза изображения (звук продолжается)"
         case (_, "stop"): return "Остановить (освободить память)"
         case (.msaa, "none"): return "Нет"
         case (.msaa, _): return "MSAA " + value
@@ -4030,7 +4091,8 @@ extension Text {
 
     // MARK: «Установлено ▾ → Настроить заставку»
 
-    public static let installedMenuWallpapers = "Обои"
+    /// 1.1.0: Wallpaper Engine's own wording of the tab's menu.
+    public static let installedMenuWallpapers = "Настроить обои"
     public static let installedMenuScreensaver = "Настроить заставку"
     public static let screensaverModeMatches = "Совпадает с обоями"
     public static let screensaverModeSeparate = "Настраивается отдельно"
@@ -4087,8 +4149,8 @@ extension Text {
     }
     public static let controlNoVerb = "После -control нужна команда."
     public static func controlUnknownVerb(_ word: String) -> String { "Неизвестная команда «\(word)»." }
-    public static let controlIconsRefused = "hideIcons и showIcons недоступны: скрыть значки рабочего стола можно только настройкой Finder, а она по правилам этого проекта не меняется."
-    public static func controlWindowFlag(_ flag: String) -> String { "\(DisplayText.clean(flag, limit: 30)): воспроизведение в окне не входит в версию 1.0.0." }
+    public static let controlIconsRefused = "Не удалось передать обоям команду скрыть или показать значки рабочего стола."
+    public static func controlWindowFlag(_ flag: String) -> String { "\(DisplayText.clean(flag, limit: 30)): воспроизведение в окне эта программа не поддерживает." }
     public static func controlUnknownFlag(_ flag: String) -> String { "Неизвестный параметр «\(flag)»." }
     public static func controlFlagNeedsValue(_ flag: String) -> String { "После \(flag) нужно значение." }
     public static func controlBadMonitor(_ value: String) -> String { "-monitor ждёт номер монитора (0, 1, …), а не «\(value)»." }
@@ -4122,4 +4184,220 @@ extension Text {
 
 extension Text {
     public static func profileDeleteQuestion(_ name: String) -> String { "Удалить профиль «\(DisplayText.clean(name, limit: 100))»? Его горячие клавиши и правила для приложений удалятся вместе с ним." }
+}
+
+// MARK: - 1.1.0: the window as Wallpaper Engine on Windows, one-click subscriptions, the fast Workshop
+
+extension Text {
+    // «Настройки → Общее → Внешний вид».
+    public static let appearanceHeading = "Внешний вид"
+    public static let skinLabel = "Тема:"
+    public static func skinChoice(_ choice: String) -> String {
+        switch choice {
+        case "plain": return "Обычная"
+        case "winter": return "Зимняя"
+        default: return "Авто по сезону"
+        }
+    }
+    public static func skinNow(_ skin: WindowSkin) -> String {
+        skin == .winter ? "Сейчас: зимняя (1 декабря – 28/29 февраля)" : "Сейчас: обычная"
+    }
+    public static func skinChanged(_ choice: String, effective: WindowSkin) -> String {
+        "Тема окна: «\(skinChoice(choice))»" + (choice == "seasonal" ? " (сейчас \(effective == .winter ? "зимняя" : "обычная"))." : ".")
+    }
+    public static let themeLabel = "Оформление окна:"
+    public static func themeChoice(_ theme: String) -> String { themeName(theme) }
+    public static let themeWinterReason = "Зимняя тема всегда тёмная"
+    public static let snowfallLabel = "Падающий снег"
+    public static let snowfallNote = "Без движения, если в Универсальном доступе включено «Уменьшение движения» или включён режим энергосбережения"
+    public static let snowfallPlainReason = "Снег идёт только в зимней теме"
+    public static let snowfallOn = "Падающий снег включён."
+    public static let snowfallOff = "Падающий снег выключен: снежинки стоят на месте."
+    // «Вид».
+    public static let menuView = "Вид"
+    public static let menuHideFilters = "Скрыть фильтры"
+    public static let menuShowFilters = "Показать фильтры"
+    public static let menuHideDetails = "Скрыть подробности"
+    public static let menuShowDetails = "Показать подробности"
+    public static let menuTheme = "Тема"
+    public static let detailsToggleTip = "Показать или скрыть подробности"
+    public static let filtersToggleTip = "Показать или скрыть фильтры"
+    // The tab bar.
+    public static let installedMenuWallpapersWE = "Настроить обои"
+    public static let installedTabMenuTip = "Настроить обои или заставку"
+    // Icon-only buttons.
+    public static let closeTip = "Закрыть"
+    public static let removeFromPlaylistTip = "Убрать из плейлиста"
+    public static let exploreRemoveRowTip = "Убрать ряд"
+    public static let exploreAddRowTitle = "Добавить ряд"
+    public static func heartLabel(_ on: Bool) -> String { on ? "В избранном" : "В избранное" }
+    public static let buttonUnsubscribeOneClick = "Отписаться…"
+    public static let placeholderTip = "Страница Мастерской загружается"
+
+    // «Производительность».
+    public static let settingsPausePictureLine = "«Пауза изображения»: обои со звуком продолжают звучать, а картинка стоит, пока их не видно. Обои без звука ставятся на паузу целиком."
+
+    // One-click «Подписаться» / «Отписаться» (the helper of the Steam client).
+    public static let oneClickNotOffered = "подписка в один клик доступна только в установленной программе"
+    public static let oneClickSubscribed = "Подписка оформлена: Steam скачивает"
+    public static let oneClickQueued = "Steam: в очереди загрузки"
+    public static let oneClickDownloadingNoShare = "Steam скачивает"
+    public static func oneClickDownloading(percent: Int) -> String { "Steam скачивает: \(min(max(percent, 0), 100)) %" }
+    public static let oneClickDownloaded = "Steam скачал файлы: импорт…"
+    public static func oneClickSubscribedMessage(_ titles: [String]) -> String {
+        let shown = titles.prefix(3).map { "«\($0)»" }.joined(separator: ", ") + (titles.count > 3 ? " и ещё \(titles.count - 3)" : "")
+        return "Подписка оформлена в Steam: \(shown). Steam скачает обои сам, и они появятся в «Установлено»."
+    }
+    public static func oneClickLate(_ titles: [String]) -> String {
+        "Steam не ответил вовремя на подписку: \(titles.map { "«\($0)»" }.joined(separator: ", ")). Если подписка всё же прошла, Steam скачает обои сам; иначе нажмите «Подписаться» ещё раз."
+    }
+    public static func oneClickRefused(_ title: String, why: String) -> String { "Подписка на «\(title)» не оформлена: \(why)." }
+    public static func oneClickFallback(_ why: String) -> String { "(Подписка в один клик сейчас недоступна: \(why).)" }
+    public static func oneClickUnsubscribeRefused(_ why: String) -> String { "Отписка не выполнена: \(why). Ничего не изменено." }
+    public static let oneClickCancelled = "Загрузка отменена: подписка в Steam снята, Steam эти обои не скачает."
+    public static func oneClickCancelRefused(_ why: String) -> String { "Загрузку отменить не удалось: \(why). Подписка в Steam осталась, ничего не изменено." }
+    public static func oneClickCancelKeptInSteam(why: String, opened: Bool) -> String {
+        "Загрузку больше не ждём, но подписка в Steam осталась (\(why)): " + (opened ? "клиент Steam показывает страницу обоев, нажмите там «Отписаться»."
+            : "откройте страницу обоев в Steam и нажмите там «Отписаться».")
+    }
+    public static let presetBothTitle = "Подписаться на оба?"
+    public static func presetBothText(_ base: String, size: Int64?) -> String {
+        "Этому пресету нужны обои «\(base)»\(size.map { " (\(bytes($0)))" } ?? ""). Без них пресет не покажется. Подписаться на пресет и на эти обои?"
+    }
+    public static let presetBothButton = "Подписаться на оба"
+}
+
+// MARK: - 1.1.1: the row keeps itself (the keeper's panel, its settings, its service)
+
+extension Text {
+    // The panel of a reset row (rule 3 of the increment 13 contract; the question in its words).
+    public static let rowResetTitle = "Кнопка «ЗАПУСТИТЬ» в Steam"
+    public static let rowResetText = "Steam обновил данные Wallpaper Engine и убрал кнопку «ЗАПУСТИТЬ». Чтобы вернуть её, нужно перезапустить Steam."
+    public static let rowResetNotNow = "Не сейчас"
+    public static let rowResetDontAsk = "Больше не спрашивать: перезапускать Steam сразу"
+    public static let rowResetStepQuitting = "Steam закрывается…"
+    public static let rowResetStepPatched = "Кнопка возвращена"
+    public static let rowResetStepStarting = "Steam запускается…"
+    public static let rowResetCloseSteam = "Закрыть Steam"
+    public static let rowResetCloseSteamTip = "Попросить Steam закрыться, как ⌘Q в Steam. Steam сам закрывает свои окна и загрузки; ничего не убивается."
+    public static let rowResetCancel = "Отмена"
+    public static let rowResetClose = "Закрыть"
+    public static let rowResetCancelled = "Перезапуск отменён. Steam получил просьбу закрыться, но так и не закрылся; запись Wallpaper Engine не тронута. "
+        + "Если Steam закроется позже, запустите его сами: кнопку «ЗАПУСТИТЬ» тогда вернёт служба, если она включена."
+    public static func rowResetNotQuit(seconds: Int) -> String {
+        "Steam не закрылся за \(seconds) с. Его можно закрыть кнопкой «Закрыть Steam» (как ⌘Q в Steam) или нажать «Отмена»: "
+            + "тогда окно подождёт Steam ещё немного и, если он так и не закроется, ничего не тронет."
+    }
+    public static func rowResetCancelWatching(seconds: Int) -> String {
+        "Отменено. Steam уже получил просьбу закрыться и может ещё закрыться: окно подождёт его ещё \(seconds) с. "
+            + "Если он закроется, кнопка «ЗАПУСТИТЬ» будет возвращена и Steam запущен снова; если нет, ничего не изменится."
+    }
+    public static let rowResetCloseSteamAsked = "Steam попросили закрыться. Жду, пока он закроется…"
+    public static let rowResetCloseSteamFailed = "Steam не удалось попросить закрыться: его программа не найдена или не приняла просьбу. Закройте Steam сами (⌘Q в Steam) или нажмите «Отмена»."
+    public static let rowResetCloseSteamUnavailable = "Закрыть Steam отсюда нельзя: закройте его сами (⌘Q в Steam) или нажмите «Отмена»."
+    public static func rowResetStatusDisagrees(_ report: SteamRowReport) -> String {
+        "проверка после записи показывает, что кнопки нет (запись установлена: \(report.installed ? "да" : "нет"), кнопка: \(report.patched ? "есть" : "нет"), "
+            + "ответ помощника: \(steamRowResult(report.result.rawValue, detail: report.detail)))"
+    }
+    public static func rowResetStatusUnreadable(_ why: String) -> String { "проверка после записи не удалась: \(why)" }
+    public static func rowResetDone(change: Int?, keeperFirst: Bool) -> String {
+        "Кнопка «ЗАПУСТИТЬ» возвращена" + (change.map { " (изменение \($0))" } ?? "") + (keeperFirst ? ": служба успела раньше окна." : ".")
+    }
+    public static let rowResetSteamStarting = "Steam запускается."
+    /// An application the content log says runs or updates: Wallpaper Engine by name, others by number.
+    public static func steamAppName(_ app: Int) -> String { app == 431960 ? "Wallpaper Engine" : "AppID \(app)" }
+    public static func rowResetBusy(_ apps: [Int]) -> String {
+        "Сейчас в Steam запущено или обновляется: \(apps.map(steamAppName).joined(separator: ", ")). Перезапуск Steam это прервёт, поэтому окно спрашивает."
+    }
+    public static func rowResetBusyUnknown(_ why: String) -> String {
+        "Журнал Steam (content_log.txt) прочитать не удалось (\(DisplayText.clean(why, limit: 160))), поэтому окно спрашивает."
+    }
+
+    // «Настройки → Общее».
+    public static let settingsSteamRowHeading = "Кнопка «ЗАПУСТИТЬ» в Steam"
+    public static let checkboxSteamRowKeep = "Возвращать кнопку «ЗАПУСТИТЬ» в Steam"
+    public static let settingsSteamRowOnReset = "Когда Steam убирает кнопку «ЗАПУСТИТЬ»"
+    public static func steamRowOnResetTitle(_ choice: SteamRowSettings.OnReset) -> String {
+        switch choice {
+        case .ask: return "Спросить"
+        case .restart: return "Перезапускать Steam сразу"
+        case .nothing: return "Ничего не делать"
+        }
+    }
+    public static let settingsSteamRowNote = "Служба следит за записью Wallpaper Engine в Steam и возвращает кнопку «ЗАПУСТИТЬ», когда Steam закрыт. Ни окно, ни обои ей не нужны."
+    public static func steamRowSettingsNotSaved(_ why: String) -> String { "Настройку кнопки «ЗАПУСТИТЬ» сохранить не удалось: \(why). Ничего не изменено." }
+    public static func steamRowOnResetUnknown(_ word: String) -> String { "Такого выбора нет: \(DisplayText.clean(word, limit: 40)). Ничего не изменено." }
+    public static func steamRowOnResetChanged(_ choice: SteamRowSettings.OnReset) -> String { "Когда Steam убирает кнопку «ЗАПУСТИТЬ»: «\(steamRowOnResetTitle(choice))»." }
+    public static let steamRowKeepOnNoService = "Настройка сохранена. Службу ставит только приложение из папки «Программы»: эта сборка её не трогает."
+    public static let steamRowKeepOffNoService = "Настройка сохранена: служба вернуть кнопку не попытается. Удаляет службу только приложение из папки «Программы»."
+    public static let steamRowServiceTimedOut = "служба кнопки «ЗАПУСТИТЬ» не ответила за 40 с"
+    public static let steamRowServiceNotManaged = "Служба кнопки «ЗАПУСТИТЬ»: ею управляет только приложение из папки «Программы»."
+    public static let steamRowServiceChecking = "Служба кнопки «ЗАПУСТИТЬ»: проверяю…"
+    public static func steamRowServiceUnknown(_ why: String) -> String {
+        "Служба кнопки «ЗАПУСТИТЬ»: состояние узнать не удалось" + (why.isEmpty ? "." : " (\(DisplayText.clean(why, limit: 200))).")
+    }
+    public static func steamRowServiceState(_ report: SteamRowServiceReport) -> String {
+        var line: String
+        if report.loaded, let pid = report.pid {
+            line = "Служба кнопки «ЗАПУСТИТЬ» работает (процесс \(pid))."
+        } else if report.loaded {
+            line = "Служба кнопки «ЗАПУСТИТЬ» загружена, но сейчас не работает."
+        } else if report.descriptionPresent || report.loginCopy {
+            line = "Служба кнопки «ЗАПУСТИТЬ» не запущена (её файлы есть)."
+        } else {
+            line = "Служба кнопки «ЗАПУСТИТЬ» не установлена."
+        }
+        if report.result == .failed || report.result == .refused { line += " Ошибка: \(steamRowServiceDetail(report))." }
+        return line
+    }
+    /// The helper's own words about a service answer (its detail, or its result word).
+    public static func steamRowServiceDetail(_ report: SteamRowServiceReport) -> String {
+        if let detail = report.detail, !detail.isEmpty { return DisplayText.clean(detail, limit: 300) }
+        return report.result.rawValue
+    }
+    public static func steamRowServiceDone(_ action: SteamRowServiceAction, _ report: SteamRowServiceReport) -> String {
+        switch report.result {
+        case .installed, .reloaded: return "Служба кнопки «ЗАПУСТИТЬ» запущена: она вернёт кнопку, когда Steam будет закрыт."
+        case .already: return "Служба кнопки «ЗАПУСТИТЬ» уже работает."
+        case .removed: return "Служба кнопки «ЗАПУСТИТЬ» остановлена и удалена."
+        case .absent: return "Службы кнопки «ЗАПУСТИТЬ» не было: удалять нечего."
+        default: return steamRowServiceState(report)
+        }
+    }
+    public static func steamRowServiceFailed(_ action: SteamRowServiceAction, _ why: String) -> String {
+        let verb: String
+        switch action {
+        case .install: verb = "запустить"
+        case .remove: verb = "остановить"
+        case .status: verb = "проверить"
+        }
+        return "Службу кнопки «ЗАПУСТИТЬ» \(verb) не удалось: \(DisplayText.clean(why, limit: 300))."
+    }
+
+    // «Удалить…»: the service goes first.
+    public static func uninstallServiceLine(_ label: String, loaded: Bool?) -> String {
+        "Сначала — служба, которая возвращает кнопку «ЗАПУСТИТЬ» в Steam (\(label))"
+            + (loaded == false
+                ? ", сейчас не загружена: её описание в папке launchd и копия для входа в систему будут удалены."
+                : ": она будет остановлена, её описание в папке launchd и копия для входа в систему будут удалены.")
+            + " Иначе она вернула бы кнопку после удаления."
+    }
+    public static func uninstallServiceRemoved(_ label: String) -> String { "Служба кнопки «ЗАПУСТИТЬ» (\(label)) остановлена, её файлы удалены." }
+    public static func uninstallServiceAbsent(_ label: String) -> String { "Службы кнопки «ЗАПУСТИТЬ» (\(label)) не было." }
+    public static func uninstallServiceFailed(_ why: String) -> String {
+        "Службу кнопки «ЗАПУСТИТЬ» удалить не удалось (\(DisplayText.clean(why, limit: 300))). Больше ничего не удалено: иначе служба вернула бы кнопку в Steam."
+    }
+
+    // The launch log.
+    public static let logSteamRowReset = "--steam-row-reset: Steam убрал кнопку «ЗАПУСТИТЬ»"
+    public static let logSteamRowResetPanelOnly = "--steam-row-reset без открытого окна: только панель, обои и окно не запускаются"
+    public static func logSteamRowResetChoice(_ choice: SteamRowSettings.OnReset) -> String { "кнопка «ЗАПУСТИТЬ»: выбор «\(steamRowOnResetTitle(choice))»" }
+    public static let logRowPanelClosed = "панель кнопки «ЗАПУСТИТЬ» закрыта"
+    public static let logSteamRowResetAlreadyAsking = "--steam-row-reset: панель уже спрашивает, она выведена вперёд"
+    public static let logSteamRowResetReplacesResult = "--steam-row-reset: панель показывала итог прошлого перезапуска, она спрашивает заново"
+    public static let logSteamRowResetDuringRestart = "--steam-row-reset пропущен: перезапуск Steam уже идёт и вернёт кнопку"
+    public static let logQuitHeldForSteamRestart = "завершение отложено: идёт перезапуск Steam (Steam уже попросили закрыться, его нужно запустить снова); окно скрыто"
+    public static let quitWaitsForSteamRestart = "\(appName) закроется сам, как только закончит перезапуск Steam: Steam уже попросили закрыться, и окно запустит его снова. "
+        + "Чтобы закрыть сразу, повторите команду; тогда Steam останется закрытым."
+    public static func logSteamRowService(_ line: String) -> String { "служба кнопки «ЗАПУСТИТЬ»: \(line)" }
 }

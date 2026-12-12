@@ -26,7 +26,7 @@ step() { # name, command...
   "$@" > "$L/$name.log" 2>&1
   local code=$?
   echo "=== $name: exit $code at $(date '+%H:%M:%S')"
-  grep -E 'Test run with|Build complete|^error:|: error:|self-test: [0-9]|compare .* (SAME|DIFFERENT)|entitlements:|every reference|dist/ matches|does not build|bundled the committed|minimum system|row helper check:|every designated requirement|names of Driftglass|^build-app:|^FAIL ' "$L/$name.log" | cut -c1-260 | tail -20
+  grep -E 'Test run with|Build complete|^error:|: error:|self-test: [0-9]|compare .* (SAME|DIFFERENT)|entitlements:|every reference|dist/ matches|does not build|bundled the committed|minimum system|row helper check:|steamugc helper check:|install keeper check:|^icon: |every designated requirement|names of Driftglass|^build-app:|^FAIL ' "$L/$name.log" | cut -c1-260 | tail -20
   [ $code -ne 0 ] && FAILED="$FAILED $name"
   return $code
 }
@@ -45,8 +45,23 @@ if [ "$BUNDLE" = "1" ]; then
   # Since increment 6 the bundle must carry the audio helper application. Since increment 11 it
   # carries the row helper driftglass-steamrow too, which build-app.sh --selftest tries on fake
   # Steam roots (tools/app-steamrow-check.sh), and the self-test runs four times: whole, and its
-  # round 1, round 2 and round 3 parts by themselves.
+  # round 1, round 2 and round 3 parts by themselves. Since 1.1.0 also the subscribe helper
+  # driftglass-steamugc (tools/app-steamugc-check.sh: version, signature, refusals; it never loads
+  # the Steam client's library), the icon (said in a line "icon: ...") and the 1.1.0 part of the
+  # self-test by itself (five runs in all).
   step app-bundle env DRIFTGLASS_AUDIO_HELPER=required tools/with-build-lock.sh tools/build-app.sh --selftest
+  # Since 1.1.1 the keeper of the Steam row: the bundled row helper's `service` against the real
+  # launchd of this session with a test label and throw-away folders (build-app.sh --selftest runs
+  # the same check without it), and the keeper step of tools/app-install.sh into a throw-away
+  # destination with test labels. Both boot their test jobs out in every outcome; macOS may show
+  # its notice about a background item for them. Never the real labels, never /Applications.
+  if [ -x "$ROOT/build/Driftglass.app/Contents/Helpers/driftglass-steamrow" ]; then
+    BUNDLE_VERSION="$(plutil -extract CFBundleShortVersionString raw -o - "$ROOT/build/Driftglass.app/Contents/Info.plist" 2>/dev/null)"
+    BUNDLE_ROUND="$(plutil -extract DriftglassBuildRound raw -o - "$ROOT/build/Driftglass.app/Contents/Info.plist" 2>/dev/null)"
+    BUNDLE_VERSION="$BUNDLE_VERSION${BUNDLE_ROUND:+-$BUNDLE_ROUND}"
+    step app-keeper-launchd tools/app-steamrow-check.sh "$ROOT/build/Driftglass.app/Contents/Helpers/driftglass-steamrow" --expect-version "$BUNDLE_VERSION" --launchd
+    step app-install-keeper tools/app-install-check.sh
+  fi
   if [ -d "$ROOT/content/real/library/base/assets" ] && [ -x "$ROOT/build/Driftglass.app/Contents/Helpers/driftglass-agent" ]; then
     # A synthetic tone (never the owner's sound: the private agent of the pass cannot start the
     # audio helper), so that the wallpapers that react to sound show it.

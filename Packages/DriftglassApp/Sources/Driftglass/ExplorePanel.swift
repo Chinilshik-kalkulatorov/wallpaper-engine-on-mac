@@ -15,6 +15,8 @@ final class ExploreTileButton: NSButton {
     let thumbnail = ThumbnailView()
     let caption = NSTextField(labelWithString: "")
     static let size = NSSize(width: 168, height: 128)
+    /// 1.1.1 touch-up (the owner's word): no tip on a tile; kept, unseen, for what reads it.
+    private(set) var infoText = ""
 
     init(rowID: String, tile: WorkshopTile) {
         self.rowID = rowID
@@ -33,7 +35,8 @@ final class ExploreTileButton: NSButton {
         caption.lineBreakMode = .byTruncatingTail
         let shown = DisplayText.clean(tile.item.title)
         caption.stringValue = shown.isEmpty ? Text.untitledWorkshopItem(tile.id) : shown
-        toolTip = WorkshopTileCell.tip(tile)
+        infoText = WorkshopTileCell.tip(tile)
+        toolTip = nil
         thumbnail.placeholder = Text.kindName(tile.item.kind ?? "")
         thumbnail.overlay = tile.errorText ?? tile.jobText
         thumbnail.overlayIsError = tile.errorText != nil
@@ -65,7 +68,7 @@ final class ExploreRowStrip: NSView {
     let removeButton = NSButton(title: "🗑", target: nil, action: nil)
     let moreButton = NSButton(title: Text.exploreMore, target: nil, action: nil)
     let stateLabel = NSTextField(labelWithString: "")
-    let tilesScroll = NSScrollView()
+    let tilesScroll = HorizontalRowScrollView()
     let tilesStack = NSStackView()
     private(set) var tileButtons: [ExploreTileButton] = []
     private var tileSignature: [String] = ["?"]
@@ -198,7 +201,7 @@ final class ExplorePanel: NSView {
     let addButton = NSButton(title: Text.exploreAddButton, target: nil, action: nil)
     let reloadButton = NSButton(title: Text.buttonReload, target: nil, action: nil)
     let emptyLabel = NSTextField(wrappingLabelWithString: "")
-    let scrollView = NSScrollView()
+    let scrollView = ThinScrollView()
     private let document = FlippedView()
     let rowsStack = NSStackView()
     let details = WorkshopDetailsPanel(frame: .zero)

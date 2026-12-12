@@ -507,6 +507,6 @@ func dayItem(_ id: String, until end: Double? = nil) -> String {
 
     @Test func aRoundTwoBuildSaysSo() {
         #expect(["", "r2", "r3"].contains(LibraryBuild.round), "a build of round 2 or later never calls itself r1")
-        #expect(LibraryBuild.round.isEmpty, "the release 1.0.0 carries no round")
+        #expect(LibraryBuild.round.isEmpty, "the release 1.1.1 carries no round")
     }
 }

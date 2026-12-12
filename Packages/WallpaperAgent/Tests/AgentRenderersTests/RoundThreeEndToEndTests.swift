@@ -63,7 +63,8 @@ struct RoundThreeEndToEndTests {
         #expect(answer.reply.state.activeAppRule == nil)
 
         // «Продолжать работу» while the application covers the wallpaper: the list whenCovered
-        // (pause) says nothing meanwhile.
+        // (pause; since 1.1.0 not the default) says nothing meanwhile.
+        #expect(try await agent.request(["set-rules", "whenCovered=pause"]).reply.ok)
         reply = try agent.send(["request": "set-app-rules", "rules": [["app": "com.example.editor", "condition": "covered", "action": "run"]]])
         #expect(reply.ok)
         try agent.hook("occlusion", ["covered": true])

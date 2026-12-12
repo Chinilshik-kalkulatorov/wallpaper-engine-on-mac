@@ -188,8 +188,11 @@ public struct ClientInvocation: Equatable, Sendable {
                                               fps=10..120 sceneScale=0.5..1
                                               clicks=true|false (clicks on the desktop go to the wallpaper)
                                               audio=on|off (wallpapers that react to sound get it)
-                                              whenFocused=run|mute|pause whenCovered=run|mute|pause|stop
-                                              whenFullscreen=run|mute|pause|stop whenOtherAudio=run|mute|pause
+                                              whenFocused=run|mute|pause
+                                              whenCovered=run|mute|pause-picture|pause|stop
+                                              whenFullscreen=run|mute|pause-picture|pause|stop
+                                              (pause-picture: the picture pauses, the sound plays on)
+                                              whenOtherAudio=run|mute|pause
                                               whenDisplayAsleep=pause|stop audioOutput=true|false
                                               audioGain=0..200 audioThreshold=0..10 safeMode=true|false
                                               msaa=none|x2|x4|x8 postprocessing=disabled|enabled|ultra

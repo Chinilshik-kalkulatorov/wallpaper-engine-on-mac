@@ -440,7 +440,7 @@ extension AgentController {
         guard !changed.isEmpty else { return nil }
         applyPowerRules()
         for session in sessions.values.sorted(by: { $0.displayID < $1.displayID }) {
-            await session.setRules(frameRate: after.fps, sceneScale: after.effectiveSceneScale, pauseWhenCovered: after.pauseWhenCovered,
+            await session.setRules(frameRate: after.fps, sceneScale: after.effectiveSceneScale, coverAction: after.whenCovered,
                                    quality: after.quality)
         }
         // The rule `audio`: capture stops at once when it is off.
@@ -449,6 +449,8 @@ extension AgentController {
         // The playback rules: what holds, what mutes and what stops, from now on.
         updateRuleSources()
         evaluatePlaybackRules(reason: "set-rules")
+        // 1.1.1, the rule `hideIcons`: the windows go above the icons, or back behind them.
+        if changed.contains("hideIcons") { applyIconCover() }
         // The rule `clicks`: the monitor for the mouse button goes, or comes, at once.
         updatePointerForwarding()
         return nil

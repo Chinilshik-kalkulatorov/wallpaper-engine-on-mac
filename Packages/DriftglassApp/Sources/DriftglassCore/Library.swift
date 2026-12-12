@@ -67,6 +67,9 @@ public struct LibraryEntry: Sendable, Equatable, Identifiable {
     /// and a resolution tag for a portrait display.
     public var isApproved = false
     public var isPortrait = false
+    /// 1.1.1 touch-up: the author removed it from the Workshop; the copy here is the only one
+    /// (the library's mark «удалено из Мастерской, копия сохранена»). The tile carries a red mark.
+    public var isGoneFromWorkshop: Bool { updateBadge == UpdateMark.goneText }
 
     /// «Отписаться» is offered: the owner is subscribed, or asked to be.
     public var isSubscribed: Bool { subscriptionState == "subscribed" || subscriptionState == "pending-subscribe" }
@@ -110,6 +113,19 @@ public struct LibraryFilter: Sendable, Equatable {
     public var kind: ItemKind?
     public var favouritesOnly = false
     public var collection: String?
+    /// 1.1.1 touch-up (the owner's word, 11 Dec: playlists are places): what the grid of
+    /// «Установлено» shows. «Главная»: the wallpapers in no saved playlist (one put into a
+    /// playlist leaves it); «Все обои»: every one; a playlist: its wallpapers.
+    public enum Place: Sendable, Equatable, Hashable {
+        case main, all
+        case playlist(String)
+
+        public var playlistName: String? {
+            if case .playlist(let name) = self { return name }
+            return nil
+        }
+    }
+    public var place: Place = .main
     public var presence: Presence = .all
     public var sort: Sort = .title
     /// Only this content rating (`Everyone`, `Questionable`, `Mature`); nil for any.
@@ -119,7 +135,8 @@ public struct LibraryFilter: Sendable, Equatable {
 
     /// True when anything but the order narrows the list.
     public var isNarrowing: Bool {
-        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || kind != nil || favouritesOnly || collection != nil || presence != .all || rating != nil
+        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || kind != nil || favouritesOnly || collection != nil || place.playlistName != nil
+            || presence != .all || rating != nil
     }
 }
 

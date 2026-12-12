@@ -17,6 +17,23 @@ import WebKit
 /// the sheets that ask a question are answered through the same callbacks they call.
 @MainActor
 final class SelfTest {
+    /// No filter, every place: «Все обои» (1.1.1 touch-up: playlists are places, and a wallpaper in
+    /// one is not on «Главная»).
+    static var everything: LibraryFilter {
+        var filter = LibraryFilter()
+        filter.place = .all
+        return filter
+    }
+
+    /// Runs an entry of «В плейлист ▾» of the row of ticked wallpapers.
+    func runTickCommand(_ title: String) {
+        guard let item = window.toPlaylistButton.menu?.items.first(where: { $0.title == title }) else {
+            check("the entry «\(title)» of «В плейлист»", false, "not in the menu")
+            return
+        }
+        window.tickCommandChosen(item)
+    }
+
     struct Step {
         let name: String
         let ok: Bool
@@ -387,6 +404,10 @@ final class SelfTest {
             }
         }
         try? FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+        // 1.1.1 touch-up: the head of the details does not ask the stand-in Workshop for item pages
+        // (the steps count its requests); the unit tests look at that. «≡» and «?» show nothing.
+        model.fetchesInstalledItemPages = false
+        window.settingsPanel.popsUp = false
         let paths = delegate.paths
         let label = jobManager.job.label
         print("self-test: run-time directory \(paths.supportDirectory.path), job label \(label), agent \(jobManager.job.program)")
@@ -425,6 +446,27 @@ final class SelfTest {
         model.workshopSite = WorkshopSite(scheme: SelfTestWorkshopSite.scheme)
         window.workshopPanel.site = model.workshopSite
         window.workshopPanel.schemeHandler = workshopStub
+
+        // 1.1.0: the steps of before draw the plain skin (their pictures and colours were made with
+        // it); the steps of 1.1.0 switch the skins themselves.
+        await model.perform(.setWindowSkin("plain")).value
+        window.applyLook()
+
+        if ProcessInfo.processInfo.environment[Self.onlyVariable] == "v110" {
+            // Only the steps of 1.1.0 against the contract stand-in: no agent process, no launchd
+            // job, nothing on the screen, no network, the helper of Steam never started.
+            await oneOneZeroOnly(opened: { openedAddresses })
+            await endRun()
+            return
+        }
+
+        if ProcessInfo.processInfo.environment[Self.onlyVariable] == "v111" {
+            // Only the steps of 1.1.1 against the contract stand-in: no agent process, no launchd
+            // job, nothing on the screen, the row helper and the service scripted, Steam a stand-in.
+            await oneOneOneOnly(opened: { openedAddresses })
+            await endRun()
+            return
+        }
 
         if ProcessInfo.processInfo.environment[Self.onlyVariable] == "real-library" {
             check("only the look at the real library was asked for", true, "\(Self.onlyVariable)=real-library: no agent is started, no launchd job is made")
@@ -712,37 +754,61 @@ final class SelfTest {
         _ = await click(window.favouritesOnlyCheckbox, "all again")
         check("all again", model.items.count == 7 && entry(videoItem.id)?.isFavourite == true && entry(clipItem.id)?.isFavourite == false, "\(model.items.count) shown")
 
-        // 9. Collections: create with the selection, show, rename, take out, delete.
+        // 9. Playlists as places (1.1.1 touch-up, the owner's word): ticked wallpapers go into a
+        // playlist and leave «Главная»; from a playlist into a second one they stay in both; taken
+        // out they come back; a deleted playlist gives them back.
+        window.setTicks([videoItem.id, sceneItem.id])
+        await settle()
+        check("ticked wallpapers show the row «Отмечено: 2» with «В плейлист»", !window.tickBar.isHidden
+            && window.tickCountLabel.stringValue == Text.ticksCount(2) && window.removeFromPlaceButton.isHidden
+            && window.toPlaylistButton.menu?.items.contains { $0.title == Text.ticksNewPlaylist } == true, window.tickCountLabel.stringValue)
         typed = "Море"
-        window.grid.select(itemIDs: [videoItem.id, sceneItem.id])
-        window.createCollection(withSelection: true)
+        runTickCommand(Text.ticksNewPlaylist)
         await settle()
-        check("create a collection with the selection", model.collections.map(\.name) == ["Море"]
-            && Set(model.collections.first?.keys ?? []) == [videoItem.id, sceneItem.id]
-            && textQuestions.last?.title == Text.collectionNamePrompt && messageText == Text.collectionCreated("Море", added: 2), messageText)
-        await choose(window.collectionPopup, index: 1)
-        check("show one collection", model.filter.collection == "Море" && Set(model.items.map(\.id)) == [videoItem.id, sceneItem.id], "\(model.items.count) shown")
-        picture("collection")
+        check("a new playlist with the ticked ones: they leave «Главная», the ticks go", Set(model.playlist(named: "Море")?.keys ?? []) == [videoItem.id, sceneItem.id]
+            && model.filter.place == .main && model.items.count == 5 && !model.items.contains { $0.id == videoItem.id } && window.tickedKeys.isEmpty
+            && window.tickBar.isHidden, "\(model.items.count) shown; \(messageText)")
+        await choose(window.collectionPopup, index: window.placeIndex(.playlist("Море")))
+        check("a playlist is a place of its own", model.filter.place == .playlist("Море") && Set(model.items.map(\.id)) == [videoItem.id, sceneItem.id],
+              "\(model.items.count) shown")
+        picture("playlist-place")
         typed = "Океан"
-        window.renameCurrentCollection(nil)
+        window.renamePlaylist("Море")
         await settle()
-        check("rename a collection", model.collections.map(\.name) == ["Океан"] && model.filter.collection == "Океан" && model.items.count == 2
-            && messageText == Text.collectionRenamed("Море", "Океан"), messageText)
-        window.setCollection("Океан", holds: false, keys: [sceneItem.id])
+        check("a renamed playlist stays the place", model.filter.place == .playlist("Океан") && model.items.count == 2 && model.playlist(named: "Океан") != nil,
+              messageText)
+        window.setTicks([videoItem.id])
+        typed = "Ночь"
+        runTickCommand(Text.ticksNewPlaylist)
         await settle()
-        check("take a wallpaper out of a collection", model.items.map(\.id) == [videoItem.id] && messageText == Text.collectionRemoved("Океан", removed: 1), messageText)
-        window.setCollection("Океан", holds: true, keys: [clipItem.id, videoItem.id])
+        check("one wallpaper in two playlists: sent from a playlist it stays there", model.playlist(named: "Ночь")?.keys == [videoItem.id]
+            && model.playlist(named: "Океан")?.keys.contains(videoItem.id) == true && model.filter.place == .playlist("Океан") && model.items.count == 2, messageText)
+        window.setTicks([sceneItem.id])
         await settle()
-        check("add wallpapers to a collection", model.collections.first?.count == 2 && messageText == Text.collectionAdded("Океан", added: 1, asked: 2), messageText)
+        check("in a playlist the row offers «Убрать из «Океан»»", !window.removeFromPlaceButton.isHidden && window.removeFromPlaceButton.title == Text.ticksRemoveFrom("Океан"), "")
+        _ = await click(window.removeFromPlaceButton, "«Убрать из «Океан»»")
+        check("«Убрать из» takes it out of the playlist shown", model.playlist(named: "Океан")?.keys == [videoItem.id] && model.items.map(\.id) == [videoItem.id], messageText)
+        await choose(window.collectionPopup, index: window.placeIndex(.main))
+        check("«Главная» shows what is in no playlist", model.filter.place == .main && model.items.count == 6 && model.items.contains { $0.id == sceneItem.id }
+            && !model.items.contains { $0.id == videoItem.id }, "\(model.items.count) shown")
+        await choose(window.collectionPopup, index: window.placeIndex(.all))
+        check("«Все обои» shows every one", model.filter.place == .all && model.items.count == 7, "\(model.items.count) shown")
+        await choose(window.collectionPopup, index: window.placeIndex(.playlist("Океан")))
         answer = false
-        window.deleteCurrentCollection(nil)
+        window.deletePlaylist("Океан")
         await settle()
-        check("deleting a collection asks first", questions.last?.title == Text.confirmDeleteCollectionTitle("Океан") && model.collections.count == 1, "declined")
+        check("deleting a playlist asks first", questions.last?.title == Text.confirmDeletePlaylistTitle("Океан") && model.playlist(named: "Океан") != nil, "declined")
         answer = true
-        window.deleteCurrentCollection(nil)
+        window.deletePlaylist("Океан")
         await settle()
-        check("delete a collection", model.collections.isEmpty && model.filter.collection == nil && model.items.count == 7
-            && messageText == Text.collectionDeleted("Океан"), messageText)
+        window.deletePlaylist("Ночь")
+        await settle()
+        check("a deleted playlist's place goes back to «Главная», its wallpapers with it", model.playlist(named: "Океан") == nil && model.playlist(named: "Ночь") == nil
+            && model.filter.place == .main && model.items.count == 7, "\(model.items.count) shown; \(messageText)")
+        // The steps after this one make playlists of their own and then pick their wallpapers in the
+        // grid: they look at «Все обои», where a wallpaper in a playlist is shown too.
+        await choose(window.collectionPopup, index: window.placeIndex(.all))
+        check("«Все обои» stays the place while other filters change", model.filter.place == .all && model.items.count == 7, "\(model.items.count) shown")
 
         // 10. Apply while no agent runs: an error, not a pretend success.
         window.grid.select(itemIDs: [])
@@ -1098,10 +1164,10 @@ final class SelfTest {
         window.grid.select(itemIDs: [])
         await settle()
         check("the settings panel says what to do without a selection", panel.shownItemID == nil && panel.stateLabel.stringValue == Text.settingsNoSelection
-            && panel.rows.isEmpty && panel.soundCheckbox.isHidden, panel.stateLabel.stringValue)
+            && panel.rows.isEmpty && panel.soundRow.isHidden, panel.stateLabel.stringValue)
         await chooseForSettings(clipItem.id)
         check("a video has a sound switch, no properties and no network switch",
-              panel.shownItemID == clipItem.id && panel.rows.isEmpty && !panel.soundCheckbox.isHidden && panel.networkCheckbox.isHidden
+              panel.shownItemID == clipItem.id && panel.rows.isEmpty && !panel.soundRow.isHidden && panel.networkCheckbox.isHidden
                 && panel.noteLabel.stringValue == Text.propertiesNone && !panel.resetButton.isEnabled, panel.noteLabel.stringValue)
 
         guard let items = findUp("content/test-items") else {
@@ -2155,6 +2221,10 @@ final class SelfTest {
         await roundTwoFlows(agent: agent, clip: clip, copied: copied, answer: answer, type: type)
         // Increment 11, round 3: the rest of one to one.
         await roundThreeFlows(agent: agent, clip: clip, opened: opened)
+        // 1.1.0: the window as Wallpaper Engine on Windows, one click, the fast Workshop.
+        await oneOneZeroFlows(agent: agent, opened: opened)
+        // 1.1.1: the row keeps itself (the panel, the settings, the service).
+        await oneOneOneFlows(agent: agent, opened: opened)
 
         // Back to the agent of the bundle.
         agent.setStandIn(false)
@@ -2295,18 +2365,34 @@ final class SelfTest {
         }
 
         // The Workshop details and actions.
-        if let file = model.items.first(where: { $0.origin == .workshop && $0.isPresent }) {
+        // 1.1.1 touch-up: a subscribed one, whose button says «✓ Вы подписаны» and unsubscribes.
+        if let file = model.items.first(where: { $0.origin == .workshop && $0.isPresent && $0.isSubscribed })
+            ?? model.items.first(where: { $0.origin == .workshop && $0.isPresent }) {
             await chooseForSettings(file.id)
             let before = opened().count
             check(label + "a Workshop file shows its details and its buttons", !panel.workshopBox.isHidden && !panel.kindSizeLabel.stringValue.isEmpty
                 && panel.unsubscribeButton.toolTip == Text.unsubscribeTip, panel.kindSizeLabel.stringValue)
+            // 1.1.1 touch-up: the head as in Wallpaper Engine: the author, the stars and the heart,
+            // «✓ Вы подписаны», Steam's button and «≡» with what the buttons of before did.
+            panel.morePressed(panel.moreButton)
+            let entries = panel.lastMoreMenu?.items.map(\.title) ?? []
+            check(label + "the head: author, stars, heart, «Вы подписаны», Steam, and «≡» with the link, the author's files and Finder",
+                  panel.unsubscribeButton.title == (file.isSubscribed ? Text.subscribedButton : Text.menuSubscribe) && !panel.subscribeRow.isHidden && !panel.authorRow.isHidden
+                    && !panel.starsRow.isHidden && !panel.heartButton.isHidden && !panel.openInWorkshopButton.isHidden
+                    && entries.contains(Text.buttonCopyLink) && entries.contains(Text.buttonAuthorWorks) && entries.contains(Text.menuOpenInFinder),
+                  entries.joined(separator: " | "))
             _ = await click(panel.copyLinkButton, label + "«Скопировать ссылку»")
             check(label + "«Скопировать ссылку» copies the address of the item page", copied().last == WorkshopSite.publicItemAddress(file.workshopID ?? ""), copied().last ?? "")
             check(label + "nothing was opened before the click on «Отписаться в Steam…»", opened().count == before, "\(opened().count - before) opened")
-            _ = await click(panel.unsubscribeButton, label + "«Отписаться в Steam…»")
-            check(label + "«Отписаться в Steam…» asks Steam to show the item page, and only that (recorded, not opened)",
-                  opened().count == before + 1 && opened().last?.absoluteString == "steam://url/CommunityFilePage/\(file.workshopID ?? "")" && messageText == Text.steamPageOpened,
-                  opened().last?.absoluteString ?? "")
+            if file.isSubscribed {
+                _ = await click(panel.unsubscribeButton, label + "«Отписаться в Steam…»")
+                check(label + "«Отписаться в Steam…» asks Steam to show the item page, and only that (recorded, not opened)",
+                      opened().count == before + 1 && opened().last?.absoluteString == "steam://url/CommunityFilePage/\(file.workshopID ?? "")" && messageText == Text.steamPageOpened,
+                      opened().last?.absoluteString ?? "")
+            } else {
+                check(label + "a Workshop file Steam does not list as subscribed offers «Подписаться», not «Вы подписаны»",
+                      panel.unsubscribeButton.title == Text.menuSubscribe && !panel.isSubscribed, panel.unsubscribeButton.title)
+            }
             panel.document.layoutSubtreeIfNeeded()
             picture("six-panel-workshop-file", view: panel.document)
         } else {
@@ -2433,8 +2519,8 @@ final class SelfTest {
             check(label + "the test clip", false, "the clip has no folder")
             return
         }
-        // The grid shows everything (an earlier step may have left a filter).
-        model.setFilter(LibraryFilter())
+        // The grid shows everything (an earlier step may have left a filter): «Все обои».
+        model.setFilter(SelfTest.everything)
         await settle()
         // A playlist of two wallpapers every agent shows, for «Применить» of a playlist.
         let playlistName = "Selftest: мониторы"
@@ -2586,7 +2672,7 @@ final class SelfTest {
         window.targetPopup.selectItem(withTag: -1)
         window.grid.select(itemID: clip.id)
         _ = await click(window.applyButton, label + "apply the clip before the screensaver")
-        model.setFilter(LibraryFilter())
+        model.setFilter(SelfTest.everything)
         await settle()
         if !model.items.contains(where: { $0.kind == .application && $0.isPresent }), let program = makeRefusedItem() {
             window.addURLs([program])
@@ -3233,7 +3319,11 @@ final class SelfTest {
         try? FileManager.default.createDirectory(at: pictures, withIntermediateDirectories: true)
         let first = pictures.appendingPathComponent("preview-000.jpg")
         if writePicture(width: 512, height: 512, to: first) {
-            let count = 110
+            // Enough pictures to fill the cache past its limit, whatever the limit is (1.1.1
+            // touch-up: 160 MB, every animated preview plays).
+            let perPicture = ThumbnailStore.makeThumbnail(path: first.path).map(ThumbnailStore.cost(of:)) ?? 0
+            // The cache is bounded by bytes and by number: past both.
+            let count = perPicture > 0 ? max(ThumbnailStore.costLimit / perPicture, ThumbnailStore.countLimit) + 12 : 300
             var files = [first.path]
             for index in 1..<count {
                 let copy = pictures.appendingPathComponent(String(format: "preview-%03d.jpg", index))
@@ -3251,8 +3341,8 @@ final class SelfTest {
             let each = made.map(ThumbnailStore.cost(of:)) ?? 0
             check("previews are made no larger than a tile needs", made?.width == ThumbnailStore.maxPixelSize && made?.height == ThumbnailStore.maxPixelSize,
                   "a 512x512 picture becomes \(made?.width ?? 0)x\(made?.height ?? 0), \(each / 1024) KB in memory")
-            check("the preview cache keeps a bounded amount", each > 0 && each * count > ThumbnailStore.costLimit
-                && store.cachedBytes <= ThumbnailStore.costLimit && store.cachedCount == ThumbnailStore.costLimit / each
+            check("the preview cache keeps a bounded amount", each > 0 && count > ThumbnailStore.countLimit && each * count > ThumbnailStore.costLimit
+                && store.cachedBytes <= ThumbnailStore.costLimit && store.cachedCount == min(ThumbnailStore.costLimit / each, ThumbnailStore.countLimit)
                 && !store.isCached(files[0]) && store.isCached(files[count - 1]),
                   "\(count) pictures of \(each / 1024) KB shown; kept \(store.cachedCount) (\(store.cachedBytes >> 20) MB of at most \(ThumbnailStore.costLimit >> 20) MB)")
         } else {
@@ -3416,39 +3506,41 @@ final class SelfTest {
         }
         // The tiles were made by the layout just now; their still pictures are read in the background.
         _ = await waitUntil(seconds: 10) { cell(one)?.thumbnail.image != nil && cell(two)?.thumbnail.image != nil }
-        let still = cell(one)?.thumbnail.image
-        check("an animated preview stands still while the pointer is elsewhere", onePath.hasSuffix("preview.gif") && still != nil
-            && !grid.animator.isPlaying && cell(one)?.thumbnail.animationFrame == nil && !grid.thumbnails.isCached(ThumbnailStore.animationKey(onePath)),
-              "the tile shows the first frame as a still picture (\(still.map { "\(Int($0.size.width))x\(Int($0.size.height))" } ?? "none")); nothing of the animation is decoded")
-        // The pointer comes over the first tile (what `mouseEntered` of the tile does).
-        _ = grid.hover(itemID: one.id, inside: true)
-        let moved = await waitUntil(seconds: 8) { grid.animator.framesShown >= 4 }
-        let frame = cell(one)?.thumbnail.animationFrame
-        check("an animated preview plays while the pointer is over its tile", moved && grid.animator.playingItemID == one.id && frame != nil
+        // 1.1.1 touch-up (the owner's word): every animated preview in view plays by itself; the
+        // pointer starts and stops nothing.
+        let playing = await waitUntil(seconds: 10) { (cell(one)?.animator.framesShown ?? 0) >= 4 && (cell(two)?.animator.framesShown ?? 0) >= 2 }
+        check("every animated preview in view plays by itself, without the pointer", playing && onePath.hasSuffix("preview.gif") && twoPath.hasSuffix("preview.gif")
+            && cell(one)?.thumbnail.animationFrame != nil && cell(two)?.thumbnail.animationFrame != nil
             && grid.thumbnails.isCached(ThumbnailStore.animationKey(onePath)) && grid.thumbnails.cachedBytes <= ThumbnailStore.costLimit,
-              "\(grid.animator.framesShown) frames drawn; the cache holds \(grid.thumbnails.cachedBytes >> 10) KB of at most \(ThumbnailStore.costLimit >> 20) MB")
+              "\(cell(one)?.animator.framesShown ?? 0) and \(cell(two)?.animator.framesShown ?? 0) frames drawn; the cache holds \(grid.thumbnails.cachedBytes >> 10) KB of at most \(ThumbnailStore.costLimit >> 20) MB")
         picture("preview-animating")
-        // The pointer moves on to the second tile: the first stops, one animation plays.
-        _ = grid.hover(itemID: two.id, inside: true)
-        let second2 = await waitUntil(seconds: 8) { grid.animator.playingItemID == two.id && grid.animator.framesShown >= 2 }
-        check("at most one animation plays at a time", second2 && cell(one)?.thumbnail.animationFrame == nil && cell(two)?.thumbnail.animationFrame != nil,
-              "playing: \(grid.animator.playingItemID ?? "nothing")")
         // A redraw of the window (the status poll) does not disturb what plays.
         window.render()
-        check("a redraw of the window leaves the animation playing", grid.animator.playingItemID == two.id && cell(two)?.thumbnail.animationFrame != nil, "")
-        // The pointer leaves: the still picture is back.
-        _ = grid.hover(itemID: two.id, inside: false)
-        let shownBefore = grid.animator.framesShown
-        try? await Task.sleep(nanoseconds: 300_000_000)
-        check("the animation stops when the pointer leaves", !grid.animator.isPlaying && grid.animator.playingItemID == nil && cell(two)?.thumbnail.animationFrame == nil
-            && cell(two)?.thumbnail.image != nil && grid.animator.framesShown == shownBefore && twoPath.hasSuffix("preview.gif"), "")
-        // A tile whose preview is a plain picture does not start anything.
+        check("a redraw of the window leaves them playing", cell(one)?.animator.isPlaying == true && cell(two)?.thumbnail.animationFrame != nil, "")
+        // A tile whose preview is a plain picture plays nothing.
         await search("")
-        if let plain = model.items.first(where: { $0.previewPath?.hasSuffix(".png") == true }), grid.hover(itemID: plain.id, inside: true) {
+        if let plain = model.items.first(where: { $0.previewPath?.hasSuffix(".png") == true }), let tile = cell(plain) {
             try? await Task.sleep(nanoseconds: 200_000_000)
-            check("a still preview has nothing to play", !grid.animator.isPlaying && grid.animator.playingItemID == nil, plain.title)
+            check("a still preview has nothing to play", !tile.animator.isPlaying && tile.thumbnail.animationFrame == nil, plain.title)
         }
-        grid.animator.stop()
+        // 1.1.1 touch-up (the owner's word, Wallpaper Engine's tile): the empty box at the top right
+        // shows under the pointer (and while ticked); the tile has no tip of its own.
+        if let playable = model.items.first(where: { $0.isPresent && Text.kindNotPlayable($0.kind, title: $0.title) == nil }),
+           let tile = cell(playable), tile.playlistBox.state == .off,
+           let enter = NSEvent.enterExitEvent(with: .mouseEntered, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.window.windowNumber,
+                                              context: nil, eventNumber: 0, trackingNumber: 0, userData: nil),
+           let leave = NSEvent.enterExitEvent(with: .mouseExited, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.window.windowNumber,
+                                              context: nil, eventNumber: 0, trackingNumber: 0, userData: nil) {
+            let hiddenAtRest = tile.playlistBox.isHidden
+            tile.mouseEntered(with: enter)
+            let shownUnderPointer = !tile.playlistBox.isHidden
+            tile.mouseExited(with: leave)
+            check("the box of a tile shows under the pointer only, and the tile shows no tip",
+                  hiddenAtRest && shownUnderPointer && tile.playlistBox.isHidden && tile.view.toolTip == nil && !tile.infoText.isEmpty,
+                  "\(playable.title): at rest \(hiddenAtRest ? "hidden" : "shown"), under the pointer \(shownUnderPointer ? "shown" : "hidden")")
+        } else {
+            check("the box of a tile shows under the pointer only, and the tile shows no tip", false, "no playable tile without a tick in view")
+        }
     }
 
     // MARK: - The tab «Мастерская»

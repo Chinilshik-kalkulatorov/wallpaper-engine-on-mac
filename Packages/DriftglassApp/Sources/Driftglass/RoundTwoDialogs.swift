@@ -110,7 +110,7 @@ final class SharePresetPanel: BackgroundView, NSTextViewDelegate {
     static let size = NSSize(width: 560, height: 480)
 
     let textView = NSTextView()
-    private let scrollView = NSScrollView()
+    private let scrollView = ThinScrollView()
     let errorLabel = NSTextField(wrappingLabelWithString: "")
     let noteLabel = NSTextField(wrappingLabelWithString: "")
     let copyButton = NSButton(title: Text.sharePresetCopy, target: nil, action: nil)

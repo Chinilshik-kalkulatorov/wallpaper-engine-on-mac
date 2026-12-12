@@ -127,8 +127,10 @@ public struct WorkshopBrowsePage: Codable, Sendable, Equatable {
     /// Empty when Steam's echo of the query (`serverQuery`) equals what was asked.
     public var ignoredParameters: [WorkshopIgnoredParameter]
     public var fetchedAt: Int64
-    /// The page comes from the catalogue's memory (younger than ten minutes).
+    /// The page comes from the catalogue's memory (younger than ten minutes) or its disk cache.
     public var fromCache = false
+    /// How old what is shown is (1.1.0): nil or `.network` when Steam was asked for it now.
+    public var staleness: WorkshopStaleness?
 
     public init(query: WorkshopQuery, address: String, currentPage: Int, totalPages: Int, totalCount: Int, items: [WorkshopBrowseItem],
                 ignoredParameters: [WorkshopIgnoredParameter] = [], fetchedAt: Int64, fromCache: Bool = false) {
@@ -263,7 +265,8 @@ public enum WorkshopBrowseParser {
         }
         compare("p", String(query.page), WorkshopClient.string(served["page"]) ?? "")
         compare("searchtext", query.searchText, (WorkshopClient.string(served["search_text"]) ?? "").trimmingCharacters(in: .whitespacesAndNewlines))
-        for (name, asked, key) in [("requiredtags[]", query.requiredTags, "required_tags"), ("excludedtags[]", query.excludedTags, "excluded_tags")] {
+        // The excluded tags as the address sent them (the portrait resolutions included).
+        for (name, asked, key) in [("requiredtags[]", query.requiredTags, "required_tags"), ("excludedtags[]", query.sentExcludedTags, "excluded_tags")] {
             let servedTags = strings(served[key])
             if Set(asked) != Set(servedTags) {
                 ignored.append(WorkshopIgnoredParameter(name: name, asked: asked.joined(separator: ", "), served: servedTags.joined(separator: ", ")))
@@ -372,11 +375,15 @@ public struct WorkshopItemPage: Codable, Sendable, Equatable {
         public var steamID: String?
         /// `id/<name>` or `profiles/<17 digits>`.
         public var profilePath: String?
+        /// 1.1.1 touch-up: the address of the author's small picture (Steam's avatar), on a picture
+        /// host; nil when the page has none.
+        public var avatarURL: String?
 
-        public init(name: String, steamID: String? = nil, profilePath: String? = nil) {
+        public init(name: String, steamID: String? = nil, profilePath: String? = nil, avatarURL: String? = nil) {
             self.name = name
             self.steamID = steamID
             self.profilePath = profilePath
+            self.avatarURL = avatarURL
         }
     }
 
@@ -597,6 +604,12 @@ public enum WorkshopItemPageParser {
                 author.profilePath = WorkshopAuthorPageParser.profilePath(href)
                 if author.steamID == nil, let path = author.profilePath, path.hasPrefix("profiles/") { author.steamID = WorkshopFileDetails.steamID(String(path.dropFirst(9))) }
             }
+            // 1.1.1 touch-up: the avatar, for the details of «Установлено» (Wallpaper Engine shows it).
+            if let avatar = page.element(startTagContaining: "class=\"playerAvatar", from: creators.inner.lowerBound, until: creators.inner.upperBound),
+               let image = page.startTags(containing: "src=", from: avatar.inner.lowerBound, until: avatar.inner.upperBound, limit: 1).first,
+               let source = page.attribute("src", of: image) {
+                author.avatarURL = pictureBase(source, rules: rules)
+            }
             if !author.name.isEmpty { item.author = author }
         }
 
@@ -667,6 +680,8 @@ public struct WorkshopAuthorPage: Codable, Sendable, Equatable {
     public var items: [Item]
     public var fetchedAt: Int64
     public var fromCache = false
+    /// How old what is shown is (1.1.0): nil or `.network` when Steam was asked for it now.
+    public var staleness: WorkshopStaleness?
 
     public init(authorName: String, profilePath: String, steamID: String? = nil, page: Int = 1, totalCount: Int, items: [Item], fetchedAt: Int64 = 0,
                 fromCache: Bool = false) {

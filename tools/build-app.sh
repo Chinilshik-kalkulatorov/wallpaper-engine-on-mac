@@ -9,9 +9,10 @@
 # and every executable name are what they were, so the owner's permission and data are kept.
 #
 # What it does:
-#   1. release build of the window app (Packages/DriftglassApp) and of the row helper
+#   1. release build of the window app (Packages/DriftglassApp), of the row helper
 #      driftglass-steamrow (Packages/LibraryKit, the package the app links; amendment of
-#      2026-12-02), both from the working tree;
+#      2026-12-02) and of the subscribe helper driftglass-steamugc (Packages/LibraryKit; 1.1.0
+#      contract, rule 1), all from the working tree;
 #   2. release build of driftglass-agent, driftglassctl and both scene hosts,
 #      driftglass-scenehost-mirage and driftglass-scenehost-wm, from a COPY of Packages/ and
 #      vendor/mirage (those packages belong to colleagues: nothing is written into them). If the
@@ -26,13 +27,22 @@
 #      against other static libraries than vendor/_build/static holds now (`build-engine.sh
 #      --check` status 2), the build stops too and says to rebuild the engine; a dist/ of another
 #      commit or other patches (status 1) is only a WARNING, said in build-info.txt;
-#   3. icon drawn by tools/app-artwork.swift and turned into an icns with iconutil;
+#   3. the icon (1.1.0 contract, rule 2): on this Mac taken at build time from the owner's own
+#      installed Wallpaper Engine (launcher.exe, else distribution/wallpaper64.exe, else
+#      distribution/wallpaper32.exe under steamapps/common/wallpaper_engine of his Steam folder,
+#      which is only read; tools/app-artwork.swift iconset-from-pe), never committed: it lives
+#      only in build/_work and in build/Driftglass.app. When no usable icon is found, the icon
+#      drawn by tools/app-artwork.swift, with a WARNING line. Turned into an icns with iconutil;
+#      build-info.txt says which ("icon: ...");
 #   4. the bundle: Info.plist (minimum system: the highest `minos` of every program it carries,
 #      the second scene host included; the output names the program that set it),
 #      Contents/MacOS/Driftglass, Contents/Helpers/{driftglass-agent, driftglassctl,
 #      driftglass-scenehost-mirage, driftglass-scenehost-wm, driftglass-steamrow (the only
 #      program that writes into the Steam folder: entry 431960 of appcache/appinfo.vdf and its
 #      launcher; the agent runs it, and the window on «Перезапустить Steam» and «Удалить…»),
+#      driftglass-steamugc (1.1.0: «Подписаться» / «Отписаться» in one click; the window runs it,
+#      and it loads the Steam client's own libsteam_api.dylib at run time, only as the helper of
+#      the application installed in /Applications and only while the client runs),
 #      Driftglass Audio.app (increment 6: the application that captures the system sound, around
 #      the product driftglass-audio of Packages/WallpaperAgent; tools/app-audio-helper.sh)},
 #      Contents/Resources/AppIcon.icns, {ru,en}.lproj/InfoPlist.strings (the visible name),
@@ -47,8 +57,10 @@
 #      certificate and stays the same across builds, so the owner's system-audio permission
 #      survives updates), ad hoc otherwise, with a WARNING line. The scene hosts carry no
 #      entitlement (library validation stays on: they load nothing but the system's libraries);
-#      the audio helper gets com.apple.security.device.audio-input and nothing else; nothing else
-#      gets an entitlement. Verified with codesign --verify --deep --strict; the names of both
+#      the audio helper gets com.apple.security.device.audio-input and nothing else;
+#      driftglass-steamugc gets com.apple.security.cs.disable-library-validation and nothing else
+#      (the Steam client's library is signed by Valve, not by this Mac; the helper checks Valve's
+#      signature itself before loading it); nothing else gets an entitlement. Verified with codesign --verify --deep --strict; the names of both
 #      bundles, the audio helper's Info.plist and its entitlement are checked by
 #      tools/app-audio-helper.sh (names, check); and with the identity the WHOLE designated
 #      requirement of every signed program is compared with the expected text
@@ -58,9 +70,9 @@
 #      @executable_path, @loader_path or @rpath library, no run path outside the system (every
 #      other run path, @loader_path included, is deleted before signing), no Contents/Frameworks,
 #      no dynamic library anywhere in the bundle); the build fails when one does not;
-#   7. the versions: the app, the agent, driftglassctl and the row helper must all print the
-#      version of the bundle (1.0.0, or 1.0.0-r1 for a round build), and both scene hosts the
-#      plain version (1.0.0) with their engine's in brackets;
+#   7. the versions: the app, the agent, driftglassctl and both Steam helpers must all print the
+#      version of the bundle (1.1.1; a round build would add its round: 1.0.0-r1), and both
+#      scene hosts the plain version (1.1.1) with their engine's in brackets;
 #   8. every intermediate build directory (build/_work) is removed.
 #
 # --selftest   afterwards (a) prove each bundled scene host: render synthetic scenes with it
@@ -68,10 +80,16 @@
 #              denies /opt/homebrew, DYLD_FALLBACK_LIBRARY_PATH is empty) and compare the picture
 #              with the one of the host as built, pixel by pixel; a control shows that the sandbox
 #              does deny a file of Homebrew; (b) try the bundled row helper on fake Steam roots in
-#              a throw-away folder (tools/app-steamrow-check.sh; never the real Steam folder);
-#              (c) run the bundle's self-test into build/selftest (shows nothing), and its round 1,
-#              round 2 and round 3 parts by themselves into build/selftest-round-1,
-#              build/selftest-round-2 and build/selftest-round-3
+#              a throw-away folder (tools/app-steamrow-check.sh; never the real Steam folder; since
+#              1.1.1 also the lock, the keeper `watch` with a recording stand-in for /usr/bin/open
+#              and the refusals of `service`, without launchd: its --launchd part is run by
+#              tools/verify-all.sh) and
+#              the bundled subscribe helper's version, signature and refusals
+#              (tools/app-steamugc-check.sh; it never loads the Steam client's library and never
+#              subscribes); (c) run the bundle's self-test into build/selftest (shows nothing),
+#              and its round 1, round 2, round 3, 1.1.0 and 1.1.1 parts by themselves into
+#              build/selftest-round-1, build/selftest-round-2, build/selftest-round-3,
+#              build/selftest-v110 and build/selftest-v111
 #
 # The pictures for a non-Steam shortcut (--artwork, until 0.10.0) are gone: the owner's purchased
 # row of Wallpaper Engine carries Valve's art.
@@ -86,6 +104,12 @@
 #                                            driftglass-audio; when it has not, the build goes on
 #                                            without it and says MISSING in a line of its own and in
 #                                            build-info.txt; required makes that a failure)
+#   DRIFTGLASS_WE_ICON=auto|off|required     the icon of the owner's Wallpaper Engine (default auto:
+#                                            taken when found, the drawn icon otherwise; off: always
+#                                            the drawn icon, for any build that leaves this Mac;
+#                                            required: no usable icon is a failure)
+#   DRIFTGLASS_WE_DIR=<folder>               where Wallpaper Engine is looked for (default: the
+#                                            owner's steamapps/common/wallpaper_engine)
 #   KEEP_WORK=1                              keep build/_work (to look at a failed build)
 #
 # Every compilation on this Mac runs under the build lock. Started without it, the script starts
@@ -180,8 +204,22 @@ grep -q '"driftglass-steamrow"' "$ROOT/Packages/LibraryKit/Package.swift" \
 swift build -c release -j 2 --package-path "$ROOT/Packages/LibraryKit" --scratch-path "$WORK/lib-build" --product driftglass-steamrow
 ROW_BINARY="$WORK/lib-build/release/driftglass-steamrow"
 [ -x "$ROW_BINARY" ] || { echo "build-app: the binary driftglass-steamrow is missing" >&2; exit 1; }
+# The subscribe helper (1.1.0 contract, rule 1), a product of the same package, with the
+# entitlements file the package keeps next to its sources (checked below: one key, nothing else).
+step "subscribe helper driftglass-steamugc (release)"
+grep -q '"driftglass-steamugc"' "$ROOT/Packages/LibraryKit/Package.swift" \
+  || { echo "build-app: Packages/LibraryKit has no product driftglass-steamugc" >&2; exit 1; }
+swift build -c release -j 2 --package-path "$ROOT/Packages/LibraryKit" --scratch-path "$WORK/lib-build" --product driftglass-steamugc
+UGC_BINARY="$WORK/lib-build/release/driftglass-steamugc"
+[ -x "$UGC_BINARY" ] || { echo "build-app: the binary driftglass-steamugc is missing" >&2; exit 1; }
+UGC_ENTITLEMENTS="$ROOT/Packages/LibraryKit/Sources/driftglass-steamugc/steamugc.entitlements"
+[ -f "$UGC_ENTITLEMENTS" ] || { echo "build-app: $UGC_ENTITLEMENTS is missing" >&2; exit 1; }
+UGC_KEYS="$(plutil -convert json -o - "$UGC_ENTITLEMENTS" 2>/dev/null || true)"
+[ "$UGC_KEYS" = '{"com.apple.security.cs.disable-library-validation":true}' ] \
+  || { echo "build-app: steamugc.entitlements must hold com.apple.security.cs.disable-library-validation = true and nothing else; it holds: ${UGC_KEYS:-(unreadable)}" >&2; exit 1; }
+cp "$UGC_ENTITLEMENTS" "$WORK/steamugc.entitlements"
 if ls -d "$WORK/lib-build/release"/*.bundle "$WORK/lib-build/release"/*.resources >/dev/null 2>&1; then
-  echo "build-app: the build of the row helper produced a resource bundle that this script does not carry:" >&2
+  echo "build-app: the build of the Steam helpers produced a resource bundle that this script does not carry:" >&2
   ls -d "$WORK/lib-build/release"/*.bundle "$WORK/lib-build/release"/*.resources >&2 2>/dev/null
   exit 1
 fi
@@ -347,11 +385,43 @@ echo "bundled agent and scene hosts: $AGENT_FROM"
 echo "second scene host (driftglass-scenehost-wm): $([ "$WITH_WM" = "1" ] && echo "bundled; $WM_NOTE" || echo "$WM_NOTE")"
 echo "audio helper (Driftglass Audio.app): $AUDIO_NOTE"
 
-# 3. The icon.
+# 3. The icon (1.1.0 contract, rule 2). On this Mac: the icon of the owner's own installed copy of
+# Wallpaper Engine, read at build time (the files are only read; nothing of them is committed, and
+# the icns lives only in build/_work and in the bundle under build/, which git ignores). Anywhere
+# else, or with DRIFTGLASS_WE_ICON=off: the icon drawn by tools/app-artwork.swift.
 step "icon"
 swiftc -O -target arm64-apple-macos14.0 "$ROOT/tools/app-artwork.swift" -o "$WORK/app-artwork"
-"$WORK/app-artwork" iconset "$WORK/AppIcon.iconset" >/dev/null
+WE_ICON_MODE="${DRIFTGLASS_WE_ICON:-auto}"
+case "$WE_ICON_MODE" in auto|off|required) ;; *) echo "build-app: DRIFTGLASS_WE_ICON must be auto, off or required" >&2; exit 64 ;; esac
+WE_DIR="${DRIFTGLASS_WE_DIR:-$HOME/Library/Application Support/Steam/steamapps/common/wallpaper_engine}"
+ICON_FROM="drawn by tools/app-artwork.swift"
+if [ "$WE_ICON_MODE" != "off" ]; then
+  for exe in "$WE_DIR/launcher.exe" "$WE_DIR/distribution/wallpaper64.exe" "$WE_DIR/distribution/wallpaper32.exe"; do
+    [ -f "$exe" ] || continue
+    rm -rf "$WORK/AppIcon.iconset"
+    if ICON_SAID="$("$WORK/app-artwork" iconset-from-pe "$exe" "$WORK/AppIcon.iconset" 2>&1 | tail -1)"; then
+      ICON_FROM="Wallpaper Engine installed on this Mac ($(basename "$exe"); $ICON_SAID)"
+      break
+    fi
+    echo "build-app: note: $(basename "$exe"): $ICON_SAID" >&2
+  done
+fi
+if [ "$ICON_FROM" = "drawn by tools/app-artwork.swift" ]; then
+  if [ "$WE_ICON_MODE" = "required" ]; then
+    echo "build-app: DRIFTGLASS_WE_ICON=required and no usable Wallpaper Engine icon was found under $WE_DIR" >&2
+    exit 1
+  fi
+  rm -rf "$WORK/AppIcon.iconset"
+  "$WORK/app-artwork" iconset "$WORK/AppIcon.iconset" >/dev/null
+  if [ "$WE_ICON_MODE" = "off" ]; then
+    ICON_FROM="$ICON_FROM (DRIFTGLASS_WE_ICON=off)"
+  else
+    echo "build-app: WARNING: the icon is the drawn one: no usable Wallpaper Engine icon under $WE_DIR" >&2
+  fi
+fi
+[ "$(ls "$WORK/AppIcon.iconset" | wc -l | tr -d ' ')" = "10" ] || { echo "build-app: the iconset does not hold its 10 pictures" >&2; exit 1; }
 iconutil -c icns "$WORK/AppIcon.iconset" -o "$WORK/AppIcon.icns"
+echo "icon: $ICON_FROM; AppIcon.icns $(stat -f %z "$WORK/AppIcon.icns") bytes, 16 to 1024 px"
 
 # 4. The bundle.
 step "bundle"
@@ -367,6 +437,11 @@ cp "$CTL_BINARY" "$APP/Contents/Helpers/driftglassctl"
 # real Steam folder.
 ROW_HELPER="$APP/Contents/Helpers/driftglass-steamrow"
 cp "$ROW_BINARY" "$ROW_HELPER"
+# The subscribe helper lies there too: the window runs <bundle>/Contents/Helpers/driftglass-steamugc
+# (SteamUGCClient.helperURL), and the helper loads the Steam client's library only when it is the
+# helper of an application in /Applications (SteamRowCommand.isInstalledHelper).
+UGC_HELPER="$APP/Contents/Helpers/driftglass-steamugc"
+cp "$UGC_BINARY" "$UGC_HELPER"
 # The scene host lies next to the agent: that is where the agent looks for
 # driftglass-scenehost-<engine> (docs/02-architecture.md, "Where things are found at run time").
 # Since increment 8 both hosts link their libraries statically (tools/static-libs.sh) and carry
@@ -503,13 +578,21 @@ cp "$STATIC/PROVENANCE.md" "$APP/Contents/Resources/Licenses/static-libraries-PR
 echo "licences of the static libraries:$STATIC_LICENSES (and Licenses/static-libraries-PROVENANCE.md)"
 cp "$WORK/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 # The recovery instructions for the owner: the "getting wallpapers" panel has a button that opens them.
-cp "$ROOT/docs/03-library-recovery.md" "$APP/Contents/Resources/library-recovery.md"
+# The public repository leaves that document out; without it the bundle has no guide and the
+# window says so (RecoveryGuide.locate() finds none).
+if [ -f "$ROOT/docs/03-library-recovery.md" ]; then
+  cp "$ROOT/docs/03-library-recovery.md" "$APP/Contents/Resources/library-recovery.md"
+else
+  echo "build-app: docs/03-library-recovery.md is not in this checkout; the bundle carries no recovery guide"
+fi
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 cat > "$APP/Contents/Resources/build-info.txt" <<INFO
 Driftglass $VERSION_TEXT (build $BUILD_NUMBER)
 seen on this Mac as: $VISIBLE_NAME (CFBundleName and the InfoPlist.strings of ru and en); file name and CFBundleDisplayName Driftglass, identifier local.driftglass.app$([ -n "$ROUND" ] && echo "; round build $ROUND: never installed in /Applications")
 app: Packages/DriftglassApp, working tree on commit $HEAD_COMMIT
 row helper, Contents/Helpers/driftglass-steamrow: Packages/LibraryKit, working tree on commit $HEAD_COMMIT
+subscribe helper, Contents/Helpers/driftglass-steamugc: Packages/LibraryKit, working tree on commit $HEAD_COMMIT (entitlement com.apple.security.cs.disable-library-validation only)
+icon: $ICON_FROM
 agent, driftglassctl and the scene hosts: $AGENT_FROM
 scene engine of driftglass-scenehost-mirage: vendor/mirage ($(sed -n 's/^.*[Cc]ommit[^0-9a-f]*\([0-9a-f]\{7,40\}\).*$/\1/p' "$ROOT/vendor/mirage/PROVENANCE.md" | head -1)), MIT
 audio helper, Contents/Helpers/Driftglass Audio.app (driftglass-audio): $AUDIO_NOTE
@@ -666,6 +749,10 @@ fi
 sign --force --options runtime --identifier local.driftglass.agent "$APP/Contents/Helpers/driftglass-agent"
 sign --force --options runtime --identifier local.driftglass.ctl "$APP/Contents/Helpers/driftglassctl"
 sign --force --options runtime --identifier local.driftglass.steamrow "$ROW_HELPER"
+# The one program besides the audio helper with an entitlement: library validation is off for it,
+# because the library it loads is signed by Valve (the helper checks that signature itself, against
+# Valve's team, before it loads the file).
+sign --force --options runtime --identifier local.driftglass.steamugc --entitlements "$WORK/steamugc.entitlements" "$UGC_HELPER"
 if [ "$WITH_AUDIO" = "1" ]; then
   # Signed as a bundle (its Info.plist is sealed with it), before the outer bundle.
   sign --force --options runtime --identifier local.driftglass.audio --entitlements "$WORK/audio.entitlements" "$AUDIO_APP"
@@ -674,20 +761,24 @@ fi
 # requirement the owner's permission is stored for, and must not follow CFBundleName.
 sign --force --options runtime --identifier local.driftglass.app "$APP"
 codesign --verify --deep --strict --verbose=2 "$APP"
-for code in "$APP" "$APP/Contents/Helpers/driftglass-agent" "$APP/Contents/Helpers/driftglassctl" "$ROW_HELPER" "$HOST" "$WM_HOST" "$AUDIO_APP"; do
+for code in "$APP" "$APP/Contents/Helpers/driftglass-agent" "$APP/Contents/Helpers/driftglassctl" "$ROW_HELPER" "$UGC_HELPER" "$HOST" "$WM_HOST" "$AUDIO_APP"; do
   [ -e "$code" ] || continue
   codesign -dv "$code" 2>&1 | grep -E "^(Identifier|CodeDirectory|Signature|Authority)" | tr '\n' ' '
   echo
 done
-# Entitlements: the audio helper has its one, every other program none (the scene hosts included,
-# since increment 8). Each scene host runs under the hardened runtime with library validation:
-# its code directory carries the runtime flag and no entitlement switches validation off.
+# Entitlements: the audio helper has its one, driftglass-steamugc its one, every other program none
+# (the scene hosts included, since increment 8). Each scene host runs under the hardened runtime
+# with library validation: its code directory carries the runtime flag and no entitlement switches
+# validation off.
 entitlement_keys() { codesign -d --entitlements - --xml "$1" 2>/dev/null | plutil -convert json -o - - 2>/dev/null | tr ',' '\n' | grep -c '"com\.apple' || true; }
 for code in "$APP" "$APP/Contents/Helpers/driftglass-agent" "$APP/Contents/Helpers/driftglassctl" "$ROW_HELPER" "$HOST" "$WM_HOST"; do
   [ -e "$code" ] || continue
   [ "$(entitlement_keys "$code")" = "0" ] || { echo "build-app: $code carries an entitlement it must not have" >&2; exit 1; }
 done
-for code in "$HOST" "$WM_HOST" "$ROW_HELPER"; do
+UGC_SIGNED_KEYS="$(codesign -d --entitlements - --xml "$UGC_HELPER" 2>/dev/null | plutil -convert json -o - - 2>/dev/null || true)"
+[ "$UGC_SIGNED_KEYS" = '{"com.apple.security.cs.disable-library-validation":true}' ] \
+  || { echo "build-app: driftglass-steamugc must carry com.apple.security.cs.disable-library-validation and nothing else; it carries: ${UGC_SIGNED_KEYS:-(none)}" >&2; exit 1; }
+for code in "$HOST" "$WM_HOST" "$ROW_HELPER" "$UGC_HELPER"; do
   [ -e "$code" ] || continue
   # Read whole first: grep -q would close the pipe early, and with pipefail that is a failure.
   code_directory="$(codesign -dv "$code" 2>&1 | grep '^CodeDirectory ' || true)"
@@ -709,7 +800,7 @@ if [ "$WITH_AUDIO" = "1" ]; then
   # the certificate.
   "$ROOT/tools/app-audio-helper.sh" check "$AUDIO_APP" ${LEAF:+"$LEAF"}
 fi
-echo "entitlements: audio helper: com.apple.security.device.audio-input only; app, agent, driftglassctl, the row helper and both scene hosts: none (hardened runtime with library validation)"
+echo "entitlements: audio helper: com.apple.security.device.audio-input only; driftglass-steamugc: com.apple.security.cs.disable-library-validation only (hardened runtime); app, agent, driftglassctl, the row helper and both scene hosts: none (hardened runtime with library validation)"
 # The designated requirements. With the identity, the WHOLE text of each is compared with the
 # expected one: the system stores a privacy permission for the requirement, so a build whose
 # requirement reads differently (another identifier because a name changed, another certificate, a
@@ -718,7 +809,8 @@ echo "entitlements: audio helper: com.apple.security.device.audio-input only; ap
 LEAF_LOWER="$(printf '%s' "$LEAF" | tr '[:upper:]' '[:lower:]')"
 for pair in "$APP|local.driftglass.app" "$AUDIO_APP|local.driftglass.audio" \
             "$APP/Contents/Helpers/driftglass-agent|local.driftglass.agent" "$APP/Contents/Helpers/driftglassctl|local.driftglass.ctl" \
-            "$ROW_HELPER|local.driftglass.steamrow" "$HOST|local.driftglass.scenehost.mirage" "$WM_HOST|local.driftglass.scenehost.wm"; do
+            "$ROW_HELPER|local.driftglass.steamrow" "$UGC_HELPER|local.driftglass.steamugc" \
+            "$HOST|local.driftglass.scenehost.mirage" "$WM_HOST|local.driftglass.scenehost.wm"; do
   code="${pair%|*}"
   identifier="${pair#*|}"
   [ -e "$code" ] || continue
@@ -768,16 +860,17 @@ LIBRARIES_IN_BUNDLE="$(find "$APP" -type f \( -name '*.dylib' -o -name '*.so' \)
 [ "$REFERENCES_OK" = "1" ] || { echo "build-app: a program of the bundle refers to something that is not of the system" >&2; exit 1; }
 echo "every reference of the $PROGRAM_COUNT programs is /usr/lib or /System; no run path leaves them; no library in the bundle"
 
-# 7. The versions. The app, the agent, its control tool and the row helper are built from three
+# 7. The versions. The app, the agent, its control tool and both Steam helpers are built from three
 # packages that each state the version; a bundle whose programs disagree is refused, unless the
 # agent side was deliberately taken from the committed state (then it is a WARNING). The scene
-# hosts say the plain version of the release (1.0.0 since round 3 of increment 11; their engines
+# hosts say the plain version of the release (1.0.0 since round 3 of increment 11, 1.1.0 since
+# the increment 12 contract, 1.1.1 since the increment 13 contract; their engines
 # keep their own in brackets), the audio helper has no --version (it is never started by a
 # build): its version is its Info.plist, checked above.
 step "versions"
 VERSIONS_OK=1
 for pair in "Driftglass|$APP/Contents/MacOS/Driftglass" "driftglass-agent|$APP/Contents/Helpers/driftglass-agent" \
-            "driftglassctl|$APP/Contents/Helpers/driftglassctl" "driftglass-steamrow|$ROW_HELPER"; do
+            "driftglassctl|$APP/Contents/Helpers/driftglassctl" "driftglass-steamrow|$ROW_HELPER" "driftglass-steamugc|$UGC_HELPER"; do
   name="${pair%%|*}"
   code="${pair#*|}"
   said="$("$code" --version 2>&1 | head -1)"
@@ -792,8 +885,8 @@ for pair in "Driftglass|$APP/Contents/MacOS/Driftglass" "driftglass-agent|$APP/C
     esac
   fi
 done
-# The scene hosts carry the plain version of the release they belong to (1.0.0; a round build
-# of 1.0.0 does not name its round in them) and their engine's own in brackets.
+# The scene hosts carry the plain version of the release they belong to (1.1.1; a round build
+# does not name its round in them) and their engine's own in brackets.
 for code in "$HOST" "$WM_HOST"; do
   if [ -f "$code" ]; then
     said="$("$code" --version 2>&1 | head -1)"
@@ -898,6 +991,15 @@ if [ "$RUN_SELFTEST" = "1" ]; then
   grep -c '^ok ' "$OUT/selftest/steamrow-check.txt" | sed 's/$/ checks ok, 0 failed (build\/selftest\/steamrow-check.txt)/'
   tail -1 "$OUT/selftest/steamrow-check.txt"
 
+  # (b2) The bundled subscribe helper: its version, its signature (runtime, the one entitlement,
+  # the identifier) and its refusals. It is in build/, not /Applications, so it never loads the
+  # Steam client's library; no subscribe or unsubscribe is ever asked.
+  step "subscribe helper of the bundle: version, signature, refusals (the Steam client's library is not loaded)"
+  "$ROOT/tools/app-steamugc-check.sh" "$UGC_HELPER" --expect-version "$VERSION_TEXT" > "$OUT/selftest/steamugc-check.txt" 2>&1 \
+    || { cat "$OUT/selftest/steamugc-check.txt" >&2; echo "build-app: the bundled subscribe helper failed its check" >&2; exit 1; }
+  grep -c '^ok ' "$OUT/selftest/steamugc-check.txt" | sed 's/$/ checks ok, 0 failed (build\/selftest\/steamugc-check.txt)/'
+  tail -1 "$OUT/selftest/steamugc-check.txt"
+
   # (c) The self-test of the application: the whole of it, then its round 1 part by itself (the
   # skeleton and «Мастерская» against the stand-in agent, an in-memory Workshop and a fake Steam
   # tree; no agent process, no launchd job, no network).
@@ -926,8 +1028,25 @@ if [ "$RUN_SELFTEST" = "1" ]; then
   mkdir -p "$OUT/selftest-round-3"
   ROUND3_STATUS=0
   DRIFTGLASS_SELFTEST_ONLY=round-3 DRIFTGLASS_SELFTEST_CERTIFICATE="$LEAF" "$APP/Contents/MacOS/Driftglass" --selftest "$OUT/selftest-round-3" || ROUND3_STATUS=$?
+  # The 1.1.0 part (the look, the themes, one-click «Подписаться», the fast Workshop, the sound
+  # rule in «Производительность») by itself, against the stand-in and a scripted helper as well.
+  step "self-test of the bundle, the 1.1.0 part by itself (shows nothing)"
+  rm -rf "$OUT/selftest-v110"
+  mkdir -p "$OUT/selftest-v110"
+  V110_STATUS=0
+  DRIFTGLASS_SELFTEST_ONLY=v110 DRIFTGLASS_SELFTEST_CERTIFICATE="$LEAF" "$APP/Contents/MacOS/Driftglass" --selftest "$OUT/selftest-v110" || V110_STATUS=$?
+  # The 1.1.1 part (the keeper's settings and service through stand-ins, the panel of a reset row,
+  # the hand-off of --steam-row-reset, «Удалить…» removing the service first) by itself, against
+  # the stand-in as well: no agent process, no launchd job, nothing on screen.
+  step "self-test of the bundle, the 1.1.1 part by itself (shows nothing)"
+  rm -rf "$OUT/selftest-v111"
+  mkdir -p "$OUT/selftest-v111"
+  V111_STATUS=0
+  DRIFTGLASS_SELFTEST_ONLY=v111 DRIFTGLASS_SELFTEST_CERTIFICATE="$LEAF" "$APP/Contents/MacOS/Driftglass" --selftest "$OUT/selftest-v111" || V111_STATUS=$?
   [ "$SELFTEST_STATUS" = "0" ] || { echo "build-app: the self-test of the bundle failed (exit $SELFTEST_STATUS; build/selftest/selftest-result.json)" >&2; exit 1; }
   [ "$ROUND_STATUS" = "0" ] || { echo "build-app: the round 1 part of the self-test failed (exit $ROUND_STATUS; build/selftest-round-1/selftest-result.json)" >&2; exit 1; }
   [ "$ROUND2_STATUS" = "0" ] || { echo "build-app: the round 2 part of the self-test failed (exit $ROUND2_STATUS; build/selftest-round-2/selftest-result.json)" >&2; exit 1; }
   [ "$ROUND3_STATUS" = "0" ] || { echo "build-app: the round 3 part of the self-test failed (exit $ROUND3_STATUS; build/selftest-round-3/selftest-result.json)" >&2; exit 1; }
+  [ "$V110_STATUS" = "0" ] || { echo "build-app: the 1.1.0 part of the self-test failed (exit $V110_STATUS; build/selftest-v110/selftest-result.json)" >&2; exit 1; }
+  [ "$V111_STATUS" = "0" ] || { echo "build-app: the 1.1.1 part of the self-test failed (exit $V111_STATUS; build/selftest-v111/selftest-result.json)" >&2; exit 1; }
 fi

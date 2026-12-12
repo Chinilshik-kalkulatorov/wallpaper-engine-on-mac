@@ -479,6 +479,12 @@ enum Schema {
 /// but Unspecified, sort `trend_year`. Source: the interface code of Wallpaper Engine 2.8.42 as read
 /// by the research of 2026-12-01 (`content/reports/research11/workshop/report.txt`).
 public enum WorkshopFilterDefaults {
+    /// 1.1.1 touch-up (the owner's word): wallpapers for a portrait (phone) display are of no
+    /// interest to him, so Driftglass hides them everywhere: the Workshop is never asked for them,
+    /// «Рекомендации» drop them, and the library's own stay on disk but are not listed.
+    public static func isPortrait(_ tag: String) -> Bool { tag.lowercased().hasPrefix("portrait") }
+    public static var portraitResolutions: [String] { resolutions.filter(isPortrait) }
+
     public static let metaKey = "browser.filterinfo.workshop"
     public static let ageGateKey = "browser.agegateconfirmed"
 

@@ -65,7 +65,7 @@ final class AppRulesPanel: NSView {
         listStack.orientation = .vertical
         listStack.alignment = .leading
         listStack.spacing = 4
-        let scroll = NSScrollView()
+        let scroll = ThinScrollView()
         let document = FlippedView()
         document.translatesAutoresizingMaskIntoConstraints = false
         listStack.translatesAutoresizingMaskIntoConstraints = false

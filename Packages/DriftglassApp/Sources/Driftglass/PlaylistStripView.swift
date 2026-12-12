@@ -119,7 +119,7 @@ final class PlaylistStripView: NSView, NSCollectionViewDataSource, NSCollectionV
     let modeLabel = NSTextField(labelWithString: "")
     let noteLabel = NSTextField(labelWithString: "")
     let collectionView = StripCollectionView()
-    private let scrollView = NSScrollView()
+    private let scrollView = ThinScrollView()
     private var stripHeight: NSLayoutConstraint?
     private(set) var view = StripView(title: Text.stripWord, toggleTitle: Text.stripAddWallpaper, options: PlaylistOptions())
     private var loadSignature: [String] = ["?"]

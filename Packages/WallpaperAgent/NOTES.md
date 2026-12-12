@@ -3239,3 +3239,95 @@ own label in the user's GUI domain, no job file; `launchctl print` said `domain 
   Both tests of that suite now wait for their child without blocking the thread, at most 10 s,
   and record an issue instead of hanging (`WindowTurnTests.ended`). The run was ended by hand;
   its log is `content/reports/r3-WallpaperAgent-fix/hung-run.log`.
+
+## 1.1.0: sound wins over a covered desktop (2026-12-09)
+
+docs/02-architecture.md, "Increment 12 contract", rule 3, and the WallpaperAgent part of the
+1.1.0 task. The owner, at the sitting: the sound stopped when another window (VS Code) covered
+the desktop. Message shapes stay version 2; the new capability is `pause-picture`. Everything is
+in the README section "1.1.0: sound wins over a covered desktop".
+
+### Decisions taken while building
+
+- **One new action, not a new rule.** `pause-picture` is a value of `whenCovered` and
+  `whenFullscreen` (the contract: «a new value "pause-picture" (picture paused, sound kept), also
+  offered for whenCovered»). It is not offered for `whenFocused`: the contract's default there is
+  `run`, and a focused application on the Mac does not hide the desktop.
+- **What "plays sound" means** is decided by the agent, not by a measurement of the output:
+  the switch, a rule's silence, the clone layout and what the content has (`ShownWallpaper
+  .hasSound`). The agent cannot hear what its own renderers play without a tap (a permission),
+  and the probe of round 2 reads only whether a *process* runs output, which for a scene host or
+  a WebKit helper says nothing about one wallpaper. So:
+  - a video: `MediaInfo.hasAudio` and a volume above 0;
+  - for every kind, nothing at a volume of 0 (review of 1.1.0: the first version checked the
+    volume only for a video, so a silent scene or page under `pause-picture` kept running at
+    10 frames a second or at full rate; `WallpaperSound.audible` now holds the rule for all);
+  - a scene: a sound layer in its description (`SceneSound`, the loose file or the package entry,
+    read once in a detached task at `set`); unreadable counts as sounding, so a scene is never
+    silenced by a reading error;
+  - a web page: always (its sound cannot be known before it plays). Keeping a covered page
+    running costs little: WebKit throttles a covered window by itself (increment 3).
+- **Scenes are not paused for `pause-picture`.** The wm engine's `owe_scene_wallpaper_set_paused`
+  stops the scene's sound output as well (its own tests: "a wallpaper that arrives paused is
+  silent too", "stream position frozen while paused"), and the scene-host protocol has no
+  request that stops only the drawing. Adding one is work in SceneHostKit and SceneHostWM, which
+  this task did not own. The nearest thing that works here: the host plays on and is asked for at
+  most 10 frames a second (`setOptions` `fps`, live, nothing loaded again) while the picture is
+  held, and for its own rate afterwards. 10 is the lowest value of the rule `fps`; script-driven
+  sounds keep a timing within 100 ms.
+- **Videos play on untouched** (gapless by construction). Disabling the `AVPlayerItemTrack` of the
+  video or hiding the layer were not taken: either could cost a gap or a black frame when the
+  desktop shows again, and the window server does not composite a covered window anyway.
+- **The cover keeps its own path.** `whenCovered` reaches the pause policy through
+  `syncOcclusion` (as before), now with `PlaybackRules.coverHolds(action, audible:)`; the full
+  screen goes through `RuleOutcome.holds` as before. A rule that mutes, `audioOutput` off, the
+  owner's `mute` or a silent clone copy make `audible` false, and the rule holds as `pause`.
+  When `playsSound` changes the session looks at the cover again and asks the controller to look
+  at the rules (`onSoundChange`), deferred one turn of the main actor so that it never runs inside
+  a change.
+- **The migration** is one mark in `agent-state.json` (`soundRulesMigration`), set at the agent's
+  first start of 1.1.0 whether or not rules were saved; the file is written at once only when
+  saved rules were moved. Only the three rules of the contract move.
+- **Tests that relied on the old default** (`whenCovered` pause) now set `whenCovered=pause` first:
+  `ClicksEndToEndTests` (two), `ReviewFourEndToEndTests.aFadeWaitsForAHostThatIsBeingStartedAgain`,
+  `RoundThreeEndToEndTests` (the covered application rule), `PlaylistEndToEndTests
+  .pauseWhenCoveredFalseKeepsACoveredWallpaperPlaying`; `aTimerChangesOnlyAfterTheTimeTheWallpaperWasSeen`
+  now expects a covered wallpaper to play (its time still stands still: nobody sees it).
+
+### Review of 1.1.0 (2026-12-09)
+
+- **Volume 0 is silence for every kind** (medium finding). `ShownWallpaper.hasSound` asks
+  `WallpaperSound.audible` (AgentCore, unit-tested); a scene or a page at `volume=0` under
+  `pause-picture` is held as a whole (reason `fullscreen` or `occluded`), and plays on again with
+  its picture held when the volume rises. `set-options` replaces `current`, whose `didSet` runs
+  `soundMayHaveChanged`, so the rules are looked at again at once.
+- **A held picture is reported only where it is held** (low finding). The renderer says it:
+  `WallpaperRenderer.holdsPicture` (default false; `SceneRenderer` true only while its host runs
+  and takes `fps`). `state.displays[].playback` now carries `soundKeptBy` (the rules that keep the
+  wallpaper playing for its sound, what the first version called `pictureHeldBy`) and
+  `pictureHeldBy` only while `holdsPicture` is true (`PlaybackRuleState.reporting(pictureHeld:)`,
+  applied when the display state is built). `renderer.scene.pictureHeld` follows `holdsPicture`.
+  The agent's log and `driftglassctl status` are worded by what happened ("the sound plays on;
+  the picture is not held, the wallpaper plays on as it is" for a video or a page).
+
+### Measured (2026-12-09, debug build)
+
+- `tools/swift-test.sh Packages/WallpaperAgent`: 890 tests in 110 suites passed in 1022 s (log
+  `content/reports/v110-agent/full-test-1.txt`). The new suites: `SoundWinsTests` 7 tests;
+  `SoundWinsEndToEndTests` 3 tests (14.4 s, 81.6 s and 103.4 s in the full run, most of it
+  waiting for a window turn; 2.1 s, 0.5 s and 0.5 s run alone).
+- The test host under the full-screen hook: the host stays `running`, `scene.frameRate` goes from
+  30 to 10 and back to 30, `hostStarts` does not change (nothing loaded again).
+
+### Not verified by a run
+
+- That the owner hears no gap: no test plays sound (rule of this machine). The end-to-end tests
+  use the engine-less test host, which makes none; what they prove is that nothing is paused,
+  muted or loaded again, that frames go on arriving and that the switch, the volume and the
+  rules' silence stay.
+- That the wm engine keeps a scene's sound steady at 10 frames a second: miniaudio plays on its
+  own thread, so it should; not measured with a real scene and real sound.
+- A video and a web page under `pause-picture`: they take no action of their own (they play on),
+  so nothing new runs for them; not run with sound for the reason above.
+- The cost on this Mac of a covered scene that plays at full rate under the new default
+  `whenCovered` run: not measured; it is what Wallpaper Engine does on Windows.

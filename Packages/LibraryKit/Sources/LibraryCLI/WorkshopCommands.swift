@@ -64,7 +64,7 @@ extension LibraryCLI {
     }
 
     static func workshop(_ raw: [String], _ context: Context) async throws {
-        guard let action = raw.first else { throw UsageError(message: "workshop needs an action: browse, item, author, filter, check or parse") }
+        guard let action = raw.first else { throw UsageError(message: "workshop needs an action: browse, item, author, filter, check, parse or speed") }
         let rest = Array(raw.dropFirst())
         switch action {
         case "browse": try await workshopBrowse(rest, context)
@@ -73,6 +73,7 @@ extension LibraryCLI {
         case "filter": try workshopFilter(rest, context)
         case "check": try await workshopCheck(rest, context)
         case "parse": try workshopParse(rest, context)
+        case "speed": try await workshopSpeed(rest, context)
         default: throw UsageError(message: "unknown workshop action \(action)")
         }
     }
@@ -327,5 +328,91 @@ extension LibraryCLI {
         default:
             throw UsageError(message: "workshop parse reads browse, item or author pages")
         }
+    }
+}
+
+// MARK: speed (1.1.0)
+
+/// What `workshop speed` measured.
+public struct WorkshopSpeedReport: Codable, Sendable {
+    public struct Picture: Codable, Sendable {
+        public var index: Int
+        public var bytes: Int?
+        public var fileExtension: String?
+        public var milliseconds: Int
+        public var fromCache: Bool
+        public var error: String?
+    }
+
+    public var address: String
+    public var pageMilliseconds: Int
+    public var pageFromCache: Bool
+    public var tiles: Int
+    public var pictures: [Picture]
+    /// From the first picture asked to the last one there.
+    public var picturesMilliseconds: Int
+    /// Attempts the transport started (every `Range` part counts); nil for a transport of a test.
+    public var requestsStarted: Int?
+}
+
+extension LibraryCLI {
+    static func milliseconds(_ duration: Duration) -> Int {
+        Int((Double(duration.components.seconds) * 1000 + Double(duration.components.attoseconds) / 1e15).rounded())
+    }
+
+    /// One page and the first frames of its first thumbnails rated Everyone, timed through the
+    /// catalogue and the real transport (two lanes, ranges). Approved is always required. With
+    /// `--cache` the disk cache of that folder is used (run twice to see a warm start).
+    static func workshopSpeed(_ raw: [String], _ context: Context) async throws {
+        let arguments = try Arguments(raw, flags: queryFlags, values: queryValues.union(["--pictures", "--requests", "--cache"]))
+        guard arguments.positional.isEmpty else { throw UsageError(message: "workshop speed takes options only") }
+        var query = try workshopQuery(arguments, context)
+        if !query.requiredTags.contains("Approved") { query.requiredTags.append("Approved") }
+        let wanted = try arguments.int("--pictures", range: 0...29) ?? 6
+        let budget = try arguments.int("--requests", range: 1...30) ?? 30
+        let transport = workshopTransport(context, budget: budget)
+        var configuration = WorkshopCatalog.Configuration()
+        configuration.now = context.environment.now
+        if let folder = arguments.value("--cache") {
+            configuration.diskCache = WorkshopDiskCache(directory: URL(fileURLWithPath: (folder as NSString).expandingTildeInPath, isDirectory: true),
+                                                        now: context.environment.now)
+        }
+        let catalog = WorkshopCatalog(transport: transport, configuration: configuration)
+        let clock = ContinuousClock()
+        let pageStart = clock.now
+        let page = try await catalog.browse(query, policy: .normal, priority: .interactive)
+        let pageTime = milliseconds(pageStart.duration(to: clock.now))
+        let addresses = Array(page.items.filter { $0.contentRating == "Everyone" }.compactMap(\.thumbnailURL).prefix(wanted))
+        let picturesStart = clock.now
+        var pictures: [WorkshopSpeedReport.Picture] = []
+        await withTaskGroup(of: WorkshopSpeedReport.Picture.self) { group in
+            for (index, address) in addresses.enumerated() {
+                group.addTask {
+                    let held = await catalog.cachedPicture(address: address) != nil
+                    let start = clock.now
+                    do {
+                        let picture = try await catalog.picture(address: address, purpose: .tile, priority: .visible)
+                        return WorkshopSpeedReport.Picture(index: index, bytes: picture.data.count, fileExtension: picture.fileExtension,
+                                                           milliseconds: LibraryCLI.milliseconds(start.duration(to: clock.now)), fromCache: held, error: nil)
+                    } catch {
+                        return WorkshopSpeedReport.Picture(index: index, bytes: nil, fileExtension: nil, milliseconds: LibraryCLI.milliseconds(start.duration(to: clock.now)),
+                                                           fromCache: held, error: "\(error)")
+                    }
+                }
+            }
+            for await picture in group { pictures.append(picture) }
+        }
+        pictures.sort { $0.index < $1.index }
+        let started: Int? = (transport as? WorkshopNetworkTransport) != nil ? await (transport as! WorkshopNetworkTransport).startedRequests : nil
+        let report = WorkshopSpeedReport(address: page.address, pageMilliseconds: pageTime, pageFromCache: page.fromCache, tiles: page.items.count,
+                                         pictures: pictures, picturesMilliseconds: milliseconds(picturesStart.duration(to: clock.now)), requestsStarted: started)
+        let out = context.output
+        try out.emit(report)
+        out.say("page: \(report.pageMilliseconds) ms\(report.pageFromCache ? " (cache)" : ""), \(report.tiles) tiles")
+        for picture in pictures {
+            out.say("picture \(picture.index + 1): \(picture.milliseconds) ms, \(picture.bytes.map { "\($0) bytes" } ?? "-") \(picture.fileExtension ?? "")\(picture.fromCache ? " (cache)" : "")\(picture.error.map { " " + $0 } ?? "")")
+        }
+        out.say("pictures: \(report.picturesMilliseconds) ms in all; requests started: \(report.requestsStarted.map(String.init) ?? "-")")
+        if pictures.contains(where: { $0.error != nil }) { out.raise(exitPartial) }
     }
 }

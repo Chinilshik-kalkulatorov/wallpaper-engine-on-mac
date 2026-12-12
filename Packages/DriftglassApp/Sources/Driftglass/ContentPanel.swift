@@ -22,7 +22,7 @@ final class FlippedView: NSView {
 /// controller, so the self-test can press the same controls.
 @MainActor
 final class ContentPanel: NSView {
-    let scrollView = NSScrollView()
+    let scrollView = ThinScrollView()
     /// Everything the panel shows, at its full height (the scroll view shows a part of it).
     let document = FlippedView()
     private let stack = NSStackView()

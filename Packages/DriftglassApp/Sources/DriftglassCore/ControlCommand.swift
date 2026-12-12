@@ -16,9 +16,9 @@ import LibraryKit
 //
 // The command talks to the running wallpapers (the agent) through the control socket; it starts
 // nothing, opens no window and takes no instance lock. Exit codes: 0 done, 1 refused (the reason
-// on standard error), 2 the wallpapers do not run, 64 a usage error. `hideIcons` and `showIcons`
-// answer 64 with the reason: hiding the desktop icons needs the Finder setting, which a binding
-// rule of this project leaves alone.
+// on standard error), 2 the wallpapers do not run, 64 a usage error. Since 1.1.1 `hideIcons` and
+// `showIcons` switch the agent's rule `hideIcons`: the wallpaper windows go above the Finder's
+// desktop icons, or back behind them. The Finder and its settings are not touched.
 
 public struct ControlCommand: Equatable, Sendable {
     public enum Verb: String, CaseIterable, Sendable {
@@ -73,7 +73,6 @@ public struct ControlCommand: Equatable, Sendable {
         guard let verb = Verb.allCases.first(where: { $0.rawValue.lowercased() == word.lowercased() }) else {
             return .usage(Text.controlUsage(Text.controlUnknownVerb(DisplayText.clean(word, limit: 40))))
         }
-        if verb == .hideIcons || verb == .showIcons { return .usage(Text.controlIconsRefused) }
         var command = ControlCommand(verb: verb)
         var index = start + 2
         while index < arguments.count {
@@ -213,7 +212,10 @@ public final class ControlRunner {
         case .applyProperties:
             return await applyProperties(command.properties ?? "", display: display, state: state)
         case .hideIcons, .showIcons:
-            return ControlOutcome(code: ControlCommand.Exit.usage, error: Text.controlIconsRefused)
+            guard let change = try? AgentRequest.setRules(["hideIcons": .bool(command.verb == .hideIcons)]) else {
+                return ControlOutcome(code: ControlCommand.Exit.refused, error: Text.controlIconsRefused)
+            }
+            return await send(change)
         }
     }
 

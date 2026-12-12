@@ -115,7 +115,7 @@ final class WMHost: @unchecked Sendable {
     static let engineVersion = "a27c032+driftglass.6"
     /// The version of this program, the one of the Driftglass release it belongs to
     /// (`driftglass-scenehost-wm --version`).
-    static let hostVersion = "1.0.0"
+    static let hostVersion = "1.1.1"
     /// The panel of this Mac. Never the 2x backing size.
     static let maximumWidth = 2560
     static let maximumHeight = 1664

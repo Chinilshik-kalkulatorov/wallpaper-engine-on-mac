@@ -50,8 +50,44 @@ public struct SettingsView: Equatable, Sendable {
     /// Round 3: a `file` or `directory` property of this web wallpaper takes a file or folder of
     /// this Mac (the agent lists `web-user-files`): its row offers «Выбрать…».
     public var offersFileProperties = false
+    /// 1.1.1 touch-up: the head of the details as Wallpaper Engine shows it; nil for a file that
+    /// is not from the Workshop.
+    public var head: DetailsHead?
+    /// The heart of the details: any wallpaper can be a favourite.
+    public var isFavourite = false
+    /// 1.1.1 touch-up: the Steam client lists a subscription to this Workshop file (the tile's
+    /// own word); the details then say «✓ Вы подписаны», otherwise «Подписаться».
+    public var isSubscribed = false
+    /// 1.1.1 touch-up: its author removed it from the Workshop (the red mark of the tile).
+    public var isGoneFromWorkshop = false
 
     public var isShowing: Bool { !showingOn.isEmpty }
+}
+
+/// The head of the details of an installed Workshop file (1.1.1 touch-up, the Windows look): the
+/// author with the avatar and the number of the author's files, the trophy, the stars.
+public struct DetailsHead: Sendable, Equatable {
+    /// The author's name; nil while it is not known (the public Steam id is then shown).
+    public var authorName: String?
+    public var authorID: String?
+    public var avatarAddress: String?
+    /// How many files the author has in the Workshop (the page «Другие работы автора» says it).
+    public var authorWorks: Int?
+    public var approved = false
+    /// 0 to 5; nil while Steam has too few ratings or none was read.
+    public var stars: Int?
+    public var ratingCount: Int64?
+
+    public init(authorName: String? = nil, authorID: String? = nil, avatarAddress: String? = nil, authorWorks: Int? = nil, approved: Bool = false,
+                stars: Int? = nil, ratingCount: Int64? = nil) {
+        self.authorName = authorName
+        self.authorID = authorID
+        self.avatarAddress = avatarAddress
+        self.authorWorks = authorWorks
+        self.approved = approved
+        self.stars = stars
+        self.ratingCount = ratingCount
+    }
 }
 
 extension AppModel {
@@ -114,6 +150,10 @@ extension AppModel {
                                     showingOn: [], soundOn: false, offersNetwork: false, networkAllowed: false, network: nil,
                                     hasSavedProperties: false, note: nil, playback: PlaybackView(), notPlayable: Text.windowsProgramNote)
             view.workshop = subject.workshop
+            view.head = detailsHead(subject.workshop)
+            let entry = items.first(where: { $0.id == subject.key })
+            view.isFavourite = entry?.isFavourite ?? subject.workshop?.isFavourite ?? false
+            view.isSubscribed = entry?.isSubscribed ?? false
             return view
         }
         var view = SettingsView(
@@ -130,6 +170,11 @@ extension AppModel {
         // it runs); the files' for a scene that does not.
         view.readsAudio = showing.contains { $0.wallpaper?.readsAudio == true } || (shown?.readsAudio == nil && kind == .scene && subject.readsAudioByFiles)
         view.workshop = subject.workshop
+        view.head = detailsHead(subject.workshop)
+        let entry = items.first(where: { $0.id == subject.key })
+        view.isFavourite = entry?.isFavourite ?? subject.workshop?.isFavourite ?? false
+        view.isSubscribed = entry?.isSubscribed ?? false
+        view.isGoneFromWorkshop = entry?.isGoneFromWorkshop ?? false
         view.presets = subject.presets
         view.canSearchPresets = workshopSite.presetSearchAddress(title: subject.title) != nil
         view.offersFileProperties = kind == .web && subject.folderPath != nil && snapshot?.can(RoundThreeCapability.webUserFiles) == true
@@ -157,6 +202,46 @@ extension AppModel {
         }
     }
 
+    /// The head of the details from what the library holds and what the item page said.
+    func detailsHead(_ details: WorkshopDetails?) -> DetailsHead? {
+        guard let details else { return nil }
+        let page = installedItemPages[details.workshopID]
+        let creator = page?.creator ?? details.author
+        let name = (page?.authorName ?? details.authorName).map { DisplayText.clean($0, limit: 80) }.flatMap { $0.isEmpty ? nil : $0 }
+        var stars = page?.ratingStars
+        if stars == nil, let rating = details.starRating, rating >= 0 { stars = Int(rating.rounded()) }
+        return DetailsHead(authorName: name, authorID: creator, avatarAddress: page?.authorAvatarURL,
+                           authorWorks: creator.flatMap { workshop.authorCounts[$0] },
+                           approved: details.approved || page?.isApproved == true, stars: stars.map { min(5, max(0, $0)) }, ratingCount: page?.ratingCount)
+    }
+
+    /// 1.1.1 touch-up: the item page of an installed Workshop file, for the head of its details
+    /// (author, avatar, stars) and the number of the author's files. What the catalogue holds (up
+    /// to 7 days) shows at once; Steam is asked once a run per file, behind what he looks at, and
+    /// only when that is older than its fresh hour.
+    func loadInstalledItemPage(_ key: String) async {
+        guard settingsItemID == key, let id = settingsSubject?.workshop?.workshopID else { return }
+        let catalog = library.catalog
+        if let held = await catalog.cachedDetails(id: id) {
+            if installedItemPages[id] != held {
+                installedItemPages[id] = held
+                changed()
+            }
+            await learnAuthorCount(held.creator ?? settingsSubject?.workshop?.author)
+            if !(held.staleness?.isStale ?? false) { return }
+        }
+        guard installedItemPagesAsked.insert(id).inserted else { return }
+        do {
+            let fresh = try await catalog.details(id: id, policy: .normal, priority: .prefetch)
+            installedItemPages[id] = fresh
+            changed()
+            await learnAuthorCount(fresh.creator ?? settingsSubject?.workshop?.author)
+        } catch {
+            // The head shows what the library knows; the file is not asked again in this run.
+            await learnAuthorCount(settingsSubject?.workshop?.author)
+        }
+    }
+
     func showSettings(itemID: String?) async {
         guard itemID != settingsItemID || (itemID != nil && settingsSubject == nil) else { return }
         withdrawRefusal(unlessFor: itemID)
@@ -172,6 +257,7 @@ extension AppModel {
             changed()
         }
         await loadSettingsSubject(itemID)
+        if fetchesInstalledItemPages { await loadInstalledItemPage(itemID) }
     }
 
     /// The subject of an action: the one in the panel when it is the same wallpaper, otherwise read

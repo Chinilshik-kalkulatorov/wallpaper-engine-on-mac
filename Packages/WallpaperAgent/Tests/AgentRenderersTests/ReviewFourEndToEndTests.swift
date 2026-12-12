@@ -249,6 +249,9 @@ struct ReviewFourEndToEndTests {
     @Test func aFadeWaitsForAHostThatIsBeingStartedAgain() async throws {
         let agent = try agent(["DRIFTGLASS_TEST_SCENEHOST_ARGS": "--fault slow-load=1500", "DRIFTGLASS_SCENE_IDLE_SECONDS": "0.5"])
         try await agent.start(["--no-restore"])
+        // 1.1.0: a covered wallpaper plays on by default (whenCovered run); this test is about one
+        // that the cover holds.
+        #expect(try await agent.request(["set-rules", "whenCovered=pause"]).reply.ok)
         let reply = try setPlaylist(agent, ["name": "R", "items": [try scene(agent, "r0"), try scene(agent, "r1", colour: "0 0 1")],
                                             "transition": "fade", "transitionSeconds": 0.5])
         #expect(reply.ok)

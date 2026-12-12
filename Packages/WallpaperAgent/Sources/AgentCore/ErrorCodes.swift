@@ -177,6 +177,13 @@ public enum AgentCapability: String, CaseIterable, Sendable {
     case resetWebStorage = "reset-web-storage"
     /// Round 3: `transition` and `transitionSeconds` of `set` («Выцветание»).
     case setTransition = "set-transition"
+    /// 1.1.0 (contract rule 3, «sound wins over a covered desktop»): the action `pause-picture`
+    /// of `whenCovered` and `whenFullscreen` (the picture is held, the sound plays on; a
+    /// wallpaper without sound is held), the defaults `whenCovered` run and `whenFullscreen`
+    /// pause-picture, the saved rules moved to them once, `state.displays[].playback
+    /// .soundKeptBy` and `.pictureHeldBy` (only where the picture really is held),
+    /// `renderer.scene.pictureHeld`.
+    case pausePicture = "pause-picture"
 
     /// What an agent announces: every name, except `scene` when no scene host can be started
     /// (no executable where the agent looks for one), because every scene `set` would then fail

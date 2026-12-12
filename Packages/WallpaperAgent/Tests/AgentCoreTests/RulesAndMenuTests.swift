@@ -8,15 +8,16 @@ struct RulesTests {
 
     @Test func theRulesHaveTheContractDefaultsAndChangeOnlyTheNamesGiven() throws {
         let defaults = AgentRules()
-        #expect(defaults == AgentRules(onBattery: .keep, lowPowerMode: .keep, fps: 30, sceneScale: 1, pauseWhenCovered: true))
+        // 1.1.0 (contract rule 3): a covered wallpaper plays on by default (`whenCovered` run).
+        #expect(defaults == AgentRules(onBattery: .keep, lowPowerMode: .keep, fps: 30, sceneScale: 1, pauseWhenCovered: false))
         let object = try #require(try JSONSerialization.jsonObject(with: JSONEncoder().encode(defaults)) as? [String: Any])
         #expect(Set(object.keys) == Set(AgentRules.names), "state.rules reports every name")
         let changed = try Self.changes(["onBattery": "pause", "fps": 24]).get().applied(to: defaults)
         #expect(changed == AgentRules(onBattery: .pause, fps: 24))
-        let more = try Self.changes(["sceneScale": 0.75, "pauseWhenCovered": false, "lowPowerMode": "pause"]).get().applied(to: changed)
-        #expect(more == AgentRules(onBattery: .pause, lowPowerMode: .pause, fps: 24, sceneScale: 0.75, pauseWhenCovered: false))
+        let more = try Self.changes(["sceneScale": 0.75, "pauseWhenCovered": true, "lowPowerMode": "pause"]).get().applied(to: changed)
+        #expect(more == AgentRules(onBattery: .pause, lowPowerMode: .pause, fps: 24, sceneScale: 0.75, pauseWhenCovered: true))
         // Round 2 of 1.0.0: `pauseWhenCovered` is the old spelling of `whenCovered`, and differences name the new one.
-        #expect(more.differences(from: changed) == ["lowPowerMode", "sceneScale", "whenCovered"] && more.whenCovered == .run)
+        #expect(more.differences(from: changed) == ["lowPowerMode", "sceneScale", "whenCovered"] && more.whenCovered == .pause)
         // Null: back to the default.
         let reset = try Self.changes(["fps": NSNull(), "onBattery": NSNull()]).get().applied(to: more)
         #expect(reset.fps == 30 && reset.onBattery == .keep && reset.sceneScale == 0.75)
@@ -145,13 +146,13 @@ struct StatusMenuTests {
     static func titles(_ entries: [MenuEntry]) -> [String] { entries.map { $0.separator ? "—" : $0.title } }
 
     /// The menu of Wallpaper Engine's tray icon, in its words and its order (increment 11).
-    static let windowEntries = ["Сменить обои", "Изменить заставку", "—", "Открыть Мастерскую", "Настройки", "—", "Помощь и FAQ", "—"]
+    static let windowEntries = ["Сменить обои", "Изменить заставку", "—", "Открыть Мастерскую", "Настройки", "—", "Скрыть значки рабочего стола", "—"]
 
     @Test func withoutAWallpaperTheMenuSaysSoAndOffersNothingThatCannotAct() {
         let entries = StatusMenu.entries(state: Self.state([Self.display(1)]), appBundle: nil)
         #expect(Self.titles(entries) == ["Обои не выбраны: видны системные обои"] + Self.windowEntries + ["Выкл. звук", "Пауза", "—", "Выход"])
         // A development build belongs to no application: nothing that opens its window can act.
-        #expect(entries.filter { $0.enabled && $0.action != nil }.map(\.action) == ["help", "quit"])
+        #expect(entries.filter { $0.enabled && $0.action != nil }.map(\.action) == ["hide-icons", "quit"])
         #expect(entries.first { $0.action == "show-installed" }?.detail == MenuText.noApplication)
         #expect(entries[0].action == nil && !entries[0].enabled, "the first line is grey and does nothing")
     }
@@ -163,14 +164,61 @@ struct StatusMenuTests {
         let state = Self.state([Self.display(1, wallpaper: Self.wallpaper("Море"), playing: true, playlist: playlist)])
         let entries = StatusMenu.entries(state: state, appBundle: bundle)
         #expect(Self.titles(entries) == ["«Море» — играют"] + Self.windowEntries + ["Вкл. звук", "Пауза", "Следующие обои", "—", "Выход"])
-        #expect(entries.compactMap(\.action) == ["show-installed", "show-screensaver", "show-workshop", "show-settings", "help",
+        #expect(entries.compactMap(\.action) == ["show-installed", "show-screensaver", "show-workshop", "show-settings", "hide-icons",
                                                  "sound-on", "pause", "next", "quit"])
         #expect(entries.filter { $0.action != nil }.allSatisfy { $0.enabled })
         // What the menu used to list line by line is the tooltip of the grey line.
         #expect(entries[0].detail == "«Море»\nИграют\nПлейлист «Вечер»: 3 из 12\nСледующая смена через 4 мин")
         #expect(StatusMenu.details(state) == ["«Море»", "Играют", "Плейлист «Вечер»: 3 из 12", "Следующая смена через 4 мин"])
         #expect(!entries.contains { $0.title.contains("Driftglass") || $0.title.lowercased().contains("агент") })
-        #expect(entries.allSatisfy { $0.checked == nil }, "no entry is a switch")
+        #expect(entries.filter { $0.checked != nil }.map(\.title) == [MenuText.hideIcons], "the one switch is «Скрыть значки рабочего стола»")
+        #expect(entries.first { $0.title == MenuText.hideIcons }?.checked == false)
+    }
+
+    /// 1.1.1: «Скрыть значки рабочего стола» in place of «Помощь и FAQ»: a switch over the rule
+    /// `hideIcons`, which is off by default, kept in the saved rules and set with `set-rules`.
+    @Test func theSwitchOfTheDesktopIconsFollowsTheRuleHideIcons() throws {
+        #expect(AgentRules().hideIcons == false)
+        #expect(AgentRules.names.last == "hideIcons")
+        // A file of rules from before 1.1.1 has no `hideIcons`: off.
+        let old = try JSONDecoder().decode(AgentRules.self, from: Data(#"{"fps":24,"clicks":false}"#.utf8))
+        #expect(old.hideIcons == false && old.fps == 24 && old.clicks == false)
+        var on = AgentRules()
+        on.hideIcons = true
+        let again = try JSONDecoder().decode(AgentRules.self, from: JSONEncoder().encode(on))
+        #expect(again.hideIcons && again.text(of: "hideIcons") == "true" && again.differences(from: AgentRules()) == ["hideIcons"])
+        // `set-rules`: true and false set it, null puts it back, anything else is refused.
+        let changes = try RuleChanges.parse(["hideIcons": true]).get()
+        #expect(changes.hideIcons == true && changes.applied(to: AgentRules()).hideIcons)
+        #expect(try RuleChanges.parse(["hideIcons": NSNull()]).get().applied(to: on).hideIcons == false)
+        if case .success = RuleChanges.parse(["hideIcons": "yes"]) { Issue.record("a string is no switch") }
+        #expect(changes.jsonObject["hideIcons"] as? Bool == true)
+        // The menu: unticked «hide-icons» while off, ticked «show-icons» while on.
+        var state = Self.state([Self.display(1)])
+        state.rules = AgentRules()
+        var entry = StatusMenu.entries(state: state, appBundle: nil).first { $0.title == MenuText.hideIcons }
+        #expect(entry?.action == "hide-icons" && entry?.checked == false && entry?.enabled == true)
+        state.rules = on
+        entry = StatusMenu.entries(state: state, appBundle: nil).first { $0.title == MenuText.hideIcons }
+        #expect(entry?.action == "show-icons" && entry?.checked == true)
+        #expect(!StatusMenu.entries(state: state, appBundle: nil).contains { $0.title.contains("FAQ") || $0.action == "help" })
+    }
+
+    /// 1.1.1 touch-up: a scene is never drawn faster than the screen shows pictures (his MacBook
+    /// Air shows 60 a second; the limit 120 made the host and WindowServer do twice the work).
+    @Test func aSceneIsDrawnNoFasterThanTheScreenShows() {
+        #expect(SceneFrameRate.effective(option: 120, displayMaximum: 60) == 60)
+        #expect(SceneFrameRate.effective(option: 30, displayMaximum: 60) == 30)
+        #expect(SceneFrameRate.effective(option: 120, displayMaximum: 120) == 120)
+        #expect(SceneFrameRate.effective(option: 144, displayMaximum: nil) == 144)
+        #expect(SceneFrameRate.effective(option: 90, displayMaximum: 0) == 90)
+        var target = RenderTarget(pointWidth: 1470, pointHeight: 956, scale: 2, frameRate: 120)
+        #expect(target.displayMaximumFPS == nil)
+        target.displayMaximumFPS = 60
+        #expect(SceneFrameRate.effective(option: target.frameRate, displayMaximum: target.displayMaximumFPS) == 60)
+        let screen = DisplayDescription(id: 1, uuid: nil, name: "Built-in", frame: DisplayFrame(x: 0, y: 0, width: 1470, height: 956), backingScale: 2,
+                                        panelPixels: nil, main: true, builtin: true, maximumFramesPerSecond: 60)
+        #expect(screen.maximumFramesPerSecond == 60)
     }
 
     @Test func theEntriesThatOpenTheWindowStartTheBundleAtTheirPlace() {
@@ -180,8 +228,8 @@ struct StatusMenuTests {
         #expect(StatusMenu.opening(action: "show-workshop", appBundle: bundle)?.arguments == ["--show", "workshop"])
         #expect(StatusMenu.opening(action: "show-settings", appBundle: bundle)?.arguments == ["--show", "settings"])
         #expect(StatusMenu.opening(action: "show-installed", appBundle: nil) == nil, "nothing to open without the bundle")
-        // The help pages are Wallpaper Engine's own, opened in the browser: no application, no argument.
-        #expect(StatusMenu.opening(action: "help", appBundle: nil) == MenuOpening(url: "https://help.wallpaperengine.io/"))
+        // 1.1.1: «Помощь и FAQ» is gone; the switch of the icons opens nothing.
+        #expect(StatusMenu.opening(action: "help", appBundle: bundle) == nil && StatusMenu.opening(action: "hide-icons", appBundle: bundle) == nil)
         #expect(StatusMenu.opening(action: "pause", appBundle: bundle) == nil && StatusMenu.opening(action: "quit", appBundle: bundle) == nil)
         // Every place an entry opens is one the application takes after --show.
         #expect(Set(StatusMenu.places.values).isSubset(of: Set(StatusMenu.knownPlaces)))
@@ -247,7 +295,7 @@ struct StatusMenuTests {
         // Nothing the menu can show names the codename or calls the program an agent.
         var texts = [MenuText.noWallpaper, MenuText.playlistNothingShown, MenuText.blankPicture, MenuText.blankPictureTrying,
                      MenuText.noApplication, MenuText.changeWallpaper, MenuText.changeScreensaver, MenuText.openWorkshop,
-                     MenuText.settings, MenuText.help, MenuText.soundOn, MenuText.soundOff, MenuText.pause, MenuText.resume, MenuText.next]
+                     MenuText.settings, MenuText.hideIcons, MenuText.soundOn, MenuText.soundOff, MenuText.pause, MenuText.resume, MenuText.next]
         texts += ErrorCode.allCases.map { MenuText.error(code: $0.rawValue) }
         texts += PauseReason.allCases.map { MenuText.reason($0.rawValue) }
         texts += [AudioStatus.Summary.off, .listening, .waitingForPermission, .noPermission, .nobodyListens, .noSource, .failed].map(MenuText.audio)

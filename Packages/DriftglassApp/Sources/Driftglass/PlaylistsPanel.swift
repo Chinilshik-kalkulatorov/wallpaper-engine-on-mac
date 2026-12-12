@@ -13,8 +13,8 @@ final class PlaylistsPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
 
     let listTable = NSTableView()
     let itemsTable = NSTableView()
-    private let listScroll = NSScrollView()
-    private let itemsScroll = NSScrollView()
+    private let listScroll = ThinScrollView()
+    private let itemsScroll = ThinScrollView()
     let newButton = NSButton(title: Text.playlistNew, target: nil, action: nil)
     let fromCollectionPopup = NSPopUpButton(frame: .zero, pullsDown: true)
     let renameButton = NSButton(title: Text.buttonRenamePlaylist, target: nil, action: nil)

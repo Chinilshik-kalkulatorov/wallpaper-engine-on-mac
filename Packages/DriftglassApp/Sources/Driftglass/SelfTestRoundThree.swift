@@ -403,7 +403,13 @@ extension SelfTest {
 
         // MARK: «Установлено ▾ → Настроить заставку»
 
-        let chose = await pick3(window.installedMenuButton, Text.installedMenuScreensaver)
+        // 1.1.0: the menu is the tab's own («Установлено ▾» inside the tab bar).
+        let tabMenu = window.tabBar.menu()
+        var chose = false
+        if let item = tabMenu.items.first(where: { $0.title == Text.installedMenuScreensaver }), item.isEnabled, let action = item.action {
+            chose = NSApp.sendAction(action, to: item.target, from: item)
+            await settle()
+        }
         window.screensaverModeControl.selectedSegment = 1
         await press3(window.screensaverModeControl)
         window.grid.click(itemID: clip.id)
@@ -444,9 +450,15 @@ extension SelfTest {
         let paused = await runner.run(ControlCommand(verb: .pause))
         let shown = await runner.run(ControlCommand(verb: .getWallpaper))
         let played = await runner.run(ControlCommand(verb: .play))
-        check(label + "-control pause, getWallpaper and play against the wallpapers; hideIcons answers 64 with the reason", paused.code == 0 && played.code == 0
-            && shown.output == model.displays.first?.wallpaper?.source && ControlCommand.parse(["-control", "hideIcons"]) == .usage(Text.controlIconsRefused),
-              "pause \(paused.code), play \(played.code)")
+        check(label + "-control pause, getWallpaper and play against the wallpapers", paused.code == 0 && played.code == 0
+            && shown.output == model.displays.first?.wallpaper?.source, "pause \(paused.code), play \(played.code)")
+        // 1.1.1: hideIcons and showIcons switch the agent's rule `hideIcons`.
+        let hid = await runner.run(ControlCommand(verb: .hideIcons))
+        let hideRule = (agent.lastRequest(named: "set-rules")?["rules"] as? [String: Any])?["hideIcons"] as? Bool
+        let showedIcons = await runner.run(ControlCommand(verb: .showIcons))
+        let showRule = (agent.lastRequest(named: "set-rules")?["rules"] as? [String: Any])?["hideIcons"] as? Bool
+        check(label + "-control hideIcons and showIcons send the rule hideIcons to the wallpapers", hid.code == 0 && hideRule == true
+            && showedIcons.code == 0 && showRule == false, "hide \(hid.code) \(hideRule.map(String.init) ?? "nil"), show \(showedIcons.code) \(showRule.map(String.init) ?? "nil")")
 
         // MARK: «Сбросить настройки» and the wizard
 

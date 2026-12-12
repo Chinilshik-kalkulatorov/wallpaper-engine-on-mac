@@ -374,17 +374,31 @@ extension AppModel {
     /// «Другие работы автора»: the author's Workshop files of Wallpaper Engine, in the tab.
     func showAuthorWorks(itemID: String) async {
         guard let (_, details) = await workshopSubject(itemID) else { return }
-        guard let author = details.author, let address = workshopSite.authorFilesAddress(author) else {
+        // 1.1.1 touch-up: the item page the details read names the author when the library does not.
+        let page = installedItemPages[details.workshopID]
+        let author = details.author ?? page?.creator
+        guard let author, author.utf8.count == 17, author.allSatisfy({ $0.isASCII && $0.isNumber }) else {
             fail(Text.authorUnknown)
             return
         }
-        showInWorkshop(address)
+        let name = (page?.authorName ?? details.authorName).map { DisplayText.clean($0, limit: 80) }.flatMap { $0.isEmpty ? nil : $0 } ?? author
+        // 1.1.1 touch-up (the owner's word): the author's works open in the grid of «Мастерская»,
+        // as a click on an author there does. The Steam page used to load behind the grid, unseen.
+        showWorkshopPane?()
+        await showRelated(.author(steamID: author, name: name, sort: .newest))
     }
 
     /// «Пресеты Мастерской»: the Workshop's search for presets of this wallpaper, in the tab.
     func showWorkshopPresets(itemID: String) async {
         guard let subject = await subject(for: itemID) else {
             fail(Text.itemGone)
+            return
+        }
+        // 1.1.1 touch-up: a Workshop file's presets show in the grid of «Мастерская» (a preset has
+        // none of its own: it keeps the search by title, review fix).
+        if subject.kind != .preset, let id = subject.workshop?.workshopID ?? items.first(where: { $0.id == itemID })?.workshopID {
+            showWorkshopPane?()
+            await showRelated(.presets(workshopID: id, title: subject.title))
             return
         }
         guard let address = workshopSite.presetSearchAddress(title: subject.title) else {
@@ -398,6 +412,11 @@ extension AppModel {
         guard let showWorkshopAddress else {
             fail(Text.workshopTabUnavailable)
             return
+        }
+        // 1.1.1 touch-up: a Steam page shows in the tab (with «К сетке»), not behind the grid.
+        if !workshop.showsSteamPages {
+            workshop.showsSteamPages = true
+            changed()
         }
         showWorkshopAddress(address)
     }

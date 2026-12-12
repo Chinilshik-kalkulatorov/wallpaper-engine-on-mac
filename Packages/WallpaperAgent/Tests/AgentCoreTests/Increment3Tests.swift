@@ -29,7 +29,8 @@ struct ErrorCodeTests {
             == ["video", "web", "scene", "set-properties", "mute", "error-codes", "restart-safe", "scene-engines", "options",
                 "playlist", "rules", "clicks", "picture-check", "audio", "screensaver", "layout", "snapshot", "preset-files", "steam-row",
                 "playlist-modes", "playback-rules", "other-audio", "quality", "stop-play", "catalogue",
-                "app-rules", "hotkeys", "profiles", "screensaver-displays", "image", "web-user-files", "reset-web-storage", "set-transition"])
+                "app-rules", "hotkeys", "profiles", "screensaver-displays", "image", "web-user-files", "reset-web-storage", "set-transition",
+                "pause-picture"])
     }
 
     @Test func aFailedReplyCarriesItsCodeNextToItsText() throws {

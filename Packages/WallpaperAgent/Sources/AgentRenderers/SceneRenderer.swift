@@ -392,6 +392,8 @@ public final class SceneRenderer: WallpaperRenderer {
     private var heldSince: Date?
     private var heldCPUStart: Double?
     private var keepsPicture = false
+    /// 1.1.0: only the picture is held (`setPictureHeld`).
+    private var pictureHeld = false
     private var idleTask: Task<Void, Never>?
     private var idleSerial = 0
 
@@ -739,8 +741,33 @@ public final class SceneRenderer: WallpaperRenderer {
                                               target: (target.pixelWidth, target.pixelHeight),
                                               maximum: (hello.maximumWidth, hello.maximumHeight),
                                               sceneScale: hostScales ? 1 : target.sceneScale)
-        return RenderSize(width: size.width, height: size.height, fps: Double(max(1, min(240, options.fps))),
+        // 1.1.0: while only the picture is held the host plays on for the sound, slower.
+        // 1.1.1 touch-up: never faster than the screen shows pictures.
+        let shown = SceneFrameRate.effective(option: options.fps, displayMaximum: target.displayMaximumFPS)
+        let fps = PictureHold.sceneFrameRate(wanted: Double(max(1, min(240, shown))), held: pictureHeld,
+                                             hostTakesFrameRate: hello.doesTake(HostTake.fps))
+        return RenderSize(width: size.width, height: size.height, fps: fps,
                           scale: hostScales && target.sceneScale < 1 ? target.sceneScale : nil)
+    }
+
+    /// 1.1.0 (contract rule 3, «sound wins over a covered desktop»): the scene plays on for its
+    /// sound while nobody sees it. The engine's own pause would silence the sound too, so the
+    /// host is not paused: it draws at most `PictureHold.sceneFrameRate` frames a second, when it
+    /// takes a new rate while it runs (nothing is loaded again), and at its own rate again when
+    /// the picture is free. A host that cannot change the rate live plays on as it is.
+    public func setPictureHeld(_ held: Bool) {
+        guard !tornDown, held != pictureHeld else { return }
+        pictureHeld = held
+        log(held ? "the picture is held and the sound plays on: the host draws at most \(PictureHold.sceneFrameRate) frames a second"
+                 : "the picture is free again: the host draws at its own rate")
+        reconcile()
+    }
+
+    /// 1.1.0 (review): the picture is really held only when the host runs and takes a new frame
+    /// rate while it runs; a host that cannot plays on at its own rate and nothing is held.
+    public var holdsPicture: Bool {
+        guard pictureHeld, !tornDown, let record = host, record.hello != nil else { return false }
+        return record.takes(HostTake.fps)
     }
 
     /// The scaling a host that places the scene itself is told. It has no `free`: the whole
@@ -2373,6 +2400,7 @@ public final class SceneRenderer: WallpaperRenderer {
             scene.audioFeed = sent.enabled ? "sound" : "silence"
         }
         scene.pictureWaitsForSound = pictureCheck.verdict == .unchecked && pictureCheck.waitsForSound ? true : nil
+        scene.pictureHeld = holdsPicture ? true : nil
         return RendererStatus(kind: kind, health: failureText == nil ? "ok" : "failed", failure: failureText,
                               notes: notes + pictureNotes + changeNotes, processes: processes, held: heldUsage, scene: scene)
     }

@@ -49,8 +49,31 @@ public struct WorkshopTile: Sendable, Equatable, Identifiable {
 
     public var id: String { item.workshopID }
 
+    /// 1.1.0: what the client says while it fetches the file after a one-click subscription
+    /// (`AppModel.workshopProgress`); nil otherwise.
+    public var progress: WorkshopDownloadProgress?
+    /// 1.1.0: subscribed here in one click, and the library still waits for the file: the
+    /// subscription is made, so the tile never asks for a click in Steam.
+    public var oneClick = false
+
+    /// 1.1.0: a tile that stands in while the page is on its way (no file behind it).
+    public var isPlaceholder: Bool { item.workshopID.hasPrefix(WorkshopTile.placeholderPrefix) }
+    public static let placeholderPrefix = "placeholder-"
+    /// A page of Steam has 30 files.
+    public static let placeholderCount = 30
+
+    public static func placeholder(_ index: Int) -> WorkshopTile {
+        WorkshopTile(item: WorkshopBrowseItem(workshopID: placeholderPrefix + String(index), title: ""))
+    }
+
     /// The words on the tile while the library waits for the file (with the ring), or nil.
-    public var jobText: String? { mark.job.map(Text.downloadState) }
+    /// 1.1.0: with the share the client states for a one-click subscription.
+    public var jobText: String? {
+        guard let job = mark.job else { return nil }
+        if let progress, job.state != .failed, job.state != .done, let words = progress.text { return words }
+        if oneClick, job.state == .pendingSubscribe { return Text.oneClickSubscribed }
+        return Text.downloadState(job)
+    }
     /// The ring turns while Steam is expected to do something by itself.
     public var showsRing: Bool {
         guard let job = mark.job else { return false }
@@ -160,6 +183,11 @@ public struct WorkshopTabState: Sendable, Equatable {
     /// What a related view adds under the grid (files hidden by the age question, an author past
     /// 300 files, the files of a collection that could not be read).
     public var relatedNotes: [String] = []
+    // 1.1.0: the fast Workshop.
+    /// The page shown was held and is being asked of Steam again.
+    public var revalidating = false
+    /// Nothing of the asked page is held: placeholder tiles stand in until Steam answers.
+    public var placeholders = false
 
     public init() {}
 
@@ -177,6 +205,7 @@ public struct WorkshopTabState: Sendable, Equatable {
 
     /// What the centre of the tab says instead of tiles; nil while tiles show.
     public var emptyText: String? {
+        if placeholders { return nil }
         if let failure { return failure.text }
         if result == nil, relatedPaging == nil { return loading ? Text.workshopGridLoading : nil }
         if tiles.isEmpty, blockedTiles.isEmpty { return WorkshopBrowsePage.emptyText }
@@ -196,8 +225,11 @@ public struct WorkshopTabState: Sendable, Equatable {
     }
 
     /// The tiles the grid draws: the shown ones, and after them those of blocked authors once the
-    /// stub was clicked.
-    public var drawnTiles: [WorkshopTile] { showBlocked ? tiles + blockedTiles : tiles }
+    /// stub was clicked. 1.1.0: while nothing of the asked page is held, 30 placeholders.
+    public var drawnTiles: [WorkshopTile] {
+        if placeholders { return (0..<WorkshopTile.placeholderCount).map(WorkshopTile.placeholder) }
+        return showBlocked ? tiles + blockedTiles : tiles
+    }
 
     /// The line under the grid: the parameters Steam ignored, and on the last page that Steam
     /// serves 1000 pages of a query.
@@ -292,7 +324,8 @@ public struct WorkshopFilterPanel: Sendable, Equatable {
                                 boxes: boxes(.category, filter.tags(of: .category).filter { !WorkshopFilter.alwaysExcluded.contains($0) }), hasAllNone: false))
         sections.append(Section(group: .rating, title: Text.filterRating, subtitle: nil, boxes: boxes(.rating, filter.tags(of: .rating)), hasAllNone: false))
         let resolutions = filter.tags(of: .resolution)
-        for part in WorkshopFilterPanel.resolutionParts {
+        // 1.1.1 touch-up: the Workshop is never asked for portrait wallpapers; no boxes for them.
+        for part in WorkshopFilterPanel.resolutionParts where part.title != Text.resolutionPortrait {
             let tags = Array(resolutions[min(part.range.lowerBound, resolutions.count)..<min(part.range.upperBound, resolutions.count)])
             guard !tags.isEmpty else { continue }
             sections.append(Section(group: .resolution, title: Text.filterResolution, subtitle: part.title, boxes: boxes(.resolution, tags), hasAllNone: true))

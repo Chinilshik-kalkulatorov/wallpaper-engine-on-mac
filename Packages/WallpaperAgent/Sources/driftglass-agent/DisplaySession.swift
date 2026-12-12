@@ -40,6 +40,23 @@ struct ShownWallpaper {
     /// before this load. Only for the load the request asked for: the wallpaper the session keeps
     /// (`current`) never carries it, so a rebuild or a reload does not empty it again.
     var clearStorage = false
+    /// 1.1.0 (contract rule 3): for a scene, whether its description has a sound layer
+    /// (`SceneSound`); nil when it could not be read, or for another kind.
+    var declaresSound: Bool?
+
+    /// 1.1.0 (contract rule 3): whether what is shown has sound of its own that can be heard,
+    /// apart from any switch (`WallpaperSound.audible`): never at a volume of 0; a video with an
+    /// audio track, a scene with a sound layer (one whose description could not be read counts
+    /// as having one), any web page (whether a page will play sound cannot be known before it
+    /// does; WebKit slows a covered page's drawing by itself), never a picture.
+    func hasSound(volume: Double) -> Bool {
+        switch content {
+        case .video(let media): return WallpaperSound.audible(kind: .video, audioTrack: media.info.hasAudio, volume: volume)
+        case .scene: return WallpaperSound.audible(kind: .scene, declaresSound: declaresSound, volume: volume)
+        case .web: return WallpaperSound.audible(kind: .web, volume: volume)
+        case .image: return WallpaperSound.audible(kind: .image, volume: volume)
+        }
+    }
 
     /// For a scene: what the `set` asked for, an engine name or `auto`.
     var engineRequest: String? {
@@ -94,13 +111,18 @@ final class DisplaySession {
     /// screensaver's own wallpaper only the first display's), so that it is not heard twice. The
     /// wallpaper keeps its sound setting (`current.muted`); its renderer is told muted, or, where
     /// it can be silenced apart from its sound switch (a web page), silenced (`syncSound`).
-    private(set) var silenced = false
+    private(set) var silenced = false {
+        didSet { if silenced != oldValue { soundMayHaveChanged() } }
+    }
     let surface: WallpaperSurface
     /// The pause policy together with the life cycle of the renderer it applies to (AgentCore).
     private(set) var director: PlaybackDirector
     var policy: PausePolicy { director.policy }
     private(set) var renderer: (any WallpaperRenderer)?
-    private(set) var current: ShownWallpaper?
+    private(set) var current: ShownWallpaper? {
+        // 1.1.0: another wallpaper, its switch or its volume can change whether it plays sound.
+        didSet { soundMayHaveChanged() }
+    }
     private(set) var lastError: String?
     /// The code of `lastError` (reported as `display.errorCode`, which the Russian menu reads).
     private(set) var lastErrorCode: ErrorCode?
@@ -139,9 +161,11 @@ final class DisplaySession {
     var fakeCovered: Bool? {
         didSet { if fakeCovered != oldValue { syncOcclusion() } }
     }
-    /// True while the rule `whenCovered` holds a covered wallpaper (`pause` or `stop`; the old
-    /// `pauseWhenCovered`): false keeps a covered wallpaper playing.
-    private(set) var pauseWhenCovered = true
+    /// The action of the rule `whenCovered`: `pause` and `stop` hold a covered wallpaper (the old
+    /// `pauseWhenCovered`), `run` and `mute` keep it playing, and `pause-picture` (1.1.0) holds
+    /// it only while it plays no sound (`holdsForCover`); one that plays sound plays on and only
+    /// its picture is held (`pictureHeldBy`).
+    private(set) var coverAction: RuleAction = .pause
     /// Round 3 of 1.0.0 (capability `app-rules`): set while an application rule acts on this
     /// display. Its action replaces the playback lists, `whenCovered` among them, so the cover
     /// does not hold the wallpaper meanwhile (the rule's own reason `app-rule` does, when it says so).
@@ -155,7 +179,9 @@ final class DisplaySession {
     /// Round 2 of 1.0.0 (capability `quality`): the quality rules a scene host is given.
     private var quality: SceneQualitySettings?
     /// Capability `playback-rules`: a rule (or the rule `audioOutput`) silences the wallpaper.
-    private(set) var ruleSilenced = false
+    private(set) var ruleSilenced = false {
+        didSet { if ruleSilenced != oldValue { soundMayHaveChanged() } }
+    }
     /// The rules that stop the wallpaper now (action `stop`); empty when none does.
     private(set) var ruleStops: [String] = []
     /// What the rules last made of this display, for the status.
@@ -204,11 +230,11 @@ final class DisplaySession {
     /// nil for a display of its own.
     init(display: DisplayDescription, panes: [DisplayDescription]? = nil, spanned: Bool = false,
          spanMaximumSide: Int = SpanGeometry.maximumSide, level: Int, frameRate: Int, sceneScale: Double = 1,
-         pauseWhenCovered: Bool = true, initialReasons: Set<PauseReason>, ignoreOcclusion: Bool, log: FileLog,
+         coverAction: RuleAction = .pause, initialReasons: Set<PauseReason>, ignoreOcclusion: Bool, log: FileLog,
          role: String = "Wallpaper", screensaverLook: ScreensaverLook? = nil,
          makeRenderer: @escaping RendererFactory) {
         self.fixedLook = screensaverLook
-        self.pauseWhenCovered = pauseWhenCovered
+        self.coverAction = coverAction
         self.sceneScale = sceneScale
         self.ignoreOcclusion = ignoreOcclusion
         self.display = display
@@ -230,10 +256,29 @@ final class DisplaySession {
         _ = reassertSurface(shouldBeVisible: false)
     }
 
+    /// 1.1.1, the rule `hideIcons`: the level just above the Finder's desktop icons while the
+    /// wallpaper is to be seen whole, nil otherwise. The window then takes the clicks itself, so
+    /// that nothing reaches the icons it covers (`AgentController` forwards them to a wallpaper
+    /// that takes clicks).
+    private(set) var iconCoverLevel: Int?
+    /// The wallpaper's own level now: above the icons while they are covered.
+    private var wallpaperLevel: Int { iconCoverLevel ?? level }
+
+    /// Covers the desktop icons (`coverLevel`) or uncovers them (nil).
+    func setIconCover(_ coverLevel: Int?) {
+        guard coverLevel != iconCoverLevel else { return }
+        iconCoverLevel = coverLevel
+        let corrections = reassertSurface(shouldBeVisible: (current != nil && !stoppedHidden) || raised != nil)
+        log.write("display \(displayID): " + (coverLevel.map { "the wallpaper covers the desktop icons (level \($0))" } ?? "the desktop icons show again (level \(level))")
+            + (corrections.isEmpty ? "" : " (\(corrections.joined(separator: "; ")))"))
+        syncOcclusion()
+    }
+
     /// The window's level, behaviour and click-through as they must be now.
     private func reassertSurface(shouldBeVisible: Bool) -> [String] {
-        surface.reassert(level: look?.level ?? level, layerScale: target.scale, shouldBeVisible: shouldBeVisible,
-                         behavior: look?.behavior ?? WallpaperSurface.collectionBehavior, ignoresMouse: !(look?.takesMouse ?? false))
+        surface.reassert(level: look?.level ?? wallpaperLevel, layerScale: target.scale, shouldBeVisible: shouldBeVisible,
+                         behavior: look?.behavior ?? WallpaperSurface.collectionBehavior,
+                         ignoresMouse: look.map { !$0.takesMouse } ?? (iconCoverLevel == nil))
     }
 
     /// The displays' sleep is read from these (the real displays behind the parts of the split hook).
@@ -418,7 +463,7 @@ final class DisplaySession {
     }
 
     /// The level the window is at.
-    var windowLevel: Int { look?.level ?? level }
+    var windowLevel: Int { look?.level ?? wallpaperLevel }
 
     // MARK: Screensaver
 
@@ -441,7 +486,7 @@ final class DisplaySession {
         raised = nil
         _ = reassertSurface(shouldBeVisible: current != nil && !stoppedHidden)
         if current == nil { surface.hide() }
-        log.write("display \(displayID): the window is back at level \(level)")
+        log.write("display \(displayID): the window is back at level \(wallpaperLevel)")
         syncOcclusion()
     }
 
@@ -490,17 +535,21 @@ final class DisplaySession {
     private static func target(display: DisplayDescription, panes: [DisplayDescription], frameRate: Int, sceneScale: Double,
                                spanMaximumSide: Int) -> RenderTarget {
         guard panes.count > 1 else {
-            return RenderTarget.display(pointWidth: display.frame.width, pointHeight: display.frame.height,
-                                        backingScale: display.backingScale,
-                                        panelPixelWidth: display.panelPixels.map { Double($0.width) },
-                                        panelPixelHeight: display.panelPixels.map { Double($0.height) }, frameRate: frameRate,
-                                        sceneScale: sceneScale)
+            var target = RenderTarget.display(pointWidth: display.frame.width, pointHeight: display.frame.height,
+                                              backingScale: display.backingScale,
+                                              panelPixelWidth: display.panelPixels.map { Double($0.width) },
+                                              panelPixelHeight: display.panelPixels.map { Double($0.height) }, frameRate: frameRate,
+                                              sceneScale: sceneScale)
+            target.displayMaximumFPS = display.maximumFramesPerSecond
+            return target
         }
         let box = display.frame
         let drawing = SpanGeometry.drawing(box: box, displays: panes, maximumSide: spanMaximumSide)
         var target = RenderTarget(pointWidth: box.width, pointHeight: box.height, scale: drawing.scale, frameRate: frameRate,
                                   sceneScale: sceneScale)
         target.panes = panes.map { SpanPane(display: $0.id, frame: SpanGeometry.part(of: $0.frame, in: box), scale: $0.scale) }
+        // A span is drawn once for every screen of it: no faster than the slowest of them shows.
+        target.displayMaximumFPS = panes.compactMap(\.maximumFramesPerSecond).min()
         return target
     }
 
@@ -511,14 +560,14 @@ final class DisplaySession {
         return target
     }
 
-    /// The rules `fps`, `sceneScale` and `pauseWhenCovered` changed (`set-rules`): the render
+    /// The rules `fps`, `sceneScale` and `whenCovered` changed (`set-rules`): the render
     /// target is worked out again and the renderer told (a scene host draws at the new share of
     /// the pixels), a wallpaper whose own option `fps` was never set follows the new default
     /// (loaded again where its renderer needs that, which `renderer.notes` then says), and the
     /// covered window is let play, or held, at once.
-    func setRules(frameRate: Int, sceneScale: Double, pauseWhenCovered: Bool, quality: SceneQualitySettings? = nil) async {
-        if pauseWhenCovered != self.pauseWhenCovered {
-            self.pauseWhenCovered = pauseWhenCovered
+    func setRules(frameRate: Int, sceneScale: Double, coverAction: RuleAction, quality: SceneQualitySettings? = nil) async {
+        if coverAction != self.coverAction {
+            self.coverAction = coverAction
             syncOcclusion()
         }
         if let quality, quality != self.quality {
@@ -569,7 +618,73 @@ final class DisplaySession {
         }
         ruleStops = outcome.stoppedBy
         syncStop()
+        pictureHeldBy = outcome.pictureHeldBy
+        syncPictureHold()
     }
+
+    // MARK: Sound wins (1.1.0)
+
+    /// 1.1.0 (contract rule 3, «sound wins over a covered desktop»): true while the wallpaper
+    /// plays sound: it has sound of its own (`ShownWallpaper.hasSound`), its switch is on, and
+    /// neither the layout (the second copy of a clone) nor a rule (`mute`, `audioOutput`)
+    /// silences it. A rule with the action `pause-picture` then keeps it playing and holds only
+    /// its picture.
+    var playsSound: Bool {
+        guard let wallpaper = current, !wallpaper.muted, !silenced, !ruleSilenced else { return false }
+        return wallpaper.hasSound(volume: options?.volume ?? 1)
+    }
+
+    /// The rules that hold only the picture now (`RuleOutcome.pictureHeldBy`, from the last
+    /// look of the rules), for the status and the renderer.
+    private(set) var pictureHeldBy: [String] = []
+    /// What the renderer that shows was told by `setPictureHeld`, and which renderer it was.
+    private var pictureHoldTold: (renderer: ObjectIdentifier, held: Bool)?
+    /// `playsSound` at the last look, so that a change is acted on once.
+    private var lastPlaysSound = false
+    /// Called when `playsSound` changed (the switch, a rule's silence, the layout, another
+    /// wallpaper): the controller looks at the rules again, since `pause-picture` depends on it.
+    var onSoundChange: (() -> Void)?
+
+    /// Tells the renderer that shows whether only its picture is held: while a rule holds the
+    /// picture alone and the wallpaper plays. A held or unloaded wallpaper has nothing to tell.
+    private func syncPictureHold() {
+        guard let renderer else {
+            pictureHoldTold = nil
+            return
+        }
+        let held = !pictureHeldBy.isEmpty && current != nil && director.phase == .ready && policy.shouldPlay
+        let id = ObjectIdentifier(renderer)
+        if let told = pictureHoldTold, told.renderer == id, told.held == held { return }
+        // A renderer made afresh starts with its picture; nothing to say unless it is held.
+        if pictureHoldTold?.renderer != id, !held {
+            pictureHoldTold = (id, false)
+            return
+        }
+        pictureHoldTold = (id, held)
+        renderer.setPictureHeld(held)
+        let rules = pictureHeldBy.joined(separator: ", ")
+        log.write("display \(displayID): " + (!held ? "the picture is no longer held"
+            : renderer.holdsPicture ? "only the picture is held, the sound plays on (\(rules))"
+            : "the sound plays on (\(rules)); this renderer does not hold its picture, it plays on as it is"))
+    }
+
+    /// Looks whether `playsSound` changed; if so the cover is looked at again (`pause-picture`
+    /// holds a covered wallpaper only while it plays no sound) and the controller is told.
+    /// Deferred to the next turn of the main actor, so that it never runs inside a change.
+    private func soundMayHaveChanged() {
+        guard playsSound != lastPlaysSound, !soundCheckPending else { return }
+        soundCheckPending = true
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.soundCheckPending = false
+            let now = self.playsSound
+            guard now != self.lastPlaysSound else { return }
+            self.lastPlaysSound = now
+            self.syncOcclusion()
+            self.onSoundChange?()
+        }
+    }
+    private var soundCheckPending = false
 
     /// Why playback is stopped (and the renderer unloaded, or about to be): the owner's
     /// `stop-playback`, or the rules that stop. Nil: nothing stops it.
@@ -691,6 +806,8 @@ final class DisplaySession {
         syncPicture()
         // `stop-playback` and a rule that stops unload a wallpaper that is held.
         syncStop()
+        // 1.1.0: a picture held alone is told only to a renderer that plays.
+        syncPictureHold()
         reportSeen()
     }
 
@@ -773,7 +890,8 @@ final class DisplaySession {
     }
 
     /// Reads the window's occlusion state into the policy. Only meaningful while a wallpaper is
-    /// shown. With the rule `pauseWhenCovered` false a covered window does not hold it.
+    /// shown. A `whenCovered` that does not hold (`run`, `mute`, `pause-picture` with sound) lets a
+    /// covered window play.
     func syncOcclusion() {
         guard current != nil else {
             reportSeen()
@@ -782,9 +900,11 @@ final class DisplaySession {
         apply(.occlusionChanged(occluded: holdsForCover))
     }
 
-    /// What the policy is told about the window's cover.
+    /// What the policy is told about the window's cover: `whenCovered` holds it (1.1.0: its
+    /// action `pause-picture` only while the wallpaper plays no sound), and no application rule
+    /// acts instead.
     private var holdsForCover: Bool {
-        pauseWhenCovered && !appRuleActs && isOccluded
+        !appRuleActs && isOccluded && PlaybackRules.coverHolds(coverAction, audible: playsSound)
     }
 
     /// What a `set` request needs to know about this display when it arrives (see `SetTicket`).
@@ -935,6 +1055,7 @@ final class DisplaySession {
             case .play: created.resume()
             case .pause: hold(created)
             }
+            syncPictureHold()
             log.write("display \(displayID): showing \(wallpaper.item.kind.rawValue) \"\(wallpaper.item.title)\" from \(wallpaper.payloadDescription)"
                 + (policy.shouldPlay ? "" : " (held: \(reasonList))"))
             for note in result.notes { log.write("display \(displayID): \(note)") }
@@ -1050,6 +1171,7 @@ final class DisplaySession {
             case .play: created.resume()
             case .pause: hold(created)
             }
+            syncPictureHold()
             surface.fadeIn(created.presentation, seconds: seconds)
             // The old one goes when the fade is over, whatever the animation does (a window that
             // is not composited runs no animation).
@@ -1674,7 +1796,8 @@ final class DisplaySession {
             state.main = pane.main
             state.builtin = pane.builtin
             if spanned { state.spanPart = SpanGeometry.part(of: frame, in: display.frame) }
-            state.playback = playbackState
+            // 1.1.0 (review): a held picture is reported only where the renderer really holds it.
+            state.playback = playbackState?.reporting(pictureHeld: renderer?.holdsPicture == true)
             return state
         }
     }

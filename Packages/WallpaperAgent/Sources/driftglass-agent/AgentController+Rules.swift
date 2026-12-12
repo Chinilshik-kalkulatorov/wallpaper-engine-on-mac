@@ -233,8 +233,10 @@ extension AgentController {
             let appRule = session.raised == nil ? match?.playback(on: id) : nil
             session.appRuleActs = appRule != nil
             session.appRuleWatchesCover = appRule == .stop && (match?.rule.condition == .covered || match?.rule.condition == .fullscreen)
+            // 1.1.0 (contract rule 3): `pause-picture` holds only the picture of a wallpaper that
+            // plays sound.
             let outcome = PlaybackRules.outcome(rules: rules, display: conditions, power: powerMonitor.state, windowAppOpen: open,
-                                                appRule: appRule)
+                                                appRule: appRule, audible: session.playsSound)
             var latch = ruleMutes[id] ?? RuleMuteLatch()
             let latched = latch.muted
             if let wait = latch.update(wanted: outcome.mutes, now: now) { pending = min(pending ?? wait, wait) }
@@ -243,10 +245,11 @@ extension AgentController {
             if state != session.playbackState {
                 session.playbackState = state
                 if !outcome.mutedBy.isEmpty || !outcome.stoppedBy.isEmpty || !outcome.stopHeldBack.isEmpty
-                    || !outcome.holds.intersection(PlaybackRules.ownReasons).isEmpty {
+                    || !outcome.pictureHeldBy.isEmpty || !outcome.holds.intersection(PlaybackRules.ownReasons).isEmpty {
                     log.write("display \(id): rules (\(reason)): holds \(outcome.holds.map(\.rawValue).sorted().joined(separator: ", ")); "
                         + "mutes \(outcome.mutedBy.joined(separator: ", ")); stops \(outcome.stoppedBy.joined(separator: ", "))"
-                        + (outcome.stopHeldBack.isEmpty ? "" : "; stop held back while the window is open: \(outcome.stopHeldBack.joined(separator: ", "))"))
+                        + (outcome.stopHeldBack.isEmpty ? "" : "; stop held back while the window is open: \(outcome.stopHeldBack.joined(separator: ", "))")
+                        + (outcome.pictureHeldBy.isEmpty ? "" : "; plays on for its sound (pause-picture): \(outcome.pictureHeldBy.joined(separator: ", "))"))
                 }
             }
             session.applyRules(outcome)

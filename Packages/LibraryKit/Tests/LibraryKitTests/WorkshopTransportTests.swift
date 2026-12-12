@@ -116,7 +116,10 @@ struct NetworkHarness {
         #expect(session.urlCredentialStorage == nil)
         #expect(session.urlCache == nil)
         #expect(session.timeoutIntervalForRequest == 20 && session.timeoutIntervalForResource == 20)
-        #expect(configuration.pacingSeconds == 1 && configuration.picturePacingSeconds == 1 && configuration.maximumAttempts == 4)
+        // 1.1.0: pages one a second; pictures 6 at a time per host without pacing, frame 0 by ranges.
+        #expect(configuration.pacingSeconds == 1 && configuration.picturePacingSeconds == 0 && configuration.maximumAttempts == 4)
+        #expect(configuration.picturesPerHost == 6 && configuration.pictureThrottleSeconds == 60 && configuration.throttledPictureInterval == 1)
+        #expect(configuration.firstFrameChunkBytes == 64 * 1024 && configuration.firstFrameMaximumBytes == 2 * 1024 * 1024)
         #expect(configuration.maximumPageBytes == 16 * 1024 * 1024 && configuration.maximumPictureBytes == 8 * 1024 * 1024)
         // Nothing of this Mac is in the client name.
         #expect(configuration.userAgent.hasPrefix("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)"))

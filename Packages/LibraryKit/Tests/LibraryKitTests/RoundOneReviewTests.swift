@@ -233,8 +233,8 @@ import LibraryCLI
     }
 
     @Test func theLauncherWaitsByTheClockAndEndsItsOpener() {
-        let text = SteamRowGate.launcherText(bundle: "/Applications/Invented.app")
-        #expect(text.contains("deadline=$(( $(/bin/date +%s) + 10 ))") && text.contains("kill \"$OPENER\" 2>/dev/null"))
+        let text = SteamRowGate.launcherText(bundle: "/Applications/Invented.app", contentLog: "/invented/Steam/logs/content_log.txt")
+        #expect(text.contains("deadline=$(( $(/bin/date +%s) + 10 ))") && text.contains("kill -KILL \"$OPENER\" 2>/dev/null"))
         // No count of rounds is left in it.
         #expect(!text.contains("waited"))
     }
@@ -619,7 +619,7 @@ import LibraryCLI
         // A query built by hand, for the presets of a wallpaper.
         let presets = WorkshopQuery(childOf: "3900000101")
         #expect(presets.normalized.excludedTags == ["Application", "Asset"])
-        #expect(presets.address().contains("excludedtags%5B%5D=Application&excludedtags%5B%5D=Asset&childpublishedfileid=3900000101"))
+        #expect(presets.address().contains("excludedtags%5B%5D=Application&excludedtags%5B%5D=Asset" + WorkshopAddressTests.portrait + "&childpublishedfileid=3900000101"))
         // Required by mistake: they stay excluded and are not required.
         let wrong = WorkshopQuery(requiredTags: ["Application", "Approved", "Asset"], excludedTags: ["Mature", "Asset"]).normalized
         #expect(wrong.requiredTags == ["Approved"] && wrong.excludedTags == ["Application", "Asset", "Mature"])

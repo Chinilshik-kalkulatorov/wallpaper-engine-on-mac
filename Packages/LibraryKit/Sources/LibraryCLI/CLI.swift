@@ -184,6 +184,9 @@ public enum LibraryCLI {
           workshop check  [--requests 1..12] [--pace <seconds, 1.5 or more>] [--search <text>] [--save-pages <folder>] [--report-json <file>]
                           the live shape check: Approved and Everyone only, texts only, at most 12 requests
           workshop parse  browse|item|author <saved page> [--id <workshop id>] [the options of browse]      no network
+          workshop speed  [the options of browse] [--pictures 0..29] [--requests 1..30] [--cache <folder>]
+                          times one page and the first frames of its first Everyone thumbnails (Approved only; nothing kept
+                          unless --cache names a folder for the disk cache; no picture is written anywhere else)
 
         «Рекомендации» (round 3; rows of public browse queries, each one request, 20 of its 30; always Wallpaper and Everyone)
           explore [rows] [--followed]         the rows as the library's state makes them (no network)

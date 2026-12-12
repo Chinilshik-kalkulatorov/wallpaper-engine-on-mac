@@ -2,7 +2,7 @@ import AppKit
 import Darwin
 import DriftglassCore
 
-let appVersion = "1.0.0"
+let appVersion = "1.1.1"
 /// 1.0.0 is made in three rounds (docs/02-architecture.md, "Increment 11 contract", "Versions"):
 /// a round build is never installed and carries its round in `--version`. Empty in the release.
 let appRound = ""

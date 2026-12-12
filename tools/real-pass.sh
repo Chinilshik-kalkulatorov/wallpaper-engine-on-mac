@@ -64,6 +64,10 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 [ -n "$OUT" ] || OUT="$ROOT/content/reports/pass-$(date '+%Y%m%d-%H%M%S')"
+# The agent reads DRIFTGLASS_ASSETS from another working folder: a relative --library made every
+# scene "assets-missing" (2026-12-09). The library and the bundle are made absolute here.
+[ -d "$LIB" ] && LIB="$(cd "$LIB" && pwd)"
+[ -d "$APP" ] && APP="$(cd "$APP" && pwd)"
 AGENT="$APP/Contents/Helpers/driftglass-agent"
 CTL="$APP/Contents/Helpers/driftglassctl"
 if [ "$DEV" = 1 ]; then

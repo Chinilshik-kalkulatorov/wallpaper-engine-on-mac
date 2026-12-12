@@ -8,7 +8,8 @@ class BackgroundView: NSView {
     override var isOpaque: Bool { true }
 
     override func draw(_ dirtyRect: NSRect) {
-        NSColor.windowBackgroundColor.setFill()
+        // 1.1.0: the winter skin's top colour (the backdrop draws the rest over it).
+        (Look.skin == .winter ? Palette.winterTop : NSColor.windowBackgroundColor).setFill()
         // Never beyond the view: with a layer-backed view below it (the web view of the tab
         // «Мастерская») a drawing into a picture hands over a rectangle larger than the view.
         dirtyRect.intersection(bounds).fill()
@@ -283,6 +284,22 @@ final class MainWindowController: NSObject, NSWindowDelegate {
     let installedSortPopup = NSPopUpButton(frame: .zero, pullsDown: false)
     let directionButton = NSButton(title: "▲", target: nil, action: nil)
     let pager = PagerRow(frame: .zero)
+    /// The window is seen (not covered, not in the Dock): the grid's previews may play.
+    var previewsSeen = true
+    /// 1.1.1 touch-up (the owner's word, 11 Dec): the wallpapers ticked by the box of their tiles,
+    /// in the order they were ticked, and the row that acts on them: into a playlist (more than
+    /// one is fine), out of the playlist shown, the ticks off.
+    private(set) var tickedKeys: [String] = []
+    let tickBar = NSStackView()
+    let tickCountLabel = NSTextField(labelWithString: "")
+    let toPlaylistButton = NSPopUpButton(frame: .zero, pullsDown: true)
+    let removeFromPlaceButton = NSButton(title: "", target: nil, action: nil)
+    let clearTicksButton = NSButton(title: Text.ticksClear, target: nil, action: nil)
+    private var shownPlaces: [String] = ["?"]
+    private var placeCommandsSignature: String?
+    private var placeCommandItems: [NSMenuItem] = []
+    private var tickMenuSignature: String?
+    private var shownInstalledPage = 0
     let pageLabel = NSTextField(labelWithString: "")
     private var sortSignature: [InstalledSortChoice] = []
     /// The playlist strip of the target display, in the bottom bar.
@@ -294,7 +311,7 @@ final class MainWindowController: NSObject, NSWindowDelegate {
     private(set) var sharePresetSheet: PanelSheetController<SharePresetPanel>?
     /// «Мониторы» lies over the window as an overlay.
     let monitorsOverlay = MonitorsOverlayView()
-    private let monitorsScroll = NSScrollView()
+    private let monitorsScroll = ThinScrollView()
     private var monitorsScrollHeight: NSLayoutConstraint?
     /// Asks «Безопасный запуск». The self-test answers it; the default is a sheet with the box.
     var askSafeStart: ((SafeStartQuestion, @escaping @MainActor (SafeStartAnswer) -> Void) -> Void)?
@@ -320,7 +337,7 @@ final class MainWindowController: NSObject, NSWindowDelegate {
     /// Asked before the window closes (closing it ends the application); false keeps it open.
     var shouldClose: (() -> Bool)?
 
-    private let dropView = DropView(frame: NSRect(x: 0, y: 0, width: 1200, height: 800))
+    let dropView = DropView(frame: NSRect(x: 0, y: 0, width: 1200, height: 800))
     /// The one banner about the wallpapers' own program: «Обои не запущены: … [Запустить]».
     let bannerLabel = NSTextField(labelWithString: "")
     let bannerRow = NSStackView()
@@ -346,6 +363,8 @@ final class MainWindowController: NSObject, NSWindowDelegate {
     private var askingAge = false
     /// «Диагностика запуска» of «Настройки» (the application delegate shows its window).
     var showDiagnosticsHandler: (() -> Void)?
+    /// 1.1.1: the panel of a reset Steam row; drawn again with the window.
+    var rowPresenter: RowResetPresenter?
     /// The display the pop-up was last set to from the model (-1: every display, -2: never).
     private var shownModelTarget = -2
     let startAgentButton = NSButton(title: Text.buttonStartAgent, target: nil, action: nil)
@@ -361,6 +380,25 @@ final class MainWindowController: NSObject, NSWindowDelegate {
     private var levelTimer: Timer?
     private var levelLookRunning = false
 
+    // 1.1.0 (MainWindowController+Look.swift).
+    /// The tab bar with «Установлено ▾» inside its tab. The segmented control below stays as the
+    /// model of the selection (in no view): older steps of the self-test set it.
+    let tabBar = TabBarView(frame: .zero)
+    /// The drawing of the winter skin, the first subview of the window's content.
+    let backdrop = WinterBackdropView(frame: NSRect(x: 0, y: 0, width: 1200, height: 800))
+    /// «Показать или скрыть подробности» at the right end of the row above the grid of «Установлено».
+    let installedDetailsToggle = NSButton(title: Text.detailsToggleTip, target: nil, action: nil)
+    /// The panels of «Установлено» as shown (a change is animated).
+    var installedLeftShown = false
+    var installedRightShown = true
+    /// What the model was last told about the tab «Мастерская» being on screen.
+    var workshopVisibilitySent: Bool?
+    /// The right-hand buttons of the tab row show their symbols alone (a narrow window).
+    var compactHeader = false
+    var lookObservers: [NSObjectProtocol] = []
+    var backdropScreensAsleep = false
+    /// The question «Подписаться на оба?» on its way (the self-test waits for it).
+    var pendingQuestion: Task<Void, Never>?
     /// Round 2: «Плейлисты» is no tab any more (the strip of the bottom bar took its place).
     let tabs = NSSegmentedControl(labels: [Text.tabLibrary, Text.tabExplore, Text.tabWorkshop], trackingMode: .selectOne, target: nil, action: nil)
     // Round 3 (MainWindowController+RoundThree.swift).
@@ -562,8 +600,11 @@ final class MainWindowController: NSObject, NSWindowDelegate {
         targetPopup.isHidden = true
         targetPopup.toolTip = Text.chooseMonitorTip
         backToGridButton.isHidden = true
-        let libraryRow = row([tabs, installedMenuButton, targetLabel, targetPopup, backToGridButton, countLabel, monitorsButton, settingsButton, addButton,
-                              reloadButton])
+        // 1.1.0: the tab bar takes the place of the segmented tabs and of the «▾» next to them.
+        // 1.1.1 touch-up: no «Добавить…» in the row (the owner's word); it stays in «Файл».
+        // 1.1.1 touch-up (the owner's word): the counts line is gone from the top; the tabs come first.
+        let libraryRow = row([tabBar, targetLabel, targetPopup, backToGridButton, spacer(), monitorsButton, settingsButton,
+                              reloadButton], alignment: .bottom)
 
         // The line about the Steam folders lives in the sheet «Получение обоев» now.
         steamLabel.font = NSFont.systemFont(ofSize: 12)
@@ -617,7 +658,14 @@ final class MainWindowController: NSObject, NSWindowDelegate {
         pageLabel.textColor = .secondaryLabelColor
         pageLabel.font = NSFont.systemFont(ofSize: 11)
         pageLabel.setContentHuggingPriority(.required, for: .horizontal)
-        let filterRow = row([searchField, filtersButton, installedSortPopup, directionButton, collectionPopup, spacer(), pageLabel])
+        installedDetailsToggle.bezelStyle = .rounded
+        installedDetailsToggle.setSymbol("sidebar.right", only: true)
+        installedDetailsToggle.toolTip = Text.detailsToggleTip
+        // 1.1.1 touch-up: «Коллекции ▾» moved up here from the row under the grid, which is gone.
+        // 1.1.1 touch-up: one collections control (it filters and manages), then «Показано: … ·
+        // страница N из M» right of it; the counts of the library are its tip.
+        let filterRow = row([searchField, filtersButton, installedSortPopup, directionButton, collectionPopup, pageLabel, spacer(),
+                             installedDetailsToggle])
 
         grid.scrollView.translatesAutoresizingMaskIntoConstraints = false
         grid.scrollView.setContentHuggingPriority(NSLayoutConstraint.Priority(1), for: .vertical)
@@ -629,7 +677,11 @@ final class MainWindowController: NSObject, NSWindowDelegate {
         targetPopup.widthAnchor.constraint(lessThanOrEqualToConstant: 220).isActive = true
         // No «Применить»: a click on an installed tile shows it (increment 11). The button itself
         // stays as an unseen control that does the same for the chosen tile.
-        let applyRow = row([favouriteCheckbox, collectionsMenuButton, spacer(), copyCommandButton, revealButton, removeButton])
+        // 1.1.1 touch-up (the owner's word: the bottom was too heavy): no row of buttons under the
+        // grid. The favourite is the heart of the details; Finder, removal, collections and the
+        // rest are «≡» of the details and the tile's menu, which act on the whole selection.
+        // The controls stay, unseen, for the steps of the self-test that press them.
+        let applyRow = row([favouriteCheckbox, spacer(), copyCommandButton, revealButton, removeButton])
         favouriteCheckbox.allowsMixedState = true
         applyReasonLabel.font = NSFont.systemFont(ofSize: 11)
         applyReasonLabel.textColor = .systemOrange
@@ -660,10 +712,11 @@ final class MainWindowController: NSObject, NSWindowDelegate {
 
         libraryPane.orientation = .vertical
         libraryPane.alignment = .leading
-        libraryPane.spacing = 10
+        libraryPane.spacing = 6
         libraryPane.distribution = .fill
         buildRoundThreeLayout()
-        for view in [screensaverBar, filterRow, middle, applyRow, applyReasonLabel] as [NSView] {
+        _ = applyRow
+        for view in [screensaverBar, filterRow, middle, applyReasonLabel] as [NSView] {
             libraryPane.addArrangedSubview(view)
             view.widthAnchor.constraint(equalTo: libraryPane.widthAnchor).isActive = true
         }
@@ -698,17 +751,17 @@ final class MainWindowController: NSObject, NSWindowDelegate {
         spinner.controlSize = .small
         spinner.isDisplayedWhenStopped = false
         messageLabel.isSelectable = true
-        // Up to four lines; only the last one is cut when the text is longer still.
-        messageLabel.maximumNumberOfLines = 4
+        // 1.1.1 touch-up: in the bottom row, up to two lines; the whole text is its tip.
+        messageLabel.maximumNumberOfLines = 2
         messageLabel.lineBreakMode = .byWordWrapping
         messageLabel.cell?.truncatesLastVisibleLine = true
         messageLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         messageLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let messageRow = row([spinner, messageLabel], alignment: .top)
+        messageLabel.font = NSFont.systemFont(ofSize: 12)
 
         // The bottom bar: what the Steam client is doing, «ОК» and «Отмена».
         flexible(steamBarLabel)
-        steamBarLabel.font = NSFont.systemFont(ofSize: 12)
+        steamBarLabel.font = NSFont.systemFont(ofSize: 11)
         okButton.keyEquivalent = "\r"
         // «Отмена» has no key: it puts back every wallpaper chosen in this session and ends the
         // application without a question, and Escape is what a hand presses to leave a search
@@ -725,15 +778,45 @@ final class MainWindowController: NSObject, NSWindowDelegate {
         openWallpaperButton.lastItem?.target = self
         openWallpaperButton.lastItem?.action = #selector(openPictureWithPanel(_:))
         openWallpaperButton.setContentHuggingPriority(.required, for: .horizontal)
-        let bottomRow = row([steamBarLabel, steamBarButton, openWallpaperButton, okButton, cancelButton])
+        // 1.1.1 touch-up: one row at the bottom, as in Wallpaper Engine: «Открыть обои» at the left,
+        // what just happened and what the Steam client does in the middle, «ОК» and «Отмена».
+        let bottomRow = row([openWallpaperButton, spinner, messageLabel, steamBarLabel, steamBarButton, okButton, cancelButton])
+        // The Steam line keeps up to 380 pt; a long message gives way first (its tip has it all).
+        steamBarLabel.lineBreakMode = .byTruncatingTail
+        steamBarLabel.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(260), for: .horizontal)
+        steamBarLabel.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+        steamBarLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 380).isActive = true
+        messageLabel.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(200), for: .horizontal)
         steamBarButton.isHidden = true
 
-        let column = NSStackView(views: [agentRow, appRuleBannerLabel, libraryRow, panes, stripView, progressRow, messageRow, bottomRow])
+        // 1.1.1 touch-up: the row of the ticked wallpapers, over the strip; hidden while none is.
+        for button in [removeFromPlaceButton, clearTicksButton] {
+            button.bezelStyle = .rounded
+            button.imagePosition = .imageLeading
+        }
+        removeFromPlaceButton.image = NSImage(systemSymbolName: "minus.circle", accessibilityDescription: nil)
+        clearTicksButton.image = NSImage(systemSymbolName: "xmark.circle", accessibilityDescription: nil)
+        toPlaylistButton.addItem(withTitle: Text.ticksToPlaylist)
+        toPlaylistButton.item(at: 0)?.image = NSImage(systemSymbolName: "text.badge.plus", accessibilityDescription: nil)
+        tickCountLabel.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
+        for view in [tickCountLabel, toPlaylistButton, removeFromPlaceButton, clearTicksButton] as [NSView] { tickBar.addArrangedSubview(view) }
+        tickBar.addArrangedSubview(spacer())
+        tickBar.orientation = .horizontal
+        tickBar.alignment = .centerY
+        tickBar.spacing = 8
+        tickBar.isHidden = true
+        collectionPopup.toolTip = Text.placeTip
+
+        let column = NSStackView(views: [agentRow, appRuleBannerLabel, libraryRow, panes, tickBar, stripView, progressRow, bottomRow])
         column.orientation = .vertical
         column.distribution = .fill
         column.alignment = .leading
-        column.spacing = 10
+        column.spacing = 6
         column.translatesAutoresizingMaskIntoConstraints = false
+        // 1.1.0: the winter backdrop lies below every control.
+        backdrop.translatesAutoresizingMaskIntoConstraints = false
+        backdrop.live = live
+        dropView.addSubview(backdrop)
         dropView.addSubview(column)
         // The overlay «Мониторы» lies over everything of the window; hidden until it is asked for.
         monitorsOverlay.translatesAutoresizingMaskIntoConstraints = false
@@ -749,6 +832,10 @@ final class MainWindowController: NSObject, NSWindowDelegate {
         let overlayHeight = monitorsScroll.heightAnchor.constraint(equalToConstant: 400)
         monitorsScrollHeight = overlayHeight
         var constraints = [
+            backdrop.topAnchor.constraint(equalTo: dropView.topAnchor),
+            backdrop.bottomAnchor.constraint(equalTo: dropView.bottomAnchor),
+            backdrop.leadingAnchor.constraint(equalTo: dropView.leadingAnchor),
+            backdrop.trailingAnchor.constraint(equalTo: dropView.trailingAnchor),
             monitorsOverlay.topAnchor.constraint(equalTo: dropView.topAnchor),
             monitorsOverlay.bottomAnchor.constraint(equalTo: dropView.bottomAnchor),
             monitorsOverlay.leadingAnchor.constraint(equalTo: dropView.leadingAnchor),
@@ -780,7 +867,7 @@ final class MainWindowController: NSObject, NSWindowDelegate {
             ]
         }
         // Every row is as wide as the column.
-        for row in [agentRow, appRuleBannerLabel, libraryRow, panes, stripView, progressRow, messageRow, bottomRow] as [NSView] {
+        for row in [agentRow, appRuleBannerLabel, libraryRow, panes, tickBar, stripView, progressRow, bottomRow] as [NSView] {
             constraints.append(row.widthAnchor.constraint(equalTo: column.widthAnchor))
         }
         NSLayoutConstraint.activate(constraints)
@@ -836,6 +923,12 @@ final class MainWindowController: NSObject, NSWindowDelegate {
         connect(contentPanel.resetCalibrationButton, #selector(resetConsoleCalibration(_:)))
 
         settingsPanel.onAction = { [weak self] action in self?.model.perform(action) }
+        // 1.1.1 touch-up: «≡» of the details is the tile's own menu; the author's avatar comes
+        // through the pictures of the Workshop.
+        settingsPanel.menuForItem = { [weak self] id in self?.detailsMenu(id) }
+        settingsPanel.loadPicture = { [weak self] address, completion in
+            self?.workshopGrid.pictures.image(address, maxPixelSize: 64, owner: AnyHashable("details-avatar"), completion: completion)
+        }
         playlistsPanel.onAction = { [weak self] action in self?.model.perform(action) }
         playlistsPanel.onSelectionChange = { [weak self] in self?.render() }
         playlistsPanel.onProblem = { [weak self] text in self?.model.report(text, isError: true) }
@@ -869,12 +962,14 @@ final class MainWindowController: NSObject, NSWindowDelegate {
         }
         grid.onDelete = { [weak self] in self?.deleteSelected() }
         // Round 2: the check box of a tile, the filter column, the order, the pager, the strip.
-        grid.onPlaylistToggle = { [weak self] item in
-            guard let self else { return }
-            let selected = self.grid.selectedItems.map(\.id)
-            self.model.perform(self.model.stripCheckAction(clicked: item.id, selection: selected))
-        }
+        // 1.1.1 touch-up (the owner's word): the box ticks the wallpaper; the row over the strip
+        // puts the ticked ones into a playlist.
+        grid.onPlaylistToggle = { [weak self] item in self?.toggleTick(item.id) }
+        connect(removeFromPlaceButton, #selector(removeTickedFromPlace(_:)))
+        connect(clearTicksButton, #selector(clearTicks(_:)))
         filterColumn.onAction = { [weak self] action in self?.model.perform(action) }
+        filterColumn.isSectionOpen = { [weak self] group in self?.model.filterSectionOpen(group) ?? AppModel.filterSectionsOpenByDefault.contains(group) }
+        filterColumn.onSectionToggle = { [weak self] group, open in self?.model.setFilterSectionOpen(group, open) }
         connect(filtersButton, #selector(toggleInstalledFilters(_:)))
         connect(installedSortPopup, #selector(installedSortChanged(_:)))
         connect(directionButton, #selector(installedDirectionChanged(_:)))
@@ -905,6 +1000,7 @@ final class MainWindowController: NSObject, NSWindowDelegate {
         model.copyText = { [weak self] text in self?.copyHandler(text) ?? false }
         model.openAddress = { [weak self] address in self?.openAddressHandler(address) ?? false }
         model.onAudioLevel = { [weak self] in self?.renderLevels() }
+        model.showWorkshopPane = { [weak self] in self?.showPane(.workshop) }
         model.showWorkshopAddress = { [weak self] address in
             guard let self else { return }
             self.showPane(.workshop)
@@ -912,6 +1008,7 @@ final class MainWindowController: NSObject, NSWindowDelegate {
         }
         settingsPanel.onPresetRequest = { [weak self] request in self?.presetRequest(request) }
         wireRoundThree()
+        wireLook()
     }
 
     // MARK: - Drawing the model
@@ -937,7 +1034,9 @@ final class MainWindowController: NSObject, NSWindowDelegate {
 
         let pane = Pane(rawValue: tabs.selectedSegment) ?? .library
         libraryPane.isHidden = pane != .library
+        renderLook(pane: pane)
         renderRoundThree(pane: pane)
+        rowPresenter?.render()
         playlistsPanel.update(model: model)
         renderInstalled()
         renderDialogs()
@@ -987,9 +1086,10 @@ final class MainWindowController: NSObject, NSWindowDelegate {
         targetPopup.isHidden = header == nil
         if let sheet = settingsSheet, sheet.isOpen {
             sheet.panel.update(model.settingsWindowView, busy: model.isBusy)
+            Look.decorate(sheet.panel)
         }
-        // A tile the pointer was over is not seen on another tab: nothing plays there.
-        if pane != .library { grid.animator.stop() }
+        // Review fix: the animated previews play only while «Установлено» is seen.
+        grid.setPreviewsSeen(pane == .library && previewsSeen)
         rulesSheet?.panel.update(model.rulesView, busy: model.isBusy)
         rulesSheet?.panel.updateAudio(model.audioView, rules: model.rulesView, busy: model.isBusy)
         if let sheet = monitorsSheet, sheet.isOpen {
@@ -1016,9 +1116,12 @@ final class MainWindowController: NSObject, NSWindowDelegate {
 
         grid.setTileSize(model.installed.tileSize)
         grid.setItems(model.items, busyItemID: model.applyingItemID, baseReason: Text.sceneTileNote(model.base),
-                      inPlaylist: Set(model.strip?.entries.map(\.key) ?? []))
+                      inPlaylist: Set(tickedKeys))
+        renderTickBar()
         countLabel.stringValue = model.libraryLoaded
             ? Text.itemCount(shown: model.items.count, present: model.presentCount, missing: model.missingCount) : Text.libraryLoading
+        // The counts of the library are the tip of the page line (review fix: set after they are).
+        pageLabel.toolTip = countLabel.stringValue.isEmpty ? nil : countLabel.stringValue
         var empty: String?
         if let failure = model.libraryFailure {
             empty = failure
@@ -1051,8 +1154,9 @@ final class MainWindowController: NSObject, NSWindowDelegate {
             progressRow.isHidden = true
         }
 
-        // A wrapping label needs to know its width to ask for the height of all its lines.
-        messageLabel.preferredMaxLayoutWidth = max(200, dropView.bounds.width - 32 - (model.isBusy ? 30 : 0))
+        // 1.1.1 touch-up: the message shares the bottom row; it wraps at the width the row leaves it
+        // (0: the label's own frame), not at the window's.
+        messageLabel.preferredMaxLayoutWidth = 0
         if let message = model.message, message.serial != shownMessageSerial {
             shownMessageSerial = message.serial
             messageLabel.stringValue = message.text
@@ -1154,16 +1258,26 @@ final class MainWindowController: NSObject, NSWindowDelegate {
         renderingFilter = true
         defer { renderingFilter = false }
         let filter = model.filter
-        if model.collections != shownCollections {
-            shownCollections = model.collections
+        // 1.1.1 touch-up (the owner's word): the places of «Установлено»: «Главная» (the wallpapers in
+        // no playlist), «Все обои», then every saved playlist; below them what manages them.
+        let placeSignature = model.playlists.map { "\($0.name)\u{1}\($0.items.count)" }
+        if placeSignature != shownPlaces {
+            shownPlaces = placeSignature
             collectionPopup.removeAllItems()
-            collectionPopup.addItem(withTitle: Text.filterAllCollections)
-            for collection in model.collections {
-                collectionPopup.addItem(withTitle: Text.filterCollection(collection.name, collection.count))
-                collectionPopup.lastItem?.representedObject = collection.name
+            placeCommandItems = []
+            func add(_ title: String, _ place: LibraryFilter.Place) {
+                let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+                item.representedObject = PlaceItem(place)
+                collectionPopup.menu?.addItem(item)
             }
+            add(Text.placeMain, .main)
+            add(Text.placeAll, .all)
+            if !model.playlists.isEmpty { collectionPopup.menu?.addItem(.separator()) }
+            for playlist in model.playlists { add(Text.placePlaylist(playlist.name, Set(playlist.keys).count), .playlist(playlist.name)) }
+            placeCommandsSignature = nil
         }
-        let index = filter.collection.flatMap { name in model.collections.firstIndex(where: { $0.name == name }) }.map { $0 + 1 } ?? 0
+        rebuildPlaceCommands()
+        let index = placeIndex(filter.place)
         if collectionPopup.indexOfSelectedItem != index { collectionPopup.selectItem(at: index) }
         if searchField.stringValue != filter.text, window.firstResponder !== searchField.currentEditor() { searchField.stringValue = filter.text }
         let kindIndex = filter.kind.flatMap { kind in kindPopup.itemArray.firstIndex(where: { $0.representedObject as? String == kind.rawValue }) } ?? 0
@@ -1249,6 +1363,179 @@ final class MainWindowController: NSObject, NSWindowDelegate {
             }
         }
         collectionsMenuButton.menu = menu
+    }
+
+    /// 1.1.1 touch-up: «Все коллекции» and «Коллекции ▾» are one control. Below the collections to
+    /// show, the pop-up holds what the pull-down held: new, rename, delete, the selection in or out.
+    private func rebuildCollectionPopupCommands(selected: [String]) {
+        guard let menu = collectionPopup.menu else { return }
+        while let last = menu.items.last, last.isSeparatorItem || last.representedObject is CollectionCommand {
+            menu.removeItem(last)
+        }
+        func add(_ title: String, enabled: Bool = true, _ run: @escaping () -> Void) {
+            let item = NSMenuItem(title: title, action: #selector(collectionCommandChosen(_:)), keyEquivalent: "")
+            item.target = self
+            item.isEnabled = enabled
+            item.representedObject = CollectionCommand(run)
+            menu.addItem(item)
+        }
+        menu.autoenablesItems = false
+        menu.addItem(.separator())
+        add(Text.collectionNew) { [weak self] in self?.newCollection(nil) }
+        add(Text.collectionNewWithSelection, enabled: !selected.isEmpty) { [weak self] in self?.newCollectionWithSelection(nil) }
+        if let current = model.filter.collection {
+            add(Text.collectionRename(current)) { [weak self] in self?.renameCurrentCollection(nil) }
+            add(Text.collectionDelete(current)) { [weak self] in self?.deleteCurrentCollection(nil) }
+        }
+        if !model.collections.isEmpty, !selected.isEmpty {
+            menu.addItem(.separator())
+            let holding = model.collectionsHoldingAll(selected)
+            for collection in model.collections {
+                let name = collection.name
+                if holding.contains(name) {
+                    add(Text.collectionRemoveSelection(name)) { [weak self] in self?.runCollectionSelector(#selector(Self.removeSelectionFromCollection(_:)), name: name) }
+                } else {
+                    add(Text.collectionAddSelection(name)) { [weak self] in self?.runCollectionSelector(#selector(Self.addSelectionToCollection(_:)), name: name) }
+                }
+            }
+        }
+    }
+
+    /// An entry of the place pop-up that does something was chosen: it runs, and the pop-up shows
+    /// the place in force again (an entry is no place).
+    @objc func collectionCommandChosen(_ sender: NSMenuItem) {
+        (sender.representedObject as? CollectionCommand)?.run()
+        collectionPopup.selectItem(at: placeIndex(model.filter.place))
+    }
+
+    /// Where a place stands in the pop-up («Главная» when it is not there).
+    func placeIndex(_ place: LibraryFilter.Place) -> Int {
+        collectionPopup.itemArray.firstIndex { item in
+            guard let shown = (item.representedObject as? PlaceItem)?.place else { return false }
+            if case .playlist(let one) = shown, case .playlist(let other) = place { return PlaylistInfo.nameKey(one) == PlaylistInfo.nameKey(other) }
+            return shown == place
+        } ?? 0
+    }
+
+    /// 1.1.1 touch-up: below the places, what manages them: a new playlist (with the ticked
+    /// wallpapers), and for the playlist shown: on the display, rename, delete.
+    private func rebuildPlaceCommands() {
+        guard let menu = collectionPopup.menu else { return }
+        let current = model.filter.place.playlistName
+        let signature = (current ?? "\u{0}") + "|" + shownPlaces.joined(separator: "|")
+        guard signature != placeCommandsSignature else { return }
+        placeCommandsSignature = signature
+        // What was added last time goes; the places stay.
+        for item in placeCommandItems where menu.items.contains(item) { menu.removeItem(item) }
+        placeCommandItems = []
+        func add(_ title: String, symbol: String, _ run: @escaping () -> Void) {
+            let item = NSMenuItem(title: title, action: #selector(collectionCommandChosen(_:)), keyEquivalent: "")
+            item.target = self
+            item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+            item.representedObject = CollectionCommand(run)
+            menu.addItem(item)
+            placeCommandItems.append(item)
+        }
+        menu.autoenablesItems = false
+        let separator = NSMenuItem.separator()
+        menu.addItem(separator)
+        placeCommandItems.append(separator)
+        add(Text.placeNewPlaylist, symbol: "plus") { [weak self] in
+            guard let self else { return }
+            let keys = self.tickedKeys
+            self.createPlaylist(keys: keys) { [weak self] in if !keys.isEmpty { self?.setTicks([]) } }
+        }
+        if let current {
+            add(Text.placePlay(current), symbol: "play.fill") { [weak self] in self?.model.playPlaylistOnTarget(current) }
+            add(Text.placeRename(current), symbol: "pencil") { [weak self] in self?.renamePlaylist(current) }
+            add(Text.placeDelete(current), symbol: "trash") { [weak self] in self?.deletePlaylist(current) }
+        }
+    }
+
+    // MARK: - Ticked wallpapers (1.1.1 touch-up)
+
+    func toggleTick(_ key: String) {
+        if let index = tickedKeys.firstIndex(of: key) {
+            tickedKeys.remove(at: index)
+        } else {
+            tickedKeys.append(key)
+        }
+        showTicks()
+    }
+
+    @objc func clearTicks(_ sender: Any?) { setTicks([]) }
+
+    func setTicks(_ keys: [String]) {
+        tickedKeys = keys
+        showTicks()
+    }
+
+    private func showTicks() {
+        grid.setItems(model.items, busyItemID: model.applyingItemID, baseReason: Text.sceneTileNote(model.base), inPlaylist: Set(tickedKeys))
+        renderTickBar()
+    }
+
+    /// The row over the strip: how many are ticked, «В плейлист ▾» (a new one, every other saved
+    /// playlist, the display's own), «Убрать из «X»» in a playlist, «Снять отметки».
+    private func renderTickBar() {
+        tickBar.isHidden = tickedKeys.isEmpty
+        guard !tickedKeys.isEmpty else { return }
+        tickCountLabel.stringValue = Text.ticksCount(tickedKeys.count)
+        let current = model.filter.place.playlistName
+        removeFromPlaceButton.isHidden = current == nil
+        if let current { removeFromPlaceButton.title = Text.ticksRemoveFrom(current) }
+        let signature = [current ?? "\u{0}"] + model.playlists.map(\.name)
+        guard signature.joined(separator: "|") != tickMenuSignature else { return }
+        tickMenuSignature = signature.joined(separator: "|")
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        let face = NSMenuItem(title: Text.ticksToPlaylist, action: nil, keyEquivalent: "")
+        face.image = NSImage(systemSymbolName: "text.badge.plus", accessibilityDescription: nil)
+        menu.addItem(face)
+        func add(_ title: String, symbol: String, _ run: @escaping () -> Void) {
+            let item = NSMenuItem(title: title, action: #selector(tickCommandChosen(_:)), keyEquivalent: "")
+            item.target = self
+            item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+            item.representedObject = CollectionCommand(run)
+            menu.addItem(item)
+        }
+        add(Text.ticksNewPlaylist, symbol: "plus") { [weak self] in
+            guard let self else { return }
+            self.createPlaylist(keys: self.tickedKeys) { [weak self] in self?.setTicks([]) }
+        }
+        let others = model.playlists.filter { playlist in current.map { !playlist.isNamed($0) } ?? true }
+        if !others.isEmpty { menu.addItem(.separator()) }
+        for playlist in others {
+            let name = playlist.name
+            add(Text.ticksIntoPlaylist(name), symbol: "music.note.list") { [weak self] in
+                guard let self else { return }
+                self.model.perform(.addToPlaylist(name, keys: self.tickedKeys))
+                self.setTicks([])
+            }
+        }
+        menu.addItem(.separator())
+        add(Text.ticksIntoMonitor, symbol: "display") { [weak self] in
+            guard let self else { return }
+            self.model.perform(.stripCheck(keys: self.tickedKeys, on: true))
+            self.setTicks([])
+        }
+        toPlaylistButton.menu = menu
+    }
+
+    @objc func tickCommandChosen(_ sender: NSMenuItem) {
+        (sender.representedObject as? CollectionCommand)?.run()
+    }
+
+    @objc func removeTickedFromPlace(_ sender: Any?) {
+        guard let current = model.filter.place.playlistName, !tickedKeys.isEmpty else { return }
+        model.perform(.removeFromPlaylist(current, keys: tickedKeys))
+        setTicks([])
+    }
+
+    private func runCollectionSelector(_ selector: Selector, name: String) {
+        let item = NSMenuItem(title: name, action: selector, keyEquivalent: "")
+        item.representedObject = name
+        _ = perform(selector, with: item)
     }
 
     private func renderSelection() {
@@ -1344,7 +1631,11 @@ final class MainWindowController: NSObject, NSWindowDelegate {
         filter.text = searchField.stringValue
         filter.kind = (kindPopup.selectedItem?.representedObject as? String).map { ItemKind(name: $0) }
         filter.favouritesOnly = favouritesOnlyCheckbox.state == .on
-        filter.collection = collectionPopup.selectedItem?.representedObject as? String
+        // 1.1.1 touch-up: the pop-up chooses the place (an entry that does something is none: the
+        // place in force stays). Another place starts with nothing ticked.
+        filter.place = (collectionPopup.selectedItem?.representedObject as? PlaceItem)?.place ?? model.filter.place
+        filter.collection = nil
+        if filter.place != model.filter.place, !tickedKeys.isEmpty { setTicks([]) }
         filter.presence = LibraryFilter.Presence(rawValue: presencePopup.selectedItem?.tag ?? 0) ?? .all
         filter.sort = LibraryFilter.Sort(rawValue: sortPopup.selectedItem?.tag ?? 0) ?? .title
         filter.rating = ratingPopup.selectedItem?.representedObject as? String
@@ -1516,6 +1807,8 @@ final class MainWindowController: NSObject, NSWindowDelegate {
         let plan = model.removalPlan(for: chosen)
         guard plan.needsConfirmation else {
             model.perform(.removeItems(chosen))
+            // Review fix (1.1.1 touch-up): a removed wallpaper is ticked no more.
+            if tickedKeys.contains(where: chosen.contains) { setTicks(tickedKeys.filter { !chosen.contains($0) }) }
             return
         }
         let question: Confirmation
@@ -1534,7 +1827,9 @@ final class MainWindowController: NSObject, NSWindowDelegate {
                 button: Text.confirmRemoveButton)
         }
         ask(question) { [weak self] confirmed in
-            if confirmed { self?.model.perform(.removeItems(plan.keys)) }
+            guard confirmed, let self else { return }
+            self.model.perform(.removeItems(plan.keys))
+            if self.tickedKeys.contains(where: plan.keys.contains) { self.setTicks(self.tickedKeys.filter { !plan.keys.contains($0) }) }
         }
     }
 
@@ -1645,6 +1940,16 @@ final class MainWindowController: NSObject, NSWindowDelegate {
         model.perform(holds ? .addToCollection(name, keys: keys) : .removeFromCollection(name, keys: keys))
     }
 
+    @objc func newPlaylistFromTileMenu(_ sender: NSMenuItem) {
+        createPlaylist(keys: sender.representedObject as? [String] ?? [])
+    }
+
+    @objc func toggleSavedPlaylistFromMenu(_ sender: NSMenuItem) {
+        guard let pair = sender.representedObject as? [String], pair.count >= 2 else { return }
+        let keys = Array(pair.dropFirst())
+        setPlaylist(pair[0], holds: !model.playlistsHoldingAll(keys).contains(pair[0]), keys: keys)
+    }
+
     @objc func toggleCollectionFromMenu(_ sender: NSMenuItem) {
         guard let pair = sender.representedObject as? [String], pair.count >= 2 else { return }
         let keys = Array(pair.dropFirst())
@@ -1658,11 +1963,17 @@ final class MainWindowController: NSObject, NSWindowDelegate {
     }
 
     /// Asks for a name and creates a playlist with these wallpapers (none: an empty one).
-    func createPlaylist(keys: [String]) {
+    /// `made` runs once the playlist is there (review fix: not on «Отмена», not on a refused name).
+    func createPlaylist(keys: [String], made: (() -> Void)? = nil) {
         ask(TextQuestion(title: Text.playlistNamePrompt, initial: "")) { [weak self] name in
             guard let self, let name, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
             self.playlistsPanel.pendingSelection = name
-            self.model.perform(.createPlaylist(name, adding: keys))
+            let task = self.model.perform(.createPlaylist(name, adding: keys))
+            guard let made else { return }
+            Task { @MainActor [weak self] in
+                await task.value
+                if self?.model.playlist(named: name) != nil { made() }
+            }
         }
     }
 
@@ -1991,6 +2302,11 @@ final class MainWindowController: NSObject, NSWindowDelegate {
 
     // MARK: - Menu of an item
 
+    /// The menu «≡» of the details: the tile's own menu for that wallpaper.
+    func detailsMenu(_ id: String) -> NSMenu? {
+        model.items.first(where: { $0.id == id }).map { menu(for: $0) }
+    }
+
     private func menu(for item: LibraryEntry) -> NSMenu {
         let menu = NSMenu()
         menu.autoenablesItems = false
@@ -2027,18 +2343,20 @@ final class MainWindowController: NSObject, NSWindowDelegate {
         }
         menu.addItem(.separator())
 
-        let collections = NSMenu()
-        collections.autoenablesItems = false
-        let holding = model.collectionsHoldingAll(keys)
-        for collection in model.collections {
-            add(collection.name, #selector(toggleCollectionFromMenu(_:)), object: [collection.name] + keys, to: collections)
-            collections.items.last?.state = holding.contains(collection.name) ? .on : .off
+        // 1.1.1 touch-up (review fix): playlists are the places now; «В плейлист ▸» stands where the
+        // collections were (a tick: all of these are in it; choosing it then takes them out).
+        let playlistsMenu = NSMenu()
+        playlistsMenu.autoenablesItems = false
+        add(Text.ticksNewPlaylist, #selector(newPlaylistFromTileMenu(_:)), object: keys, to: playlistsMenu)
+        let holding = model.playlistsHoldingAll(keys)
+        if !model.playlists.isEmpty { playlistsMenu.addItem(.separator()) }
+        for playlist in model.playlists {
+            add(Text.ticksIntoPlaylist(playlist.name), #selector(toggleSavedPlaylistFromMenu(_:)), object: [playlist.name] + keys, to: playlistsMenu)
+            playlistsMenu.items.last?.state = holding.contains(playlist.name) ? .on : .off
         }
-        if !model.collections.isEmpty { collections.addItem(.separator()) }
-        add(Text.collectionNewWithSelection, #selector(newCollectionFromMenu(_:)), object: keys, to: collections)
-        let collectionsEntry = NSMenuItem(title: Text.collectionsMenu, action: nil, keyEquivalent: "")
-        collectionsEntry.submenu = collections
-        menu.addItem(collectionsEntry)
+        let playlistsEntry = NSMenuItem(title: Text.ticksToPlaylist, action: nil, keyEquivalent: "")
+        playlistsEntry.submenu = playlistsMenu
+        menu.addItem(playlistsEntry)
         // Round 2: the playlist of the target display, and «Вид ▸».
         let playable = entries.filter { $0.isPresent && Text.kindNotPlayable($0.kind, title: $0.title) == nil }.map(\.id)
         add(Text.addToPlaylistMenu, #selector(addToStripFromMenu(_:)), object: playable, enabled: !playable.isEmpty)
@@ -2051,6 +2369,9 @@ final class MainWindowController: NSObject, NSWindowDelegate {
         menu.addItem(viewEntry)
         menu.addItem(.separator())
         if entries.contains(where: { $0.downloadCommand != nil }) {
+            // 1.1.1 touch-up: the row under the grid is gone; its «Скопировать команду» is here.
+            let commands = entries.filter { $0.downloadCommand != nil }.map(\.id)
+            add(Text.buttonCopyDownloadCommands(commands.count), #selector(copySelectedCommands(_:)), object: commands)
             add(Text.menuImportFromSteam, #selector(importSelectedFromSteam(_:)), object: keys)
         }
         let plan = model.removalPlan(for: keys)
@@ -2122,6 +2443,9 @@ final class MainWindowController: NSObject, NSWindowDelegate {
             model.perform(.settingsOpened)
         }
         controller.panel.update(model.settingsWindowView, busy: model.isBusy)
+        // 1.1.0: the skin and the symbols of the window «Настройки».
+        applyLook()
+        Look.decorate(controller.panel)
         guard live else { return }
         if !controller.window.isVisible { controller.window.center() }
         controller.window.makeKeyAndOrderFront(nil)
@@ -2195,9 +2519,10 @@ final class MainWindowController: NSObject, NSWindowDelegate {
 
     private func renderInstalled() {
         let installed = model.installed
-        filterColumn.isHidden = !installed.panelShown
+        setInstalledPanels(left: installed.panelShown, right: model.panelShown(.installedRight))
         if installed.panelShown { filterColumn.update(model.installedFilterPanel) }
         filtersButton.title = model.installedFilterButtonTitle
+        filtersButton.toolTip = model.installedFilterButtonTip
         filtersButton.state = installed.panelShown ? .on : .off
         let choices = model.installedSortChoices
         if choices != sortSignature {
@@ -2217,6 +2542,12 @@ final class MainWindowController: NSObject, NSWindowDelegate {
         directionButton.title = installed.filter.descending ? "▼" : "▲"
         pager.update(current: installed.page, total: installed.pageCount)
         pager.isHidden = installed.pageCount <= 1
+        // 1.1.1 touch-up: another page starts at its top (the owner's word).
+        if installed.page != shownInstalledPage {
+            shownInstalledPage = installed.page
+            grid.scrollView.contentView.scroll(to: .zero)
+            grid.scrollView.reflectScrolledClipView(grid.scrollView.contentView)
+        }
         pageLabel.stringValue = model.libraryLoaded
             ? Text.installedPageLine(shown: model.items.count, filtered: installed.filteredCount, page: installed.page, pages: installed.pageCount) : ""
     }
@@ -2468,6 +2799,8 @@ final class MainWindowController: NSObject, NSWindowDelegate {
     // MARK: - Window
 
     func show() {
+        // 1.1.0: the season is looked at again whenever the window is shown.
+        applyLook()
         window.makeKeyAndOrderFront(nil)
     }
 
@@ -2486,10 +2819,25 @@ final class MainWindowController: NSObject, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
+        // 1.1.0: a helper that follows a download ends its Steam session with the window.
+        model.endDownloadFollows()
         onClose?()
     }
 
     func windowDidResize(_ notification: Notification) {
-        messageLabel.preferredMaxLayoutWidth = max(200, dropView.bounds.width - 32)
+        updateHeaderCompaction()
     }
+}
+
+/// An entry of the collections pop-up that does something (1.1.1 touch-up).
+final class CollectionCommand: NSObject {
+    let run: () -> Void
+    init(_ run: @escaping () -> Void) { self.run = run }
+}
+
+/// An entry of the place pop-up of «Установлено» (1.1.1 touch-up): «Главная», «Все обои» or a
+/// saved playlist.
+final class PlaceItem: NSObject {
+    let place: LibraryFilter.Place
+    init(_ place: LibraryFilter.Place) { self.place = place }
 }

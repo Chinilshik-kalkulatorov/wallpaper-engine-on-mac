@@ -38,19 +38,51 @@ final class WorkshopPictureStore {
     /// The picture when it is in memory already; otherwise nil, and `completion` is called once
     /// it has arrived (with nil when it could not be had). `owner`: who shows it; when the owner
     /// lets go (`release`) before it arrived, the request is cancelled and nothing is called.
-    func image(_ address: String, maxPixelSize: Int, owner: AnyHashable, completion: @escaping @MainActor (NSImage?) -> Void) -> NSImage? {
+    ///
+    /// 1.1.0: `purpose` and `priority` go to the catalogue (its disk cache and its picture lane:
+    /// a cell on screen is `.visible`, the rest of the page `.prefetch`, the large preview of the
+    /// details `.interactive`). A picture read from disk is decoded off the main thread as well.
+    @discardableResult
+    func image(_ address: String, maxPixelSize: Int, owner: AnyHashable, purpose: WorkshopPicturePurpose = .tile,
+               priority: WorkshopRequest.Priority = .visible, completion: @escaping @MainActor (NSImage?) -> Void) -> NSImage? {
         let key = Self.key(address, maxPixelSize: maxPixelSize)
         if let cached = cache.value(for: key) { return cached }
         guard let catalog else { return nil }
         requests.ask(key, owner: owner, load: {
-            let picture = try await catalog.picture(address: address)
+            let picture = try await catalog.picture(address: address, purpose: purpose, priority: priority)
             try Task.checkCancellation()
-            return PictureRequests<CGImage>.Loaded(WorkshopPictureStore.decode(picture.data, maxPixelSize: maxPixelSize))
+            let decoded = WorkshopPictureStore.decode(picture.data, maxPixelSize: maxPixelSize)
+            // A picture that cannot be decoded is forgotten, so that it is fetched again.
+            if decoded == nil { await catalog.forgetPicture(address: address) }
+            return PictureRequests<CGImage>.Loaded(decoded)
         }, completion: { [weak self] cgImage in
             // `onLoaded` has put it into the cache; what could not be had is nil.
             completion(cgImage == nil ? nil : self?.cache.value(for: key))
+            self?.noteIdle()
         })
         return nil
+    }
+
+    /// The owner of the requests that load every thumbnail of the shown page.
+    static let pageOwner = AnyHashable("page")
+    /// Called once when no picture is on its way any more after a page asked for its thumbnails.
+    var onPageLoaded: (() -> Void)?
+    private var pageWaiting = false
+
+    /// Asks the thumbnails of every tile of the page at prefetch priority (the cells on screen
+    /// have asked theirs at `.visible` already); `onPageLoaded` follows when all have arrived.
+    func loadPage(_ addresses: [String], maxPixelSize: Int) {
+        pageWaiting = true
+        for address in addresses {
+            image(address, maxPixelSize: maxPixelSize, owner: Self.pageOwner, priority: .prefetch) { _ in }
+        }
+        noteIdle()
+    }
+
+    private func noteIdle() {
+        guard pageWaiting, requests.pendingCount == 0 else { return }
+        pageWaiting = false
+        onPageLoaded?()
     }
 
     /// The owner shows something else now: what it waited for alone is no longer fetched.
@@ -60,6 +92,8 @@ final class WorkshopPictureStore {
     /// failed there is forgotten (a picture that failed once is asked again on a new page).
     func pageChanged(keeping addresses: [String], maxPixelSize: Int) {
         requests.keepOnly(Set(addresses.map { Self.key($0, maxPixelSize: maxPixelSize) }), andOf: WorkshopPictureStore.detailsOwner)
+        requests.release(owner: Self.pageOwner)
+        pageWaiting = false
         requests.forgetFailures()
     }
 
@@ -89,12 +123,17 @@ final class MarksView: NSView {
         case installed = "internaldrive.fill"
         /// Round 2: a wallpaper for a portrait display (the tile of «Установлено»).
         case portrait = "iphone"
+        /// 1.1.1 touch-up: its author removed it from the Workshop; only the copy here is left.
+        case gone = "icloud.slash.fill"
 
         var colour: NSColor {
             switch self {
             case .portrait: return .white
-            case .approved: return .systemYellow
-            case .favourite: return .systemPink
+            // 1.1.1 touch-up: Wallpaper Engine's trophy is green.
+            case .approved: return .weApproved
+            // 1.1.1 touch-up: Wallpaper Engine's favourite is violet, not red.
+            case .favourite: return .weFavourite
+            case .gone: return .systemRed
             case .installed: return .white
             }
         }
@@ -113,7 +152,7 @@ final class MarksView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         NSColor.black.withAlphaComponent(0.62).setFill()
-        NSBezierPath(roundedRect: bounds, xRadius: 5, yRadius: 5).fill()
+        NSBezierPath(roundedRect: bounds, xRadius: 3, yRadius: 3).fill()
         var x: CGFloat = 4
         for mark in marks {
             let configuration = NSImage.SymbolConfiguration(pointSize: 11, weight: .bold).applying(NSImage.SymbolConfiguration(paletteColors: [mark.colour]))
@@ -134,7 +173,8 @@ final class MarksView: NSView {
 @MainActor
 final class WorkshopTileCell: NSCollectionViewItem {
     static let identifier = NSUserInterfaceItemIdentifier("WorkshopTileCell")
-    static let cellSize = NSSize(width: 176, height: 150)
+    /// 1.1.1 touch-up: square, as the installed tiles and Wallpaper Engine's.
+    static let cellSize = NSSize(width: 140, height: 140)
 
     private let background = CellBackgroundView()
     let thumbnail = ThumbnailView()
@@ -145,6 +185,11 @@ final class WorkshopTileCell: NSCollectionViewItem {
     /// The address of the picture the cell shows or waits for.
     private var shownAddress: String?
     static let thumbnailPixels = 400
+    /// 1.1.0: the pointer rested 400 ms on the tile (its item page is asked ahead).
+    var onHover: ((String) -> Void)?
+    private var hoverWork: DispatchWorkItem?
+    private var hoverArea: NSTrackingArea?
+    static let hoverDelay: TimeInterval = 0.4
 
     override func loadView() {
         background.frame = NSRect(origin: .zero, size: Self.cellSize)
@@ -160,11 +205,14 @@ final class WorkshopTileCell: NSCollectionViewItem {
         ring.controlSize = .regular
         ring.isIndeterminate = true
         ring.isDisplayedWhenStopped = false
+        // 1.1.1 touch-up: the picture fills the tile and the title lies on it (Wallpaper Engine).
+        thumbnail.cornerRadius = 2
+        titleLabel.isHidden = true
         NSLayoutConstraint.activate([
-            thumbnail.topAnchor.constraint(equalTo: background.topAnchor, constant: 8),
-            thumbnail.leadingAnchor.constraint(equalTo: background.leadingAnchor, constant: 8),
-            thumbnail.trailingAnchor.constraint(equalTo: background.trailingAnchor, constant: -8),
-            thumbnail.heightAnchor.constraint(equalToConstant: 104),
+            thumbnail.topAnchor.constraint(equalTo: background.topAnchor),
+            thumbnail.leadingAnchor.constraint(equalTo: background.leadingAnchor),
+            thumbnail.trailingAnchor.constraint(equalTo: background.trailingAnchor),
+            thumbnail.bottomAnchor.constraint(equalTo: background.bottomAnchor),
             marksView.topAnchor.constraint(equalTo: thumbnail.topAnchor, constant: 4),
             marksView.leadingAnchor.constraint(equalTo: thumbnail.leadingAnchor, constant: 4),
             ring.centerXAnchor.constraint(equalTo: thumbnail.centerXAnchor),
@@ -177,7 +225,34 @@ final class WorkshopTileCell: NSCollectionViewItem {
     }
 
     override var isSelected: Bool {
-        didSet { background.isSelected = isSelected }
+        didSet { thumbnail.selected = isSelected }
+    }
+
+    /// A tracking area of the tile itself (no event monitor, no permission).
+    override func viewDidLayout() {
+        super.viewDidLayout()
+        guard hoverArea == nil else { return }
+        let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self, userInfo: nil)
+        view.addTrackingArea(area)
+        hoverArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        hoverWork?.cancel()
+        let id = tileID
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.tileID == id else { return }
+                self.onHover?(id)
+            }
+        }
+        hoverWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.hoverDelay, execute: work)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        hoverWork?.cancel()
+        hoverWork = nil
     }
 
     static func marks(_ tile: WorkshopTile) -> [MarksView.Mark] {
@@ -187,6 +262,8 @@ final class WorkshopTileCell: NSCollectionViewItem {
         if tile.mark.installed { marks.append(.installed) }
         return marks
     }
+
+    private(set) var infoText = ""
 
     static func tip(_ tile: WorkshopTile) -> String {
         var lines = [DisplayText.clean(tile.item.title)]
@@ -199,12 +276,32 @@ final class WorkshopTileCell: NSCollectionViewItem {
 
     func configure(_ tile: WorkshopTile, pictures: WorkshopPictureStore) {
         tileID = tile.id
+        // 1.1.0: a placeholder while the page is on its way: a neutral fill with a symbol.
+        if tile.isPlaceholder {
+            pictures.release(owner: AnyHashable(ObjectIdentifier(self)))
+            shownAddress = nil
+            view.alphaValue = 1
+            titleLabel.stringValue = ""
+            thumbnail.caption = nil
+            marksView.marks = []
+            view.toolTip = Text.placeholderTip
+            thumbnail.image = nil
+            thumbnail.overlay = nil
+            thumbnail.placeholder = ""
+            thumbnail.placeholderSymbol = "photo"
+            ring.stopAnimation(nil)
+            return
+        }
+        thumbnail.placeholderSymbol = nil
         // Round 3: a file of a blocked author shows dimmed after a click on the stub tile.
         view.alphaValue = tile.blockedAuthor ? 0.4 : 1
         let title = DisplayText.clean(tile.item.title)
         titleLabel.stringValue = title.isEmpty ? Text.untitledWorkshopItem(tile.id) : title
+        thumbnail.caption = titleLabel.stringValue
         marksView.marks = Self.marks(tile)
-        view.toolTip = Self.tip(tile)
+        // 1.1.1 touch-up: no tip on a tile (the details say it); kept, unseen, for what reads it.
+        infoText = Self.tip(tile)
+        view.toolTip = nil
         thumbnail.placeholder = Text.kindName(tile.item.kind ?? "")
         thumbnail.overlay = tile.errorText ?? tile.jobText
         thumbnail.overlayIsError = tile.errorText != nil
@@ -300,9 +397,11 @@ final class TagPillsView: NSView {
 final class WorkshopDetailsPanel: NSView {
     static let width: CGFloat = 300
 
-    private let scrollView = NSScrollView()
+    let scrollView = ThinScrollView()
     private let document = FlippedView()
     private let stack = NSStackView()
+    /// 1.1.0: the panel can be hidden («Скрыть подробности»): its width goes to 0.
+    private(set) var widthConstraint = NSLayoutConstraint()
     let waitingHeading = NSTextField(labelWithString: Text.waitingHeading)
     let waitingStack = NSStackView()
     let preview = ThumbnailView()
@@ -315,7 +414,9 @@ final class WorkshopDetailsPanel: NSView {
     let subscribersLabel = NSTextField(labelWithString: "")
     let datesLabel = NSTextField(wrappingLabelWithString: "")
     let statusLabel = NSTextField(wrappingLabelWithString: "")
-    let stepButton = NSButton(title: Text.workshopStepTitle(.subscribe), target: nil, action: nil)
+    /// «Подписаться» in the accent's blue; the same control is a plain button for «Отменить
+    /// загрузку» and «Отписаться…» (1.1.0).
+    let stepButton = AccentButton(title: Text.workshopStepTitle(.subscribe), symbol: "arrow.down.circle", target: nil, action: nil)
     let commentButton = NSButton(title: Text.buttonComment, target: nil, action: nil)
     let rateButton = NSButton(title: Text.buttonRateInSteam, target: nil, action: nil)
     let copyLinkButton = NSButton(title: Text.buttonCopyLink, target: nil, action: nil)
@@ -336,6 +437,8 @@ final class WorkshopDetailsPanel: NSView {
     var onAction: ((AppModel.Action) -> Void)?
     /// «Отписаться…» asks first; the window does that.
     var onUnsubscribe: ((String) -> Void)?
+    /// 1.1.0: «Подписаться» (the window asks about a preset's base first).
+    var onSubscribe: ((String) -> Void)?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -381,7 +484,6 @@ final class WorkshopDetailsPanel: NSView {
             button.font = NSFont.systemFont(ofSize: NSFont.smallSystemFontSize)
         }
         stepButton.controlSize = .regular
-        stepButton.font = NSFont.systemFont(ofSize: NSFont.systemFontSize)
         commentButton.toolTip = Text.steamOnlyTip
         rateButton.toolTip = Text.steamOnlyTip
         heartButton.toolTip = Text.heartTip
@@ -406,8 +508,10 @@ final class WorkshopDetailsPanel: NSView {
         scrollView.drawsBackground = true
         scrollView.translatesAutoresizingMaskIntoConstraints = false
         addSubview(scrollView)
+        widthConstraint = widthAnchor.constraint(equalToConstant: Self.width)
+        scrollView.capped = true
         NSLayoutConstraint.activate([
-            widthAnchor.constraint(equalToConstant: Self.width),
+            widthConstraint,
             scrollView.topAnchor.constraint(equalTo: topAnchor),
             scrollView.bottomAnchor.constraint(equalTo: bottomAnchor),
             scrollView.leadingAnchor.constraint(equalTo: leadingAnchor),
@@ -480,8 +584,15 @@ final class WorkshopDetailsPanel: NSView {
         set(noteLabel, details.note)
         set(descriptionLabel, details.description)
         stepButton.title = details.stepTitle
+        // 1.1.0: «Подписаться» and «Отписаться…» in the accent (the contract's one-click pair);
+        // «Отменить загрузку» stays plain.
+        stepButton.accented = details.step != .cancelDownload
+        stepButton.symbolName = details.step == .subscribe ? "arrow.down.circle" : (details.step == .cancelDownload ? "xmark.circle" : "xmark")
         stepButton.isEnabled = !busy
         heartButton.title = Text.buttonHeart(details.isFavourite)
+        heartButton.image = Look.symbol(details.isFavourite ? "heart.fill" : "heart", heartButton.title, size: 11)
+        heartButton.imagePosition = .imageLeading
+        heartButton.contentTintColor = details.isFavourite ? .weFavourite : nil
         // Round 3: «Просмотр (N) пресетов», «Просмотреть всё от {author} (N)», «Заблок. {author}».
         presetsButton.title = details.presetsButton ?? ""
         presetsButton.isHidden = details.presetsButton == nil
@@ -504,7 +615,8 @@ final class WorkshopDetailsPanel: NSView {
                 }
             }
             if let address {
-                let full = pictures.image(address, maxPixelSize: 900, owner: owner) { [weak self] image in
+                // 1.1.0: the large preview goes first in the picture lane, not behind the thumbnails.
+                let full = pictures.image(address, maxPixelSize: 900, owner: owner, purpose: .preview, priority: .interactive) { [weak self] image in
                     guard let self, self.previewAddress == address, let image else { return }
                     self.preview.image = image
                 }
@@ -516,7 +628,9 @@ final class WorkshopDetailsPanel: NSView {
     @objc func stepPressed(_ sender: Any?) {
         guard let shown else { return }
         switch shown.step {
-        case .subscribe: onAction?(.workshopSubscribe([shown.id]))
+        case .subscribe:
+            // 1.1.0: the window asks «Подписаться на оба?» first when a preset needs its base.
+            if let onSubscribe { onSubscribe(shown.id) } else { onAction?(.workshopSubscribe([shown.id])) }
         case .cancelDownload: onAction?(.workshopCancelDownload(shown.id))
         case .unsubscribe: onUnsubscribe?(shown.id)
         }
@@ -565,7 +679,7 @@ final class WorkshopDetailsPanel: NSView {
 
 /// The tab itself.
 @MainActor
-final class WorkshopGridPanel: NSView, NSCollectionViewDataSource, NSCollectionViewDelegate {
+final class WorkshopGridPanel: NSView, NSCollectionViewDataSource, NSCollectionViewDelegate, NSCollectionViewDelegateFlowLayout {
     let searchField = NSSearchField()
     let exactCheckbox = NSButton(checkboxWithTitle: Text.workshopExactPhrase, target: nil, action: nil)
     let filtersButton = NSButton(title: Text.workshopFiltersButton(filtered: false), target: nil, action: nil)
@@ -573,7 +687,7 @@ final class WorkshopGridPanel: NSView, NSCollectionViewDataSource, NSCollectionV
     let countLabel = NSTextField(labelWithString: "")
     let spinner = NSProgressIndicator()
 
-    let filterScroll = NSScrollView()
+    let filterScroll = ThinScrollView()
     private let filterDocument = FlippedView()
     private let filterStack = NSStackView()
     let resetButton = NSButton(title: Text.workshopResetFilters, target: nil, action: nil)
@@ -582,15 +696,14 @@ final class WorkshopGridPanel: NSView, NSCollectionViewDataSource, NSCollectionV
     private var filterSignature: [String] = ["?"]
     private var allNoneTags: [Int: (group: String, tags: [String])] = [:]
 
-    let scrollView = NSScrollView()
+    let scrollView = ThinScrollView()
     let collectionView = GridCollectionView()
     let pictures = WorkshopPictureStore()
     let emptyLabel = NSTextField(wrappingLabelWithString: "")
     /// «Перезагрузка» or «Показать страницы Steam здесь», by what went wrong.
     let failureButton = NSButton(title: Text.buttonWorkshopReload, target: nil, action: nil)
     let notesLabel = NSTextField(wrappingLabelWithString: "")
-    let pagerStack = NSStackView()
-    private var pagerSignature: [Int] = []
+    let pager = PagerRow(frame: .zero)
     let details = WorkshopDetailsPanel(frame: .zero)
     // Round 3: the banner of a related view with its close cross, the order of an author's files,
     // «Загрузить все» of a collection, and the stub tile of the blocked authors' files.
@@ -600,6 +713,14 @@ final class WorkshopGridPanel: NSView, NSCollectionViewDataSource, NSCollectionV
     let downloadAllButton = NSButton(title: RelatedTexts.downloadAll, target: nil, action: nil)
     let bannerRow = NSStackView()
     let blockedStubButton = NSButton(title: "", target: nil, action: nil)
+    /// 1.1.0: «Показать или скрыть подробности» at the right end of the top row.
+    let detailsToggle = NSButton(title: Text.detailsToggleTip, target: nil, action: nil)
+    /// What the panels show now (the window animates a change).
+    private(set) var leftShown = true
+    private(set) var rightShown = true
+    /// The duration of a panel's animation (0: none; the self-test and «Уменьшение движения»).
+    var panelAnimation: TimeInterval = 0.2
+    var onHover: ((String) -> Void)?
 
     private(set) var tiles: [WorkshopTile] = []
     private var rendering = false
@@ -609,6 +730,7 @@ final class WorkshopGridPanel: NSView, NSCollectionViewDataSource, NSCollectionV
     /// «…» of the pager asks for a number; the window asks (the self-test answers).
     var askPage: ((@escaping @MainActor (String?) -> Void) -> Void)?
     var onUnsubscribe: ((String) -> Void)?
+    var onSubscribe: ((String) -> Void)?
     /// A double click on a tile whose files are here: show it and close.
     var onApplyInstalled: ((String) -> Void)?
     var menuProvider: ((WorkshopTile, [WorkshopTile]) -> NSMenu?)?
@@ -652,7 +774,16 @@ final class WorkshopGridPanel: NSView, NSCollectionViewDataSource, NSCollectionV
         spinner.style = .spinning
         spinner.controlSize = .small
         spinner.isDisplayedWhenStopped = false
-        let top = NSStackView(views: [searchField, exactCheckbox, filtersButton, sortPopup, spinner, countLabel])
+        detailsToggle.target = self
+        detailsToggle.action = #selector(toggleDetails(_:))
+        detailsToggle.bezelStyle = .rounded
+        detailsToggle.setSymbol("sidebar.right", only: true)
+        detailsToggle.toolTip = Text.detailsToggleTip
+        detailsToggle.setContentHuggingPriority(.required, for: .horizontal)
+        let topSpacer = NSView()
+        topSpacer.setContentHuggingPriority(NSLayoutConstraint.Priority(1), for: .horizontal)
+        topSpacer.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(1), for: .horizontal)
+        let top = NSStackView(views: [searchField, exactCheckbox, filtersButton, sortPopup, spinner, countLabel, topSpacer, detailsToggle])
         top.orientation = .horizontal
         top.spacing = 10
         top.translatesAutoresizingMaskIntoConstraints = false
@@ -700,13 +831,12 @@ final class WorkshopGridPanel: NSView, NSCollectionViewDataSource, NSCollectionV
         filterScroll.documentView = filterDocument
         filterScroll.hasVerticalScroller = true
         filterScroll.borderType = .bezelBorder
+        filterScroll.capped = true
         filterScroll.translatesAutoresizingMaskIntoConstraints = false
 
-        let layout = NSCollectionViewFlowLayout()
+        // 1.1.1 touch-up: the tiles almost touch and fill the row (`FillingGrid`).
+        let layout = FillingFlowLayout()
         layout.itemSize = WorkshopTileCell.cellSize
-        layout.minimumInteritemSpacing = 6
-        layout.minimumLineSpacing = 6
-        layout.sectionInset = NSEdgeInsets(top: 8, left: 8, bottom: 8, right: 8)
         collectionView.collectionViewLayout = layout
         collectionView.register(WorkshopTileCell.self, forItemWithIdentifier: WorkshopTileCell.identifier)
         collectionView.dataSource = self
@@ -721,6 +851,10 @@ final class WorkshopGridPanel: NSView, NSCollectionViewDataSource, NSCollectionV
             return self.menuProvider?(self.tiles[indexPath.item], self.selectedTiles)
         }
         scrollView.documentView = collectionView
+        // 1.1.1 touch-up: the tiles fill the row again whenever the width changes.
+        scrollView.contentView.postsFrameChangedNotifications = true
+        NotificationCenter.default.addObserver(self, selector: #selector(gridResized(_:)), name: NSView.frameDidChangeNotification,
+                                               object: scrollView.contentView)
         scrollView.hasVerticalScroller = true
         scrollView.borderType = .bezelBorder
         scrollView.drawsBackground = true
@@ -737,19 +871,22 @@ final class WorkshopGridPanel: NSView, NSCollectionViewDataSource, NSCollectionV
         notesLabel.textColor = .systemOrange
         notesLabel.isHidden = true
         notesLabel.translatesAutoresizingMaskIntoConstraints = false
-        pagerStack.orientation = .horizontal
-        pagerStack.spacing = 4
-        pagerStack.translatesAutoresizingMaskIntoConstraints = false
+        pager.onPage = { [weak self] page in self?.onAction?(.workshopPage(page)) }
+        pager.onGap = { [weak self] in self?.gapPressed(nil) }
         details.onAction = { [weak self] action in self?.onAction?(action) }
         details.onUnsubscribe = { [weak self] id in self?.onUnsubscribe?(id) }
+        details.onSubscribe = { [weak self] id in
+            guard let self else { return }
+            if let onSubscribe = self.onSubscribe { onSubscribe(id) } else { self.onAction?(.workshopSubscribe([id])) }
+        }
 
-        for view in [top, bannerRow, filterScroll, scrollView, emptyLabel, failureButton, notesLabel, blockedStubButton, pagerStack, details] as [NSView] { addSubview(view) }
+        for view in [top, bannerRow, filterScroll, scrollView, emptyLabel, failureButton, notesLabel, blockedStubButton, pager, details] as [NSView] { addSubview(view) }
         filterWidth = filterScroll.widthAnchor.constraint(equalToConstant: 216)
         bannerHeight = bannerRow.heightAnchor.constraint(equalToConstant: 0)
         NSLayoutConstraint.activate([
             top.topAnchor.constraint(equalTo: topAnchor),
             top.leadingAnchor.constraint(equalTo: leadingAnchor),
-            top.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor),
+            top.trailingAnchor.constraint(equalTo: trailingAnchor),
             bannerRow.topAnchor.constraint(equalTo: top.bottomAnchor, constant: 6),
             bannerRow.leadingAnchor.constraint(equalTo: scrollView.leadingAnchor),
             bannerRow.trailingAnchor.constraint(equalTo: scrollView.trailingAnchor),
@@ -774,10 +911,11 @@ final class WorkshopGridPanel: NSView, NSCollectionViewDataSource, NSCollectionV
             notesLabel.topAnchor.constraint(equalTo: scrollView.bottomAnchor, constant: 4),
             notesLabel.leadingAnchor.constraint(equalTo: scrollView.leadingAnchor),
             notesLabel.trailingAnchor.constraint(equalTo: scrollView.trailingAnchor),
-            pagerStack.topAnchor.constraint(equalTo: notesLabel.bottomAnchor, constant: 4),
-            pagerStack.centerXAnchor.constraint(equalTo: scrollView.centerXAnchor),
-            pagerStack.bottomAnchor.constraint(equalTo: bottomAnchor),
-            pagerStack.heightAnchor.constraint(equalToConstant: 24),
+            pager.topAnchor.constraint(equalTo: notesLabel.bottomAnchor, constant: 4),
+            pager.centerXAnchor.constraint(equalTo: scrollView.centerXAnchor),
+            pager.widthAnchor.constraint(equalTo: scrollView.widthAnchor),
+            pager.bottomAnchor.constraint(equalTo: bottomAnchor),
+            pager.heightAnchor.constraint(equalToConstant: 28),
             emptyLabel.centerXAnchor.constraint(equalTo: scrollView.centerXAnchor),
             emptyLabel.centerYAnchor.constraint(equalTo: scrollView.centerYAnchor, constant: -16),
             emptyLabel.widthAnchor.constraint(lessThanOrEqualTo: scrollView.widthAnchor, constant: -40),
@@ -807,8 +945,12 @@ final class WorkshopGridPanel: NSView, NSCollectionViewDataSource, NSCollectionV
         exactCheckbox.state = state.exactPhrase ? .on : .off
         let panel = model.workshopFilterPanel
         filtersButton.title = Text.workshopFiltersButton(filtered: panel.isFiltered)
-        filterScroll.isHidden = !state.filterPanelShown
-        filterWidth.constant = state.filterPanelShown ? 216 : 0
+        filtersButton.toolTip = Text.filtersButtonTip(filtering: panel.isFiltered)
+        setPanels(left: state.filterPanelShown, right: model.panelShown(.workshopRight))
+        // No counts on the button (1.1.1 touch-up): a filter in force fills its picture and tints it.
+        filtersButton.contentTintColor = (state.filterPanelShown || panel.isFiltered) ? Palette.accent : nil
+        filtersButton.image = Look.filtersImage(filtering: panel.isFiltered)
+        detailsToggle.contentTintColor = rightShown ? Palette.accent : nil
         renderFilters(panel)
         let sortName = state.filter.sort.rawValue
         if let index = sortPopup.itemArray.firstIndex(where: { $0.representedObject as? String == sortName }), sortPopup.indexOfSelectedItem != index {
@@ -866,7 +1008,20 @@ final class WorkshopGridPanel: NSView, NSCollectionViewDataSource, NSCollectionV
             tiles = newTiles
             // Another page (or another query): the thumbnails of the tiles that left are no
             // longer fetched, and what failed is asked again.
-            if !sameOrder { pictures.pageChanged(keeping: newTiles.compactMap { $0.item.thumbnailURL }, maxPixelSize: WorkshopTileCell.thumbnailPixels) }
+            if !sameOrder {
+                let addresses = newTiles.compactMap { $0.item.thumbnailURL }
+                pictures.pageChanged(keeping: addresses, maxPixelSize: WorkshopTileCell.thumbnailPixels)
+                // 1.1.0: after the cells on screen have asked theirs, every other thumbnail of the
+                // page at prefetch priority; when all are in, the next page may be asked ahead.
+                if !addresses.isEmpty {
+                    DispatchQueue.main.async { [weak self] in
+                        MainActor.assumeIsolated {
+                            guard let self, self.tiles.map(\.id) == newTiles.map(\.id) else { return }
+                            self.pictures.loadPage(addresses, maxPixelSize: WorkshopTileCell.thumbnailPixels)
+                        }
+                    }
+                }
+            }
             if sameOrder {
                 for indexPath in collectionView.indexPathsForVisibleItems() {
                     guard indexPath.item < tiles.count, let cell = collectionView.item(at: indexPath) as? WorkshopTileCell else { continue }
@@ -942,36 +1097,32 @@ final class WorkshopGridPanel: NSView, NSCollectionViewDataSource, NSCollectionV
         }
     }
 
+    private var shownPage = 0
     private func renderPager(current: Int, total: Int) {
-        let signature = [current, total]
-        guard signature != pagerSignature else { return }
-        pagerSignature = signature
-        for view in pagerStack.arrangedSubviews {
-            pagerStack.removeArrangedSubview(view)
-            view.removeFromSuperview()
-        }
-        for entry in WorkshopPager.entries(current: current, total: total) {
-            let button: NSButton
-            switch entry {
-            case .page(let page):
-                button = NSButton(title: "\(page)", target: self, action: #selector(pagePressed(_:)))
-                button.tag = page
-                if page == current {
-                    button.isEnabled = false
-                    button.font = NSFont.boldSystemFont(ofSize: NSFont.smallSystemFontSize)
-                }
-            case .gap:
-                button = NSButton(title: Text.pagerGap, target: self, action: #selector(gapPressed(_:)))
-                button.toolTip = Text.pagerPrompt
-            }
-            button.controlSize = .small
-            button.bezelStyle = .inline
-            pagerStack.addArrangedSubview(button)
+        pager.update(current: current, total: total)
+        // 1.1.1 touch-up: another page starts at its top.
+        if current != shownPage {
+            shownPage = current
+            scrollView.contentView.scroll(to: .zero)
+            scrollView.reflectScrolledClipView(scrollView.contentView)
         }
     }
 
+    private var gridLaidOutWidth: CGFloat = 0
+    @objc private func gridResized(_ notification: Notification) {
+        let width = scrollView.contentView.bounds.width
+        guard abs(width - gridLaidOutWidth) > 0.5 else { return }
+        gridLaidOutWidth = width
+        collectionView.collectionViewLayout?.invalidateLayout()
+    }
+
+    /// The tile's size, stretched to fill the row (`FillingGrid`).
+    func collectionView(_ collectionView: NSCollectionView, layout collectionViewLayout: NSCollectionViewLayout, sizeForItemAt indexPath: IndexPath) -> NSSize {
+        FillingGrid.size(base: WorkshopTileCell.cellSize, width: FillingGrid.width(of: collectionView))
+    }
+
     /// The buttons of the pager, by what they show (for the self-test).
-    var pagerTitles: [String] { pagerStack.arrangedSubviews.compactMap { ($0 as? NSButton)?.title } }
+    var pagerTitles: [String] { pager.titles }
 
     // MARK: - Controls
 
@@ -990,6 +1141,46 @@ final class WorkshopGridPanel: NSView, NSCollectionViewDataSource, NSCollectionV
     }
 
     @objc func toggleFilters(_ sender: Any?) { onAction?(.workshopToggleFilterPanel) }
+    @objc func toggleDetails(_ sender: Any?) { onAction?(.togglePanel(PanelKey.workshopRight.rawValue)) }
+
+    /// Shows or hides the two side panels; a change is animated (`panelAnimation`), and the grid's
+    /// layout is computed again once, at its end.
+    func setPanels(left: Bool, right: Bool) {
+        guard left != leftShown || right != rightShown else { return }
+        let changedLeft = left != leftShown, changedRight = right != rightShown
+        leftShown = left
+        rightShown = right
+        if changedLeft, left { filterScroll.isHidden = false }
+        if changedRight, right { details.isHidden = false }
+        let finish: @MainActor () -> Void = { [weak self] in
+            guard let self else { return }
+            self.filterScroll.isHidden = !self.leftShown
+            self.details.isHidden = !self.rightShown
+            self.collectionView.collectionViewLayout?.invalidateLayout()
+        }
+        guard panelAnimation > 0, window != nil else {
+            filterWidth.constant = left ? CGFloat(PanelKey.workshopLeft.width) : 0
+            details.widthConstraint.constant = right ? CGFloat(PanelKey.workshopRight.width) : 0
+            filterScroll.alphaValue = left ? 1 : 0
+            details.alphaValue = right ? 1 : 0
+            finish()
+            return
+        }
+        NSAnimationContext.runAnimationGroup({ context in
+            context.duration = panelAnimation
+            context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            context.allowsImplicitAnimation = true
+            if changedLeft {
+                filterWidth.animator().constant = left ? CGFloat(PanelKey.workshopLeft.width) : 0
+                filterScroll.animator().alphaValue = left ? 1 : 0
+            }
+            if changedRight {
+                details.widthConstraint.animator().constant = right ? CGFloat(PanelKey.workshopRight.width) : 0
+                details.animator().alphaValue = right ? 1 : 0
+            }
+            layoutSubtreeIfNeeded()
+        }, completionHandler: { MainActor.assumeIsolated { finish() } })
+    }
     @objc func resetFilters(_ sender: Any?) { onAction?(.workshopResetFilters) }
 
     @objc func sortChanged(_ sender: Any?) {
@@ -1012,12 +1203,10 @@ final class WorkshopGridPanel: NSView, NSCollectionViewDataSource, NSCollectionV
         onAction?(.workshopFilterAll(group: part.group, tags: part.tags, on: false))
     }
 
-    @objc func pagePressed(_ sender: NSButton) { onAction?(.workshopPage(sender.tag)) }
-
     @objc func gapPressed(_ sender: Any?) {
         askPage? { [weak self] typed in
             guard let self, let typed else { return }
-            let total = self.pagerSignature.count == 2 ? self.pagerSignature[1] : 0
+            let total = self.pager.total
             guard let page = WorkshopPager.page(typed: typed, total: total) else { return }
             self.onAction?(.workshopPage(page))
         }
@@ -1052,7 +1241,7 @@ final class WorkshopGridPanel: NSView, NSCollectionViewDataSource, NSCollectionV
         if tile.mark.installed {
             onApplyInstalled?(tile.id)
         } else if tile.step == .subscribe {
-            onAction?(.workshopSubscribe([tile.id]))
+            if let onSubscribe { onSubscribe(tile.id) } else { onAction?(.workshopSubscribe([tile.id])) }
         }
     }
 
@@ -1083,7 +1272,10 @@ final class WorkshopGridPanel: NSView, NSCollectionViewDataSource, NSCollectionV
 
     func collectionView(_ collectionView: NSCollectionView, itemForRepresentedObjectAt indexPath: IndexPath) -> NSCollectionViewItem {
         let made = collectionView.makeItem(withIdentifier: WorkshopTileCell.identifier, for: indexPath)
-        if let cell = made as? WorkshopTileCell, indexPath.item < tiles.count { cell.configure(tiles[indexPath.item], pictures: pictures) }
+        if let cell = made as? WorkshopTileCell, indexPath.item < tiles.count {
+            cell.onHover = { [weak self] id in self?.onHover?(id) }
+            cell.configure(tiles[indexPath.item], pictures: pictures)
+        }
         return made
     }
 

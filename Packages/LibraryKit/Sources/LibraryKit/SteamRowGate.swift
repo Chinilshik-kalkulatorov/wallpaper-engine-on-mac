@@ -12,6 +12,11 @@ import Foundation
 /// | `appcache/appinfo.vdf` | entry 431960 and the string-table offset of the header | only while no `steam_osx` process runs; the file before each write is kept in `<support>/steam-backup` |
 /// | `steamapps/common/wallpaper_engine/launch-driftglass.sh` | the launcher the patched entry names | while the client's app manifest says the row is installed; removed again by `unpatch` |
 ///
+/// The launcher reads the new lines of `logs/content_log.txt` while it runs (Steam's «ЗАКРЫТЬ»
+/// shows there as «Terminating», 1.1.0) and keeps nothing of them; that file is read, never written.
+/// A launcher of an older text is replaced by temporary file and rename, also while Steam runs: a
+/// launcher that runs keeps its old text, because the rename keeps the old file for it.
+///
 /// A test checks that no other source file of the package spells these two paths. The real Steam
 /// folder of the account is written only by the helper inside the installed application
 /// (`/Applications/….app/Contents/Helpers/`) or with `DRIFTGLASS_STEAMROW_ALLOW_REAL=1`; every
@@ -46,6 +51,11 @@ public struct SteamRowGate: Sendable {
         /// The tool the launcher starts the bundle with. Tests name a stand-in.
         public var openTool = "/usr/bin/open"
         public var maximumFileBytes = 256 * 1024 * 1024
+        /// How long `patch` and `unpatch` wait for the lock another process holds (1.1.1, rule 2)
+        /// before they give up with `failed` and write nothing.
+        public var lockTimeout: TimeInterval = 30
+        /// Tests: runs while the lock is held, right after the application cache was read.
+        var whileLocked: (@Sendable () -> Void)?
 
         public init(steamRoot: URL, supportDirectory: URL, bundle: URL) {
             self.steamRoot = steamRoot
@@ -85,40 +95,107 @@ public struct SteamRowGate: Sendable {
         "'" + text.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
+    /// The client's content log, relative to the Steam root. The launcher reads its new lines (and
+    /// keeps nothing of them); it is not a file this gate writes.
+    public static let contentLogRelativePath = "logs/content_log.txt"
+
     /// The launcher the patched entry names. It belongs to the helper: nobody else writes it.
     ///
-    /// It starts the bundle through `open -W` in the background and waits for it. On TERM or INT
-    /// (Steam's «ЗАКРЫТЬ») it asks the window app to close its window, waits at most 10 s for
-    /// `open` to end (a deadline by the clock, not a count of rounds), ends `open` when it is
-    /// still there, and exits 0. The wallpapers keep playing: they belong to the agent.
-    public static func launcherText(bundle: String, openTool: String = "/usr/bin/open") -> String {
-        """
+    /// It starts the bundle through `open -W` in the background and waits for it. Steam's
+    /// «ЗАКРЫТЬ» sends no signal on the Mac (1.1.0 research: the client asks the process it started
+    /// to terminate as an application through `NSRunningApplication`, which a script is not, and
+    /// gives up), but the client writes «AppID 431960 state changed : …Terminating,» into
+    /// `content_log.txt`. The launcher follows that log from its end (`tail -n 0 -F`, which also
+    /// follows a log that is renamed, truncated or created later) and on that line asks the window
+    /// app to close its window, waits at most 10 s for `open` to end (a deadline by the clock), ends
+    /// `open` with KILL when it is still there, and exits 0. The wallpapers keep playing: they belong
+    /// to the agent. Steam may start it with signals blocked, so nothing relies on a signal reaching
+    /// it; TERM and INT still close the window when they do arrive. ⌘Q ends `open` and with it the
+    /// launcher. Its own children end by KILL.
+    ///
+    /// 1.1.1 touch-up (the owner's word, 2026-12-11: «ЗАКРЫТЬ» must stop the wallpapers, and Steam
+    /// must say «ЗАКРЫТЬ» while they play, as on Windows): «ЗАКРЫТЬ» starts the window app with
+    /// `--steam-close`, which closes the window and stops the wallpapers (unless Steam is being
+    /// restarted by the program itself). When the keeper asked for the start (`SteamRowAttach`:
+    /// a fresh `<support>/steam-attach.request`, taken and removed here), no window opens: the
+    /// launcher only stands for the wallpapers in Steam while the agent runs (`agentCheck`).
+    public static func launcherText(bundle: String, contentLog: String, support: String? = nil, openTool: String = "/usr/bin/open",
+                                    agentCheck: String = SteamRowAttach.agentCheck) -> String {
+        let attach = support.map { folder in
+            """
+            # The keeper asked for this start (a request of at most \(SteamRowAttach.requestFreshSeconds) s): the wallpapers already play,
+            # no window opens, this script only stands for them in Steam while the agent runs.
+            REQUEST=\(shellQuoted(folder + "/" + SteamRowAttach.requestName))
+            if [ -f "$REQUEST" ]; then
+                age=$(( $(/bin/date +%s) - $(/usr/bin/stat -f %m "$REQUEST" 2>/dev/null || echo 0) ))
+                /bin/rm -f "$REQUEST"
+                [ "$age" -ge 0 ] && [ "$age" -le \(SteamRowAttach.requestFreshSeconds) ] && MODE=attach
+            fi
+
+            """
+        } ?? ""
+        // A running window app gets Steam's «ЗАПУСТИТЬ» without arguments: the request says it.
+        let launchRequest = support.map { folder in
+            "/usr/bin/touch \(shellQuoted(folder + "/" + SteamRowAttach.launchRequestName)) 2>/dev/null\n    "
+        } ?? ""
+        return """
         #!/bin/sh
         # Wallpaper Engine on this Mac: Steam starts this for app \(SteamGate.appID).
         # Written by driftglass-steamrow, which replaces it when its text changes. Do not edit.
+        # Steam's «ЗАКРЫТЬ» sends no signal: the Mac client asks the process it started to terminate as an
+        # application (NSRunningApplication), which this script is not, and gives up. It logs «Terminating»
+        # for the app in content_log.txt; that line closes the window and stops the wallpapers (--steam-close).
+        # Steam may start this script with signals blocked, so nothing here relies on a signal reaching it;
+        # its own children end by KILL.
         APP=\(shellQuoted(bundle))
-        \(shellQuoted(openTool)) -W -a "$APP" --args --show installed &
+        LOG=\(shellQuoted(contentLog))
+        LAUNCHER=$$
+        MODE=window
+        \(attach)if [ "$MODE" = attach ]; then
+            ( while \(agentCheck); do /bin/sleep 2; done ) &
+        else
+            \(launchRequest)\(shellQuoted(openTool)) -W -a "$APP" --args --show installed &
+        fi
         OPENER=$!
-        closing() {
-            trap '' TERM INT
-            "$APP/Contents/MacOS/Driftglass" --quit-window >/dev/null 2>&1 &
+        # Nothing below has anything to tell Steam (job notices such as "Killed: 9" included).
+        exec 2>/dev/null
+        WATCHER=
+        close_window() {
+            "$APP/Contents/MacOS/Driftglass" \(SteamRowAttach.closeArgument) >/dev/null 2>&1 &
             deadline=$(( $(/bin/date +%s) + 10 ))
             while kill -0 "$OPENER" 2>/dev/null && [ "$(/bin/date +%s)" -lt "$deadline" ]; do
                 /bin/sleep 0.1
             done
-            # The window did not close in time: nothing of this launcher stays behind.
-            kill "$OPENER" 2>/dev/null
+            # The window did not close in time: open ends here, and with it this launcher.
+            kill -KILL "$OPENER" 2>/dev/null
+        }
+        finish() {
+            trap '' TERM INT
+            [ -n "$WATCHER" ] && kill -KILL "$WATCHER" 2>/dev/null
+            /usr/bin/pkill -KILL -P "$LAUNCHER" -x tail 2>/dev/null
             exit 0
         }
+        closing() {
+            trap '' TERM INT
+            close_window
+            finish
+        }
         trap closing TERM INT
+        /usr/bin/tail -n 0 -F "$LOG" 2>/dev/null | while IFS= read -r line; do
+            case "$line" in
+                *"AppID \(SteamGate.appID) state changed : "*Terminating*) close_window; exit 0 ;;
+            esac
+        done &
+        WATCHER=$!
         wait "$OPENER"
-        exit 0
+        finish
 
         """
     }
 
     private var launcherText: String {
-        SteamRowGate.launcherText(bundle: configuration.bundle.path, openTool: configuration.openTool)
+        SteamRowGate.launcherText(bundle: configuration.bundle.path, contentLog: rootPath + "/" + SteamRowGate.contentLogRelativePath,
+                                  support: configuration.supportDirectory.path, openTool: configuration.openTool)
     }
 
     private enum LauncherState { case current, different, missing, notAFile }
@@ -204,7 +281,12 @@ public struct SteamRowGate: Sendable {
                               launcher: launcher, result: .ok, detail: nil, backup: nil)
     }
 
-    /// What is there now. Reads only.
+    /// What is there now. Reads only, and takes no lock: the gate replaces the file by rename, so
+    /// a reader sees the old or the new file whole. The client may write it in place, though. A
+    /// file that does not parse comes back as `format-changed` (or `failed` when it cannot be
+    /// read or is not there) with `changeNumber` null: `isRetryable` is true for exactly these,
+    /// and the caller asks again 2 s later. Only the same answer for an unchanged file
+    /// (`applicationCacheStamp()`) is final.
     public func status() -> SteamRowReport {
         var report = baseReport()
         do {
@@ -221,15 +303,118 @@ public struct SteamRowGate: Sendable {
         return report
     }
 
+    /// The size, modification time and identity of the application cache, without reading it
+    /// (`lstat`, no link followed); nil when there is nothing under its name. The keeper
+    /// (`SteamRowKeeper`, 1.1.1) compares two of these every 2 s while a client runs.
+    public func applicationCacheStamp() -> FileStamp? {
+        var info = stat()
+        guard lstat(appInfoPath, &info) == 0 else { return nil }
+        return FileStamp(size: Int64(info.st_size),
+                         modified: Int64(info.st_mtimespec.tv_sec) * 1_000_000_000 + Int64(info.st_mtimespec.tv_nsec),
+                         inode: UInt64(info.st_ino), device: Int64(info.st_dev))
+    }
+
+    /// What `applicationCacheStamp()` returns: two equal stamps mean an unchanged file.
+    public struct FileStamp: Sendable, Equatable, Hashable {
+        public var size: Int64
+        /// Nanoseconds since 1970.
+        public var modified: Int64
+        public var inode: UInt64
+        public var device: Int64
+
+        public init(size: Int64, modified: Int64, inode: UInt64, device: Int64) {
+            self.size = size
+            self.modified = modified
+            self.inode = inode
+            self.device = device
+        }
+    }
+
+    // MARK: The lock (1.1.1, rule 2)
+
+    /// The file every `patch` and `unpatch`, in any process (keeper, agent, window), holds an
+    /// exclusive `flock` on while it reads, backs up and writes: `<support>/steam-backup/patch.lock`.
+    public static let lockName = "patch.lock"
+    public var lockFile: URL { backupFolder.appendingPathComponent(SteamRowGate.lockName) }
+
+    /// Opens (creates when missing) the lock file and takes the exclusive `flock`, waiting at most
+    /// `lockTimeout`. The lock belongs to the open file: it goes with `close`, and the kernel
+    /// releases it when the process that holds it dies.
+    private func acquireLock() throws -> Int32 {
+        do {
+            try FileManager.default.createDirectory(at: backupFolder, withIntermediateDirectories: true)
+        } catch {
+            throw Refusal(result: .failed, detail: "the folder of the lock \(lockFile.path) could not be created; nothing was written: \(error.localizedDescription)")
+        }
+        let descriptor = open(lockFile.path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o644)
+        guard descriptor >= 0 else {
+            throw Refusal(result: .failed, detail: "the lock \(lockFile.path) could not be opened; nothing was written: \(String(cString: strerror(errno)))")
+        }
+        let deadline = ProcessInfo.processInfo.systemUptime + max(0, configuration.lockTimeout)
+        while flock(descriptor, LOCK_EX | LOCK_NB) != 0 {
+            let code = errno
+            if code == EINTR { continue }
+            guard code == EWOULDBLOCK, ProcessInfo.processInfo.systemUptime < deadline else {
+                close(descriptor)
+                if code == EWOULDBLOCK {
+                    throw Refusal(result: .failed, detail: "another patch or unpatch held the lock \(lockFile.path) for more than \(Int(configuration.lockTimeout)) s; nothing was written")
+                }
+                throw Refusal(result: .failed, detail: "the lock \(lockFile.path) could not be taken; nothing was written: \(String(cString: strerror(code)))")
+            }
+            usleep(20_000)
+        }
+        return descriptor
+    }
+
+    private func releaseLock(_ descriptor: Int32) {
+        flock(descriptor, LOCK_UN)
+        close(descriptor)
+    }
+
+    /// Runs `body` under the lock. A root that may not be written is refused before the lock file
+    /// is created; a lock that cannot be had is `failed` with nothing written.
+    private func underLock(_ body: () -> SteamRowReport) -> SteamRowReport {
+        let descriptor: Int32
+        do {
+            try requireWritableRoot()
+            descriptor = try acquireLock()
+        } catch let refusal as Refusal {
+            var report = baseReport()
+            report.result = refusal.result
+            report.detail = refusal.detail
+            return report
+        } catch {
+            var report = baseReport()
+            report.result = .failed
+            report.detail = "\(error)"
+            return report
+        }
+        defer { releaseLock(descriptor) }
+        return body()
+    }
+
     // MARK: Writing
 
     private func requireWritableRoot() throws {
         if isRealRoot, !configuration.allowRealRoot {
             throw Refusal(result: .failed, detail: "interlock: the real Steam folder is written only by the helper inside the installed application (or with \(SteamRowGate.allowRealVariable)=1)")
         }
-        if PathTools.isInside(PathTools.canonical(configuration.supportDirectory), folder: rootPath) {
+        // A test root inside the account's Steam folder would be a write into it.
+        if !isRealRoot, SteamRowGate.isInsideAny(configuration.steamRoot, [configuration.realSteamRoot, SteamGate.defaultSteamRoot]) {
+            throw Refusal(result: .failed, detail: "a Steam root inside the account's Steam folder is not written")
+        }
+        // Neither in the Steam folder given nor in the account's (a test root's backups must not
+        // land in the real one either).
+        if SteamRowGate.isInsideAny(configuration.supportDirectory, [configuration.steamRoot, configuration.realSteamRoot, SteamGate.defaultSteamRoot]) {
             throw Refusal(result: .failed, detail: "the support folder lies inside the Steam folder")
         }
+    }
+
+    /// True when `url` is one of `folders` or lies below one of them (links resolved, case and
+    /// Unicode normalisation ignored).
+    static func isInsideAny(_ url: URL, _ folders: [URL]) -> Bool {
+        let path = PathTools.canonical(url)
+        return folders.contains { PathTools.isInside(path, folder: PathTools.canonical($0)) }
     }
 
     /// One of the two folders the gate writes in, opened and checked: it is a real folder (no
@@ -486,7 +671,14 @@ public struct SteamRowGate: Sendable {
     /// Nothing at all is written, the launcher included, when the application cache cannot be
     /// read, the entry cannot be patched (a key missing from the string table) or the folder of
     /// the application cache is not the real folder inside the Steam root.
+    ///
+    /// The whole run holds the exclusive lock `<support>/steam-backup/patch.lock` (1.1.1, rule 2),
+    /// so that two patchers at once (keeper, agent, window) give one patch and one `already`.
     public func patch() -> SteamRowReport {
+        underLock { patchLocked() }
+    }
+
+    private func patchLocked() -> SteamRowReport {
         var report = baseReport()
         do {
             try requireWritableRoot()
@@ -495,6 +687,7 @@ public struct SteamRowGate: Sendable {
                 throw Refusal(result: .notInstalled, detail: "the client's app manifest does not say that app \(SteamGate.appID) is installed")
             }
             let file = try readAppInfo()
+            configuration.whileLocked?()
             let state = try entryState(file)
             report.patched = state.patched
             report.changeNumber = Int(state.changeNumber)
@@ -556,12 +749,19 @@ public struct SteamRowGate: Sendable {
     /// the patch. With neither, the launch entry and an `osextended` that is exactly a patch's go,
     /// `common/oslist` is left as it is (nothing says whether its `macos` is Valve's), and
     /// `detail` says so.
+    ///
+    /// Holds the same lock as `patch`.
     public func unpatch() -> SteamRowReport {
+        underLock { unpatchLocked() }
+    }
+
+    private func unpatchLocked() -> SteamRowReport {
         var report = baseReport()
         do {
             try requireWritableRoot()
             removeLeftovers(steamRunning: report.steamRunning)
             let file = try readAppInfo()
+            configuration.whileLocked?()
             let state = try entryState(file)
             report.patched = state.patched
             report.changeNumber = Int(state.changeNumber)
@@ -662,6 +862,13 @@ public struct SteamRowReport: Sendable, Equatable, Codable {
         self.backup = backup
     }
 
+    /// True for an answer that may come from a file that was being written when it was read: the
+    /// application cache did not parse (`format-changed`) or could not be read (`failed`), so no
+    /// change number is known. Ask again 2 s later (1.1.1, rule 3). Not part of the JSON.
+    public var isRetryable: Bool {
+        changeNumber == nil && (result == .formatChanged || result == .failed)
+    }
+
     /// 0 for ok, already, patched and unpatched; 3 steam-running; 4 not-installed; 5
     /// format-changed; 1 otherwise.
     public var exitCode: Int32 {
@@ -707,9 +914,29 @@ public enum SteamRowCommand {
     /// agent's throw-away folder.
     public static let runtimeVariable = "DRIFTGLASS_RUNTIME_DIR"
     public static let steamRootVariable = "DRIFTGLASS_STEAM_ROOT"
-    /// `0` or `1` stands in for the look at the process table. Honoured only for a Steam root
-    /// that is not the real one, so that it can never let a write through next to a running client.
+    /// `0` or `1` stands in for the look at the process table; since 1.1.1 also the absolute path
+    /// of a file read at each look (`testClients`). Honoured only for a Steam root that is not the
+    /// real one, so that it can never let a write through next to a running client.
     public static let testRunningVariable = "DRIFTGLASS_STEAMROW_TEST_RUNNING"
+
+    /// The stand-in for the process table that a value of `DRIFTGLASS_STEAMROW_TEST_RUNNING`
+    /// names, or nil for a value it does not take: `0` no client; `1` one client (pid 1, started
+    /// 0); an absolute path: the file is read at each look, and a missing or empty file, or one
+    /// that says `0`, is no client; otherwise each line `<pid> [<started>]` (pid above 0, started
+    /// in seconds since 1970, 0 when left out) is one client.
+    public static func testClients(_ value: String) -> (@Sendable () -> [ProcessList.Entry]?)? {
+        if value == "0" { return { [] } }
+        if value == "1" { return { [ProcessList.Entry(pid: 1, started: 0)] } }
+        guard value.hasPrefix("/") else { return nil }
+        return {
+            guard let data = FileManager.default.contents(atPath: value), data.count <= 64 * 1024 else { return [] }
+            return String(decoding: data, as: UTF8.self).split(whereSeparator: \.isNewline).compactMap { line in
+                let parts = line.split(whereSeparator: \.isWhitespace)
+                guard let first = parts.first, let pid = Int32(first), pid > 0 else { return nil }
+                return ProcessList.Entry(pid: pid, started: parts.count > 1 ? Double(parts[1]) ?? 0 : 0)
+            }
+        }
+    }
 
     public struct Environment: Sendable {
         public var variables: [String: String]
@@ -720,6 +947,11 @@ public enum SteamRowCommand {
         /// Replaces the look at the process table (tests).
         public var steamIsRunning: (@Sendable () -> Bool)?
         public var now: @Sendable () -> Date = { Date() }
+        /// `service`: the folder of the login copies (`~/Library/LaunchAgents`), the user whose
+        /// `gui/<uid>` domain gets the job, and the runner of `launchctl` (nil: `/bin/launchctl`).
+        public var launchAgentsDirectory: URL = SteamRowService.defaultLaunchAgents
+        public var userID: uid_t = getuid()
+        public var launchctl: (any SteamRowLaunchctlRunning)?
 
         public init(variables: [String: String], executablePath: String) {
             self.variables = variables
@@ -758,6 +990,11 @@ public enum SteamRowCommand {
         // `--version` alone: the one answer that is not a JSON object (tools/build-app.sh compares
         // it with the version of the bundle). Nothing is read for it.
         if arguments == ["--version"] { return (0, "driftglass-steamrow \(LibraryBuild.text)\n") }
+        // 1.1.1: the service of the keeper; `watch` is the program's own loop.
+        if arguments.first == "service" { return SteamRowService.run(Array(arguments.dropFirst()), environment: environment) }
+        if SteamRowWatch.isWatch(arguments) {
+            return failure("watch is the keeper's long-running loop: run the program driftglass-steamrow watch (SteamRowWatch.prepare for the parts)")
+        }
         var action: String?
         var steamRoot: String? = environment.variables[steamRootVariable].flatMap { $0.isEmpty ? nil : $0 }
         var support: String? = environment.variables[runtimeVariable].flatMap { $0.isEmpty ? nil : $0 }
@@ -778,7 +1015,7 @@ public enum SteamRowCommand {
                 guard action == nil else { return failure("usage: one of status, patch, unpatch") }
                 action = argument
             default:
-                return failure("usage: driftglass-steamrow status|patch|unpatch [--steam-root <path>] [--if-needed] [--json] [--support-dir <path>] [--bundle <path>]; unknown: \(argument)")
+                return failure("usage: driftglass-steamrow status|patch|unpatch [--steam-root <path>] [--if-needed] [--json] [--support-dir <path>] [--bundle <path>] | watch [...] | service install|remove|status [...]; unknown: \(argument)")
             }
         }
         guard let action else { return failure("usage: driftglass-steamrow status|patch|unpatch [--steam-root <path>] [--if-needed] --json") }
@@ -799,8 +1036,8 @@ public enum SteamRowCommand {
         let gate = SteamRowGate(configuration)
         if let running = environment.steamIsRunning {
             configuration.steamIsRunning = running
-        } else if !gate.isRealRoot, let text = environment.variables[testRunningVariable], text == "0" || text == "1" {
-            configuration.steamIsRunning = { text == "1" }
+        } else if !gate.isRealRoot, let text = environment.variables[testRunningVariable], let clients = testClients(text) {
+            configuration.steamIsRunning = { clients().map { !$0.isEmpty } ?? true }
         }
         // A Steam root that is not the real one never keeps its backups in the real support folder.
         if action != "status", !gate.isRealRoot,
@@ -815,5 +1052,117 @@ public enum SteamRowCommand {
         default: report = configured.status()
         }
         return (report.exitCode, report.json + "\n")
+    }
+}
+
+// MARK: Steam stands for the wallpapers (1.1.1 touch-up)
+
+/// The owner's word (2026-12-11): while the wallpapers play, Steam's row says «ЗАКРЫТЬ», and
+/// «ЗАКРЫТЬ» stops them, as on Windows (where Wallpaper Engine registers itself with Steam). Here
+/// the keeper starts the row through Steam (`steam://rungameid/431960`, `open -g`) when the agent
+/// runs and Steam does not list the app as running; it first leaves a request in the support
+/// folder, so that the launcher opens no window and only stands for the wallpapers. The window
+/// leaves `steamRestartMarker` while it restarts Steam itself (to bring the button back): the
+/// «Terminating» of that restart closes the window, but stops no wallpaper.
+public enum SteamRowAttach {
+    public static let requestName = "steam-attach.request"
+    /// A request older than this is not the keeper's own any more (the start it asked for did not
+    /// come): the next start is his, with the window.
+    public static let requestFreshSeconds = 30
+    public static let restartMarkerName = "steam-restart.marker"
+    /// A marker older than this is left from a restart that ended badly.
+    public static let restartMarkerFreshSeconds: TimeInterval = 300
+    /// What the launcher starts the window app with on «ЗАКРЫТЬ».
+    public static let closeArgument = "--steam-close"
+    /// The address that starts the row through Steam.
+    public static var runAddress: String { "steam://rungameid/" + SteamGate.appID }
+    /// The launchd label of the installed agent (the window app's `JobLabel.real`).
+    public static let agentLabel = "local.driftglass.agent"
+    /// While this command succeeds, the agent runs (the launcher of an attach waits on it). Review
+    /// fix: the real job's process, not any process of that name (a self-test agent is one too).
+    public static let agentCheck = "/bin/launchctl list \(agentLabel) 2>/dev/null | /usr/bin/grep -q '\"PID\" = '"
+    public static let agentProcessName = "driftglass-agent"
+
+    /// Review fix: Steam's «ЗАПУСТИТЬ» while the window app already runs reaches it as a reopen
+    /// event without arguments; the launcher leaves this request first, so the window knows the
+    /// reopen was Steam's and starts the wallpapers that are stopped.
+    public static let launchRequestName = "steam-launch.request"
+    public static let launchRequestFreshSeconds: TimeInterval = 15
+
+    /// Review fix: «ЗАКРЫТЬ» stopped the wallpapers at this time. Steam's own exit (⌘Q, a restart
+    /// of the client for its update) ends the row the same way; when the client is gone within
+    /// `quitWindowSeconds` of the stop, the keeper takes it for that exit and starts them again.
+    public static let closeStoppedName = "steam-close.stopped"
+    /// Steam's exit took about 11 s from its «Terminating» on this Mac; 20 s leaves less room for
+    /// «ЗАКРЫТЬ» followed soon by his own quit of Steam (review: that brings them back).
+    public static let quitWindowSeconds: TimeInterval = 20
+
+    public static func requestFile(in support: URL) -> URL { support.appendingPathComponent(requestName) }
+    public static func launchRequestFile(in support: URL) -> URL { support.appendingPathComponent(launchRequestName) }
+    public static func closeStoppedFile(in support: URL) -> URL { support.appendingPathComponent(closeStoppedName) }
+
+    /// Takes the launcher's request: true when it was there and fresh (it is removed either way).
+    public static func takeLaunchRequest(in support: URL, now: Date = Date()) -> Bool {
+        let file = launchRequestFile(in: support)
+        guard let modified = modificationDate(file) else { return false }
+        try? FileManager.default.removeItem(at: file)
+        let age = now.timeIntervalSince(modified)
+        return age >= -5 && age <= launchRequestFreshSeconds
+    }
+
+    /// «ЗАКРЫТЬ» is about to stop the wallpapers.
+    public static func markCloseStopped(in support: URL) {
+        try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+        try? Data("\(Int(Date().timeIntervalSince1970))\n".utf8).write(to: closeStoppedFile(in: support), options: .atomic)
+    }
+
+    public static func closeStoppedAt(in support: URL) -> Date? { modificationDate(closeStoppedFile(in: support)) }
+
+    public static func clearCloseStopped(in support: URL) {
+        try? FileManager.default.removeItem(at: closeStoppedFile(in: support))
+    }
+
+    private static func modificationDate(_ file: URL) -> Date? {
+        (try? FileManager.default.attributesOfItem(atPath: file.path))?[.modificationDate] as? Date
+    }
+
+    /// Starts the agent's launchd job again from its description (the login copy when there is
+    /// one, as launchd itself would): nil when it runs, else why not.
+    public static func restoreAgentJob(support: URL, launchAgents: URL, uid: uid_t = getuid()) -> String? {
+        let login = launchAgents.appendingPathComponent(agentLabel + ".plist")
+        let own = support.appendingPathComponent("launchd").appendingPathComponent(agentLabel + ".plist")
+        let source = FileManager.default.fileExists(atPath: login.path) ? login : own
+        guard FileManager.default.fileExists(atPath: source.path) else { return "no description of the agent's job at \(source.path)" }
+        let launchctl = SystemLaunchctl(timeout: 20)
+        let result = launchctl.run(["bootstrap", "gui/\(uid)", source.path])
+        if result.status == 0 { return nil }
+        // Loaded meanwhile (by the window, or launchd's own restart): it runs.
+        if launchctl.run(["list", agentLabel]).output.contains("\"PID\" = ") { return nil }
+        return "launchctl bootstrap: status \(result.status) \(result.output.trimmingCharacters(in: .whitespacesAndNewlines).prefix(200))"
+    }
+    public static func restartMarker(in support: URL) -> URL { support.appendingPathComponent(restartMarkerName) }
+
+    /// Leaves the request (a new file each time, so that its age is the request's).
+    public static func writeRequest(in support: URL) throws {
+        try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+        try Data("\(Int(Date().timeIntervalSince1970))\n".utf8).write(to: requestFile(in: support), options: .atomic)
+    }
+
+    /// The window restarts Steam: the marker stands until `endRestart`.
+    public static func beginRestart(in support: URL) {
+        try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+        try? Data("\(Int(Date().timeIntervalSince1970))\n".utf8).write(to: restartMarker(in: support), options: .atomic)
+    }
+
+    public static func endRestart(in support: URL) {
+        try? FileManager.default.removeItem(at: restartMarker(in: support))
+    }
+
+    /// True while a restart of Steam by the program is under way (a marker younger than five minutes).
+    public static func restartUnderWay(in support: URL, now: Date = Date()) -> Bool {
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: restartMarker(in: support).path),
+              let modified = attributes[.modificationDate] as? Date else { return false }
+        let age = now.timeIntervalSince(modified)
+        return age >= -5 && age <= restartMarkerFreshSeconds
     }
 }

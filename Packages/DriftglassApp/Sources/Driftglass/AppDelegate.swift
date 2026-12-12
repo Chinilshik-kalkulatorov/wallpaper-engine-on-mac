@@ -19,7 +19,7 @@ final class DiagnosticsWindowController: NSObject {
         window.isReleasedWhenClosed = false
         window.minSize = NSSize(width: 520, height: 300)
 
-        let scroll = NSScrollView()
+        let scroll = ThinScrollView()
         scroll.hasVerticalScroller = true
         scroll.borderType = .bezelBorder
         scroll.translatesAutoresizingMaskIntoConstraints = false
@@ -86,9 +86,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let log: LaunchLog
     let selfTestOutput: URL?
     private(set) var mainWindow: MainWindowController?
+    /// 1.1.1: the panel of a reset row (a sheet on the window, or a panel of its own).
+    let rowPresenter = RowResetPresenter()
+    /// 1.1.1: this process was started only for that panel (`--steam-row-reset` with no running
+    /// instance): no window, no agent, no Steam watch; it ends with the panel.
+    private(set) var panelOnly = false
+    /// Brings «Вид» up to date before it opens (1.1.0).
+    let viewMenuDelegate = ViewMenuDelegate()
     private(set) var diagnostics: DiagnosticsWindowController?
     private let signals = SignalWatcher()
     private var statusTimer: Timer?
+    /// The window's own start of the wallpapers (startWindow); «ЗАКРЫТЬ» stops only after it.
+    private var agentStart: Task<Void, Never>?
     private var ticks = 0
     private var isTerminating = false
     /// The self-test may refuse one termination request to see that it arrived.
@@ -131,13 +140,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.mainMenu = buildMenu()
-        let controller = MainWindowController(model: model, live: selfTestOutput == nil)
-        controller.onClose = { [weak self] in self?.mainWindowClosed() }
-        controller.showDiagnosticsHandler = { [weak self] in self?.showDiagnostics(nil) }
-        // Steam is started only at the end of «Перезапустить Steam», on the owner's click.
-        if selfTestOutput == nil { model.startSteam = { AppDelegate.startSteamClient() } }
-        controller.shouldClose = { [weak self] in self?.mayEndNow() ?? true }
-        mainWindow = controller
+        // Steam is started only at the end of «Перезапустить Steam», on the owner's click; it is
+        // asked to close (as ⌘Q in Steam) only by «Закрыть Steam» of the row's panel (1.1.1).
+        if selfTestOutput == nil {
+            model.startSteam = { AppDelegate.startSteamClient() }
+            model.terminateSteam = { AppDelegate.terminateSteamClient() }
+        }
         // A quit that was held back for the library goes on by itself when the work has ended.
         model.onQuitReady = { [weak self] in
             self?.record(Text.logQuitResumed)
@@ -145,6 +153,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         // «Удалить Driftglass…» ends with the application quitting.
         model.onUninstalled = { [weak self] report in self?.uninstalled(report) }
+        // 1.1.1: the panel of a reset row. A process started only for it ends when it closes.
+        rowPresenter.model = model
+        rowPresenter.live = selfTestOutput == nil
+        model.onRowPanelClosed = { [weak self] in
+            guard let self else { return }
+            self.record(Text.logRowPanelClosed)
+            self.rowPresenter.render()
+            if self.panelOnly { NSApp.terminate(nil) }
+        }
 
         signals.start { [weak self] signalNumber, sender in
             self?.signalArrived(signalNumber, sender: sender)
@@ -155,32 +172,107 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         if let selfTestOutput {
             // The self-test builds everything and shows nothing: no window on screen, no activation.
+            let controller = makeMainWindow()
             let test = SelfTest(delegate: self, window: controller, output: selfTestOutput)
             selfTest = test
             Task { await test.run() }
             return
         }
+        if launchRequest.steamRowReset {
+            // 1.1.1: started by the keeper with no window open: only the panel, no main window, no
+            // agent start, no Steam watch.
+            startPanelOnly()
+            return
+        }
+        startWindow()
+    }
 
+    /// The main window and everything that hangs on it (made once).
+    @discardableResult
+    private func makeMainWindow() -> MainWindowController {
+        if let mainWindow { return mainWindow }
+        let controller = MainWindowController(model: model, live: selfTestOutput == nil)
+        controller.onClose = { [weak self] in self?.mainWindowClosed() }
+        controller.showDiagnosticsHandler = { [weak self] in self?.showDiagnostics(nil) }
+        controller.shouldClose = { [weak self] in self?.mayEndNow() ?? true }
+        controller.rowPresenter = rowPresenter
+        rowPresenter.host = controller
+        mainWindow = controller
+        // 1.1.0: «Вид» between «Правка» and «Обои» (the panels, the skin).
+        let viewItem = NSMenuItem()
+        let viewMenu = controller.makeViewMenu()
+        viewMenuDelegate.controller = controller
+        viewMenu.delegate = viewMenuDelegate
+        viewItem.submenu = viewMenu
+        if let main = NSApp.mainMenu, main.items.count >= 3 { main.insertItem(viewItem, at: 3) }
+        return controller
+    }
+
+    /// The application as it always starts: the window, the wallpapers, the looks at Steam.
+    private func startWindow() {
+        panelOnly = false
+        model.lookAfterRestart = true
+        let controller = makeMainWindow()
         controller.show()
         if let place = launchRequest.show {
             record(Text.logShowPlace(place.rawValue))
             controller.show(place)
         }
         NSApp.activate(ignoringOtherApps: true)
+        // A request the launcher left for this start is used up: the start itself starts them.
+        _ = model.takeSteamLaunchRequest()
+        // The application starts the wallpapers itself (increment 11); a failure is the one
+        // banner of the window. Review fix: «ЗАКРЫТЬ» that comes meanwhile waits for this start.
+        let start = Task { await model.start(startAgent: true) }
+        agentStart = start
         Task {
-            // The application starts the wallpapers itself (increment 11); a failure is the one
-            // banner of the window.
-            await model.start(startAgent: true)
+            await start.value
             // What every display shows now is what «Отмена» goes back to.
             await model.takeSnapshot()
             // The first look at the Steam folders; the timer repeats it while the window is open.
-            model.perform(.steamWatch)
+            await model.perform(.steamWatch).value
+            // 1.1.1: the keeper's service, when this is the installed bundle, the setting is on and
+            // the row is installed.
+            await model.perform(.ensureSteamRowService).value
+            if model.steamRowServiceState != nil { record(Text.logSteamRowService(model.steamRowServiceLine)) }
         }
         let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.tick() }
         }
         RunLoop.main.add(timer, forMode: .common)
         statusTimer = timer
+    }
+
+    /// 1.1.1: a process the keeper started while no window was open: the panel alone. It ends when
+    /// the panel is closed or the restart has finished; a click on «ЗАПУСТИТЬ» meanwhile (the reopen
+    /// event) opens the window as usual.
+    private func startPanelOnly() {
+        panelOnly = true
+        model.lookAfterRestart = false
+        record([Text.logSteamRowReset, Text.logSteamRowResetPanelOnly])
+        // No window to set them: «Перезапустить Steam» opens `steam://exit` through the system
+        // (only addresses of the one list), and the panel is drawn at every change.
+        model.openAddress = { address in
+            guard SteamClientAddresses.isAllowed(address.absoluteString) else { return false }
+            return NSWorkspace.shared.open(address)
+        }
+        model.onChange = { [weak self] in self?.rowPresenter.render() }
+        Task {
+            model.loadSteamRowSettings()
+            record(Text.logSteamRowResetChoice(model.steamRowSettings.onReset))
+            await model.perform(.steamRowReset(processForPanel: true)).value
+            // «Ничего не делать», or a panel closed already: nothing to show, the process ends.
+            if model.rowPanel == nil, panelOnly { NSApp.terminate(nil) }
+        }
+    }
+
+    /// A process of the panel alone becomes the application (his «ЗАПУСТИТЬ», `--show`): the
+    /// window opens and everything starts as usual; an open panel moves onto the window.
+    private func leavePanelOnly() {
+        guard panelOnly else { return }
+        record(Text.logReopen)
+        startWindow()
+        rowPresenter.render()
     }
 
     /// Seconds between two looks at the Steam folders while the window is open.
@@ -199,10 +291,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - Events worth recording
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        // A quit held for «Перезапустить Steam» is dropped: he asks for the window again.
+        model.withdrawQuitHeldForRestart()
+        if panelOnly {
+            leavePanelOnly()
+            mainWindow?.show(.installed)
+            return false
+        }
         record(Text.logReopen)
         bringForward()
         // Steam's «ЗАПУСТИТЬ» for a running application arrives as this event: «Установлено».
         mainWindow?.show(.installed)
+        // Review fix: and it starts the wallpapers when they are stopped (the launcher's request
+        // says the reopen is Steam's; a click on the Dock icon starts nothing).
+        if model.takeSteamLaunchRequest(), !model.agentIsRunning {
+            record(Text.logSteamLaunchStartsWallpapers)
+            model.perform(.startAgent)
+        }
         return false
     }
 
@@ -225,6 +330,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             quitWindow()
             return
         }
+        // 1.1.1 touch-up: Steam's «ЗАКРЫТЬ» stops the wallpapers and closes the window, as on
+        // Windows; the «Terminating» of a restart of Steam by the program itself changes nothing.
+        if request.steamClose {
+            if model.steamRestartUnderWay {
+                record(Text.logSteamCloseDuringRestart)
+                return
+            }
+            record(Text.logSteamClose)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                // Review fix: after the window's own start of the agent, never before it.
+                await self.agentStart?.value
+                // Review fix: the mark only when wallpapers really play.
+                if self.model.agentIsRunning { self.model.markSteamCloseStopped() }
+                await self.model.perform(.stopAgent).value
+                if let why = self.model.lastStopFailure { self.record(Text.logSteamCloseStopFailed(why)) }
+                self.quitWindow()
+            }
+            return
+        }
+        // 1.1.1: the keeper's word, handed over by a process it started: the panel (a sheet on the
+        // window, or a panel of its own when no window is open), or the restart at once.
+        if request.steamRowReset {
+            record(Text.logSteamRowReset)
+            model.loadSteamRowSettings()
+            record(Text.logSteamRowResetChoice(model.steamRowSettings.onReset))
+            // An event that finds the panel busy is never dropped without a word (review of 1.1.1).
+            let arrival = model.rowResetArrival
+            switch arrival {
+            case .restartRunning: record(Text.logSteamRowResetDuringRestart)
+            case .alreadyAsking: record(Text.logSteamRowResetAlreadyAsking)
+            case .replacesFinished: record(Text.logSteamRowResetReplacesResult)
+            case .new: break
+            }
+            if selfTestOutput == nil { NSApp.activate(ignoringOtherApps: true) }
+            model.perform(.steamRowReset(processForPanel: panelOnly))
+            if arrival == .alreadyAsking || arrival == .restartRunning { rowPresenter.bringForward() }
+            if request.show == nil { return }
+        }
+        if panelOnly, request.show != nil { leavePanelOnly() }
         bringForward()
         if let place = request.show {
             record(Text.logShowPlace(place.rawValue))
@@ -241,6 +386,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             await self.model.perform(.acceptChanges).value
             NSApp.terminate(nil)
         }
+    }
+
+    /// 1.1.1: «Закрыть Steam» of the row's panel, on his click only: asks the Steam client to quit
+    /// as ⌘Q in Steam does (`NSRunningApplication.terminate`). Nothing ever kills it.
+    static func terminateSteamClient() -> Bool {
+        let running = NSRunningApplication.runningApplications(withBundleIdentifier: "com.valvesoftware.steam")
+        guard !running.isEmpty else { return false }
+        return running.map { $0.terminate() }.contains(true)
     }
 
     /// Starts the Steam client that is installed on this Mac. Called only at the end of
@@ -289,12 +442,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// a copy leaves the half-made copy on a disk that has little room. A second request is not
     /// held back. While «Удалить Driftglass…» works every request is held, and the application
     /// quits when the removal has ended (`AppModel.answerQuit`).
-    private func mayEndNow() -> Bool {
+    func mayEndNow() -> Bool {
         switch model.answerQuit() {
         case .now:
             return true
         case .afterFileWork:
             record(Text.logQuitHeld)
+            return false
+        case .afterSteamRestart:
+            // 1.1.1: Steam was asked to quit on his click and is started again first. The request
+            // (Steam's «ЗАКРЫТЬ», which `steam://exit` causes, ⌘Q, the window's close button) closes
+            // the window at once; the process stays for the restart and its panel, which becomes a
+            // panel of its own, and ends when they have finished (`AppModel.releaseQuitHeldForRestart`).
+            record(Text.logQuitHeldForSteamRestart)
+            if selfTestOutput == nil { mainWindow?.window.orderOut(nil) }
+            rowPresenter.render()
             return false
         case .afterRemoval:
             // «Удалить Driftglass…» is under way; the application quits when it has ended.
@@ -476,5 +638,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         controller.showPane(.library)
         controller.window.makeFirstResponder(controller.searchField)
+    }
+}
+
+/// Brings the main menu's «Вид» up to date before it opens: the words of the panels of the tab that
+/// shows, the skin that is chosen.
+@MainActor
+final class ViewMenuDelegate: NSObject, NSMenuDelegate {
+    weak var controller: MainWindowController?
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        controller?.updateViewMenu(menu)
     }
 }

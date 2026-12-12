@@ -9,7 +9,7 @@ import DriftglassCore
 /// One tab: sections of rows, built again only when the rows themselves change.
 @MainActor
 final class SettingsTabView: NSView {
-    private let scrollView = NSScrollView()
+    private let scrollView = ThinScrollView()
     private let document = FlippedView()
     let stack = NSStackView()
     private(set) var rows: [String: PropertyRow] = [:]
@@ -338,13 +338,27 @@ final class AppSettingsPanel: BackgroundView {
             onAction?(.setEngineSetting(setting, value: value))
             return
         }
+        // 1.1.0: «Внешний вид».
+        if case .string(let word) = value {
+            switch row.id {
+            case SettingsWindowView.windowSkinID: onAction?(.setWindowSkin(word))
+            case SettingsWindowView.windowThemeID: onAction?(.setTheme(word))
+            // 1.1.1: «Когда Steam убирает кнопку «ЗАПУСТИТЬ»».
+            case SettingsWindowView.steamRowOnResetID: onAction?(.setSteamRowOnReset(word))
+            default: break
+            }
+            return
+        }
         guard case .bool(let on) = value else { return }
         switch row.id {
+        case SettingsWindowView.snowfallID: onAction?(.setSnowfall(on))
         case SettingsWindowView.loginItemID: onAction?(.setLoginItem(on))
         case SettingsWindowView.audioRuleID: onAction?(.setRule(name: .audio, value: .string(on ? "on" : "off")))
         case SettingsWindowView.openSteamPageID: onAction?(.setOpenSteamPageOnSubscribe(on))
         case SettingsWindowView.automaticUpdatesID: onAction?(.setAutomaticUpdates(on))
         case SettingsWindowView.fadeID: onAction?(.setFadeTransition(on))
+        // 1.1.1: «Возвращать кнопку «ЗАПУСТИТЬ» в Steam».
+        case SettingsWindowView.steamRowKeepID: onAction?(.setSteamRowKeep(on))
         default: break
         }
     }

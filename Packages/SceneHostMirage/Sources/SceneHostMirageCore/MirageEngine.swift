@@ -17,7 +17,7 @@ public final class MirageEngine: SceneEngine {
     /// Upstream commit and the number of our patch set (vendor/mirage/PROVENANCE.md).
     public static let engineVersion = "a0c3335+driftglass.3"
     /// The version of this host program, the application's (`--version`, `--help`).
-    public static let hostVersion = "1.0.0"
+    public static let hostVersion = "1.1.1"
 
     public let name = "mirage"
     public let version = MirageEngine.engineVersion

@@ -410,7 +410,16 @@ extension AppModel {
                 await addToStrip(display: display, keys: present.filter { !stripHolds($0) }, at: nil, allowRepeats: false)
             }
         case .stripCheck(let keys, let on):
-            let present = keys.filter { key in items.contains { $0.id == key && $0.isPresent } }
+            // 1.1.1 touch-up (review fix): a ticked wallpaper on another page or in a playlist is
+            // not in the grid's list; the library says whether it is here.
+            let unseen = keys.filter { key in !items.contains { $0.id == key } }
+            var presentElsewhere: Set<String> = []
+            if !unseen.isEmpty, case .success(let found) = await library.run({ service in
+                Set(unseen.filter { (try? service.entry(key: $0))?.isPresent == true })
+            }) {
+                presentElsewhere = found
+            }
+            let present = keys.filter { key in items.contains { $0.id == key && $0.isPresent } || presentElsewhere.contains(key) }
             guard !present.isEmpty else {
                 fail(Text.stripNothingChosen)
                 return
@@ -445,6 +454,8 @@ extension AppModel {
             let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
             let result = await library.run { try $0.saveStrip(display: display, as: clean) }
             await stripChanged()
+            // 1.1.1 touch-up (review fix): a saved playlist is a place; its wallpapers leave «Главная».
+            if case .success = result { await reloadLibrary(report: false) }
             switch result {
             case .success(let replaced):
                 say(Text.stripSaved(clean, replaced: replaced))

@@ -1,13 +1,24 @@
 import Foundation
 
-// The web requests of the Workshop catalogue (increment 11 contract, rule 6).
+// The web requests of the Workshop catalogue (increment 11 contract, rule 6, as 1.1.0 changes it).
 //
 // Everything the catalogue asks of Steam goes through `WorkshopTransport`. The real one,
 // `WorkshopNetworkTransport`, is the only code of the catalogue that touches the network: signed
 // out, without a cookie store, GET `steamcommunity.com`, POST `api.steampowered.com`, pictures from
-// the three named picture hosts, one request a second, a 20 s limit, four attempts on 429 and 5xx,
-// 16 MiB a page and 8 MiB a picture, and a redirect to a sign-in host is an error that is never
-// followed. `WorkshopMemoryTransport` answers inside the process, for tests.
+// the three named picture hosts, a 20 s limit, four attempts on 429 and 5xx, 16 MiB a page and
+// 8 MiB a picture, and a redirect to a sign-in host is an error that is never followed.
+//
+// Two lanes (1.1.0, the Workshop's speed):
+// - pages and API: at most one start a second (retries and redirects count), in the order of their
+//   priority (interactive, visible, prefetch, revalidate), then of their asking;
+// - pictures: at most `picturesPerHost` (6) in flight per picture host, no pacing by the second,
+//   in the order of their priority; after a 429 or 5xx from a host, one at a time and one a second
+//   to that host for `pictureThrottleSeconds` (60), and not before its `Retry-After`.
+// A request whose task is cancelled before its turn sends nothing and is not counted. A picture
+// asked with `firstFrame` is read with `Range` requests of 64 KiB (then 128, 256, … KiB, at most
+// 2 MiB in all) until a GIF's first frame is complete, and comes back cut behind it; a host that
+// ignores `Range` is read until the first frame is complete and the transfer is then stopped.
+// `WorkshopMemoryTransport` answers inside the process, for tests.
 
 /// What can go wrong between the catalogue and Steam's public pages.
 public enum WorkshopCatalogError: Error, Equatable, Sendable, CustomStringConvertible, LocalizedError {
@@ -93,12 +104,34 @@ public struct WorkshopRequest: Sendable, Equatable {
     /// Fewer attempts on 429 and 5xx than the transport's four, for a request whose failure has
     /// another way (the item page of the details, which fall back to the API). Nil: the transport's.
     public var maximumAttempts: Int?
+    /// Which request goes first while several wait for their lane.
+    public var priority: Priority
+    /// A picture is wanted only up to the end of its first frame (see the head of this file).
+    public var firstFrame: Bool
 
-    public init(kind: Kind, url: URL, form: [Field] = [], maximumAttempts: Int? = nil) {
+    /// Lower goes first. Pages and the API use `interactive`, `prefetch` and `revalidate`;
+    /// pictures `interactive` (the details' large picture), `visible` and `prefetch`.
+    public enum Priority: Int, Sendable, Codable, Comparable, CaseIterable {
+        /// What he waits for now: the page he opened, the item he selected, its large picture.
+        case interactive = 0
+        /// Pictures of the tiles he sees.
+        case visible = 1
+        /// What he may look at next: the next page, the rest of the page's pictures, an item
+        /// the pointer rests on.
+        case prefetch = 2
+        /// Asking again for something already shown from the cache.
+        case revalidate = 3
+
+        public static func < (left: Priority, right: Priority) -> Bool { left.rawValue < right.rawValue }
+    }
+
+    public init(kind: Kind, url: URL, form: [Field] = [], maximumAttempts: Int? = nil, priority: Priority = .interactive, firstFrame: Bool = false) {
         self.kind = kind
         self.url = url
         self.form = form
         self.maximumAttempts = maximumAttempts
+        self.priority = priority
+        self.firstFrame = firstFrame
     }
 
     public var method: String { kind == .api ? "POST" : "GET" }
@@ -179,11 +212,21 @@ public final class WorkshopNetworkTransport: WorkshopTransport {
         public var acceptLanguage = "en"
         /// Seconds for one attempt, from its start to the last byte.
         public var requestTimeout: Double = 20
-        /// The shortest time between the starts of two requests, whatever their kind.
+        /// The shortest time between the starts of two page or API requests.
         public var pacingSeconds: Double = 1.0
-        /// The same for a picture request. The contract's rule is one request a second for all;
-        /// this stays 1 unless the coordinator decides otherwise.
-        public var picturePacingSeconds: Double = 1.0
+        /// The shortest time between the starts of two picture requests to one host. 0 since 1.1.0:
+        /// pictures are bounded by `picturesPerHost` instead (the live shape check sets 1.5).
+        public var picturePacingSeconds: Double = 0
+        /// Picture requests in flight to one picture host at most.
+        public var picturesPerHost = 6
+        /// After a 429 or 5xx from a picture host: this long one request at a time, ...
+        public var pictureThrottleSeconds: Double = 60
+        /// ... and their starts this far apart.
+        public var throttledPictureInterval: Double = 1
+        /// The first `Range` of a picture asked with `firstFrame`; each further one is twice the last.
+        public var firstFrameChunkBytes = 64 * 1024
+        /// A GIF's first frame that is not complete in this many bytes is an error.
+        public var firstFrameMaximumBytes = 2 * 1024 * 1024
         /// Attempts per request, the first one included. Only 429 and 5xx are tried again.
         public var maximumAttempts = 4
         /// The wait before the second attempt; it doubles for every further one.
@@ -217,65 +260,187 @@ public final class WorkshopNetworkTransport: WorkshopTransport {
         public init() {}
     }
 
-    /// Hands out the starts of requests: never two closer than the pacing, a page or API request
-    /// before any waiting picture, pictures in the order they were asked for.
-    actor Pacer {
-        private var lastStart: Date?
-        private var started = 0
-        private var nextTicket: UInt64 = 0
-        private var urgent: [UInt64] = []
-        private var pictures: [UInt64] = []
-
-        var startedCount: Int { started }
-
-        private func leave(_ ticket: UInt64, picture: Bool) {
-            if picture { pictures.removeAll { $0 == ticket } } else { urgent.removeAll { $0 == ticket } }
+    /// Hands out the starts of the requests of one lane: at most `capacity` in flight, starts at
+    /// least `interval` apart, the most urgent waiting request first (then the one that asked
+    /// first). A waiting request whose task is cancelled leaves without a start. While throttled
+    /// (after a 429 or 5xx) the lane takes one at a time and `throttledInterval` between starts,
+    /// and none before the server's `Retry-After`.
+    actor StartGate {
+        private struct Waiter {
+            let ticket: UInt64
+            let priority: Int
+            let continuation: CheckedContinuation<Void, Error>
         }
 
-        func acquire(picture: Bool, interval: Double, budget: Int?, now: @Sendable () -> Date, sleep: @Sendable (Double) async -> Void) async throws {
+        private let capacity: Int
+        private let interval: Double
+        private let throttledInterval: Double
+        private let now: @Sendable () -> Date
+        private let sleep: @Sendable (Double) async -> Void
+        private var waiting: [Waiter] = []
+        private var nextTicket: UInt64 = 0
+        private var inFlight = 0
+        private var lastStart: Date?
+        private var notBefore: Date?
+        private var throttledUntil: Date?
+        private var wakeScheduled = false
+        /// The most requests that were in flight at once (tests).
+        private(set) var peakInFlight = 0
+        /// How many starts were handed out.
+        private(set) var granted = 0
+
+        init(capacity: Int, interval: Double, throttledInterval: Double = 1, now: @escaping @Sendable () -> Date, sleep: @escaping @Sendable (Double) async -> Void) {
+            self.capacity = max(1, capacity)
+            self.interval = max(0, interval)
+            self.throttledInterval = max(0, throttledInterval)
+            self.now = now
+            self.sleep = sleep
+        }
+
+        /// Waits for a start. Throws `CancellationError` when the caller's task is cancelled first.
+        func acquire(priority: Int) async throws {
+            try Task.checkCancellation()
             let ticket = nextTicket
             nextTicket += 1
-            if picture { pictures.append(ticket) } else { urgent.append(ticket) }
-            while true {
-                if Task.isCancelled {
-                    leave(ticket, picture: picture)
-                    throw CancellationError()
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                    waiting.append(Waiter(ticket: ticket, priority: priority, continuation: continuation))
+                    pump()
                 }
+            } onCancel: {
+                Task { await self.leave(ticket) }
+            }
+        }
+
+        /// The request that got a start has ended.
+        func release() {
+            inFlight = max(0, inFlight - 1)
+            pump()
+        }
+
+        /// A 429 or 5xx: one at a time for `seconds`, nothing before `retryAfter` seconds from now.
+        func throttle(for seconds: Double, retryAfter: Double?) {
+            let moment = now()
+            throttledUntil = moment.addingTimeInterval(max(0, seconds))
+            if let retryAfter, retryAfter > 0 {
+                let until = moment.addingTimeInterval(min(retryAfter, 60))
+                notBefore = max(notBefore ?? until, until)
+            }
+        }
+
+        var isThrottled: Bool { throttledUntil.map { now() < $0 } ?? false }
+        var waitingCount: Int { waiting.count }
+
+        private func leave(_ ticket: UInt64) {
+            guard let index = waiting.firstIndex(where: { $0.ticket == ticket }) else { return }
+            waiting.remove(at: index).continuation.resume(throwing: CancellationError())
+            pump()
+        }
+
+        private func pump() {
+            while let best = waiting.indices.min(by: { (waiting[$0].priority, waiting[$0].ticket) < (waiting[$1].priority, waiting[$1].ticket) }) {
                 let moment = now()
-                let ready = lastStart.map { $0.addingTimeInterval(max(0, interval)) } ?? moment
-                let myTurn = picture ? (urgent.isEmpty && pictures.first == ticket) : (urgent.first == ticket)
-                if myTurn, moment >= ready {
-                    leave(ticket, picture: picture)
-                    if let budget, started >= budget {
-                        throw WorkshopCatalogError.refused("the request budget of \(budget) is used up")
-                    }
-                    lastStart = moment
-                    started += 1
+                let throttled = throttledUntil.map { moment < $0 } ?? false
+                let limit = throttled ? 1 : capacity
+                let gap = throttled ? max(interval, throttledInterval) : interval
+                guard inFlight < limit else { return }
+                var ready = lastStart.map { $0.addingTimeInterval(gap) } ?? moment
+                if let notBefore, notBefore > ready { ready = notBefore }
+                guard moment >= ready else {
+                    wake(after: ready.timeIntervalSince(moment))
                     return
                 }
-                let untilReady = ready.timeIntervalSince(moment)
-                await sleep(myTurn ? max(untilReady, 0.001) : max(untilReady, 0.02))
+                let waiter = waiting.remove(at: best)
+                inFlight += 1
+                peakInFlight = max(peakInFlight, inFlight)
+                granted += 1
+                lastStart = moment
+                waiter.continuation.resume()
+            }
+        }
+
+        private func wake(after seconds: Double) {
+            guard !wakeScheduled else { return }
+            wakeScheduled = true
+            let sleep = self.sleep
+            Task {
+                await sleep(max(seconds, 0.001))
+                self.woke()
+            }
+        }
+
+        private func woke() {
+            wakeScheduled = false
+            pump()
+        }
+    }
+
+    /// Counts the attempts that were started, against `requestBudget`.
+    actor RequestCounter {
+        private(set) var started = 0
+
+        func take(budget: Int?) throws {
+            if let budget, started >= budget {
+                throw WorkshopCatalogError.refused("the request budget of \(budget) is used up")
+            }
+            started += 1
+        }
+    }
+
+    /// One gate per picture host, made when the host is first asked.
+    final class PictureGates: @unchecked Sendable {
+        private let lock = NSLock()
+        private var gates: [String: StartGate] = [:]
+        private let make: @Sendable () -> StartGate
+
+        init(make: @escaping @Sendable () -> StartGate) {
+            self.make = make
+        }
+
+        func gate(for host: String) -> StartGate {
+            lock.withLock {
+                if let gate = gates[host] { return gate }
+                let gate = make()
+                gates[host] = gate
+                return gate
             }
         }
     }
 
     public let configuration: Configuration
     private let session: URLSession
+    private let pictureSession: URLSession
     private let receiver = BoundedReceiver()
-    private let pacer = Pacer()
+    private let pictureReceiver = BoundedReceiver()
+    /// The lane of pages and API requests.
+    let pageGate: StartGate
+    let pictureGates: PictureGates
+    private let counter = RequestCounter()
 
     public init(configuration: Configuration = Configuration()) {
         self.configuration = configuration
         session = URLSession(configuration: configuration.makeSessionConfiguration(configuration), delegate: receiver, delegateQueue: nil)
+        let pictures = configuration.makeSessionConfiguration(configuration)
+        pictures.httpMaximumConnectionsPerHost = max(1, configuration.picturesPerHost)
+        pictureSession = URLSession(configuration: pictures, delegate: pictureReceiver, delegateQueue: nil)
+        pageGate = StartGate(capacity: Int.max, interval: configuration.pacingSeconds, throttledInterval: configuration.pacingSeconds,
+                             now: configuration.now, sleep: configuration.sleep)
+        let perHost = configuration.picturesPerHost
+        let pacing = configuration.picturePacingSeconds
+        let throttled = configuration.throttledPictureInterval
+        let now = configuration.now
+        let sleep = configuration.sleep
+        pictureGates = PictureGates { StartGate(capacity: perHost, interval: pacing, throttledInterval: throttled, now: now, sleep: sleep) }
     }
 
     deinit {
         session.finishTasksAndInvalidate()
+        pictureSession.finishTasksAndInvalidate()
     }
 
-    /// How many attempts were started so far (every retry counts).
+    /// How many attempts were started so far (every retry and every `Range` part counts).
     public var startedRequests: Int {
-        get async { await pacer.startedCount }
+        get async { await counter.started }
     }
 
     static func formBody(_ fields: [WorkshopRequest.Field]) -> Data {
@@ -299,7 +464,7 @@ public final class WorkshopNetworkTransport: WorkshopTransport {
     }
 
     private enum Attempt {
-        case success(Data)
+        case success(Data, HTTPURLResponse)
         case retry(after: Double?, reason: String)
         /// Steam answered with a redirect that the rules allow. It was not followed inside the
         /// transfer: the target is asked for as a request of its own, paced and counted.
@@ -310,21 +475,22 @@ public final class WorkshopNetworkTransport: WorkshopTransport {
     /// How many redirects one request may pass through.
     static let maximumRedirects = 3
 
-    private func attempt(_ urlRequest: URLRequest, of request: WorkshopRequest) async -> Attempt {
+    private func attempt(_ urlRequest: URLRequest, of request: WorkshopRequest, accept: Set<Int>, enough: (@Sendable (Data) -> Bool)?) async -> Attempt {
         let what = "\(request.kind.rawValue) \(request.url.host ?? "")\(request.url.path)"
-        let limit = request.kind == .picture ? configuration.maximumPictureBytes : configuration.maximumPageBytes
+        let picture = request.kind == .picture
+        let limit = picture ? configuration.maximumPictureBytes : configuration.maximumPageBytes
         let rules = configuration.rules
         let kind = request.kind
         do {
-            // No redirect is followed by the session itself: it would be a second request within
-            // the same second that the pacer and the budget never saw.
-            let (data, response) = try await receiver.fetch(urlRequest, limit: limit, allowRedirect: { _ in false }, in: session)
+            // No redirect is followed by the session itself: it would be a second request that
+            // the lane and the budget never saw.
+            let (data, response) = try await (picture ? pictureReceiver : receiver)
+                .fetch(urlRequest, limit: limit, allowRedirect: { _ in false }, enough: enough, in: picture ? pictureSession : session)
             guard let http = response as? HTTPURLResponse else { return .failure(WorkshopCatalogError.unavailable("\(what): no HTTP reply")) }
+            if accept.contains(http.statusCode) { return .success(data, http) }
             switch http.statusCode {
-            case 200:
-                return .success(data)
             case 429, 500...599:
-                let retryAfter = http.value(forHTTPHeaderField: "Retry-After").flatMap { Double($0) }
+                let retryAfter = http.value(forHTTPHeaderField: "Retry-After").flatMap { Double($0.trimmingCharacters(in: .whitespaces)) }
                 return .retry(after: retryAfter, reason: "\(what): HTTP \(http.statusCode)")
             default:
                 return .failure(WorkshopCatalogError.unavailable("\(what): HTTP \(http.statusCode)"))
@@ -349,20 +515,41 @@ public final class WorkshopNetworkTransport: WorkshopTransport {
         }
     }
 
-    public func send(_ request: WorkshopRequest) async throws -> Data {
-        var urlRequest = try urlRequest(for: request)
+    /// The lane a request waits in.
+    private func gate(for request: WorkshopRequest) -> StartGate {
+        request.kind == .picture ? pictureGates.gate(for: request.url.host?.lowercased() ?? "") : pageGate
+    }
+
+    /// One request to an accepted reply: it waits for its lane, is tried again on 429 and 5xx, and
+    /// follows an allowed redirect as a request of its own. `headers` are added to every attempt.
+    private func exchange(_ request: WorkshopRequest, headers: [String: String] = [:], accept: Set<Int> = [200],
+                          enough: (@Sendable (Data) -> Bool)? = nil) async throws -> (data: Data, response: HTTPURLResponse) {
+        var current = request
+        func prepared(_ request: WorkshopRequest) throws -> URLRequest {
+            var result = try urlRequest(for: request)
+            for (name, value) in headers { result.setValue(value, forHTTPHeaderField: name) }
+            return result
+        }
+        var outgoing = try prepared(current)
         var redirects = 0
-        let interval = request.kind == .picture ? configuration.picturePacingSeconds : configuration.pacingSeconds
         // Never more attempts than the rule's; a request may ask for fewer.
         let attempts = max(1, min(configuration.maximumAttempts, request.maximumAttempts ?? configuration.maximumAttempts))
         var attemptNumber = 0
         while true {
             attemptNumber += 1
-            try await pacer.acquire(picture: request.kind == .picture, interval: interval, budget: configuration.requestBudget,
-                                    now: configuration.now, sleep: configuration.sleep)
-            switch await attempt(urlRequest, of: request) {
-            case .success(let data):
-                return data
+            let lane = gate(for: current)
+            try await lane.acquire(priority: current.priority.rawValue)
+            do {
+                try await counter.take(budget: configuration.requestBudget)
+            } catch {
+                await lane.release()
+                throw error
+            }
+            let outcome = await attempt(outgoing, of: current, accept: accept, enough: enough)
+            await lane.release()
+            switch outcome {
+            case .success(let data, let response):
+                return (data, response)
             case .failure(let error):
                 throw error
             case .redirect(let target):
@@ -373,12 +560,14 @@ public final class WorkshopNetworkTransport: WorkshopTransport {
                 // The same kind of request to the address Steam named (the rules were asked about
                 // it already and are asked again here). It waits its turn like any request; a
                 // redirect is not a failed attempt.
-                var next = request
-                next.url = target
-                urlRequest = try self.urlRequest(for: next)
+                current.url = target
+                outgoing = try prepared(current)
                 attemptNumber -= 1
                 try Task.checkCancellation()
             case .retry(let after, let reason):
+                if current.kind == .picture {
+                    await lane.throttle(for: configuration.pictureThrottleSeconds, retryAfter: after)
+                }
                 guard attemptNumber < attempts else {
                     throw WorkshopCatalogError.unavailable("\(reason) (after \(attemptNumber) attempts)")
                 }
@@ -386,6 +575,85 @@ public final class WorkshopNetworkTransport: WorkshopTransport {
                 await configuration.sleep(min(configuration.maximumBackoffSeconds, max(backoff, after ?? 0)))
                 try Task.checkCancellation()
             }
+        }
+    }
+
+    public func send(_ request: WorkshopRequest) async throws -> Data {
+        if request.kind == .picture, request.firstFrame { return try await firstFrame(request) }
+        return try await exchange(request).data
+    }
+
+    /// `Content-Range: bytes <first>-<last>/<total or *>`.
+    struct ContentRange: Equatable {
+        var first: Int
+        var last: Int
+        var total: Int?
+
+        init?(_ text: String?) {
+            guard let text = text?.trimmingCharacters(in: .whitespaces).lowercased(), text.hasPrefix("bytes ") else { return nil }
+            let parts = text.dropFirst(6).split(separator: "/", maxSplits: 1).map(String.init)
+            guard parts.count == 2 else { return nil }
+            let bounds = parts[0].split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+            guard bounds.count == 2, bounds.allSatisfy({ !$0.isEmpty && $0.allSatisfy(\.isNumber) }), let first = Int(bounds[0]), let last = Int(bounds[1]), last >= first else { return nil }
+            self.first = first
+            self.last = last
+            total = parts[1] == "*" ? nil : Int(parts[1])
+            if let total, total <= last { return nil }
+        }
+
+        var length: Int { last - first + 1 }
+    }
+
+    /// A picture up to the end of its first frame (see the head of this file). A picture that is
+    /// not a GIF comes whole: the rest after the first part in one more request.
+    private func firstFrame(_ request: WorkshopRequest) async throws -> Data {
+        let what = "picture \(request.url.host ?? "")\(request.url.path)"
+        let chunk = max(1024, configuration.firstFrameChunkBytes)
+        let ceiling = max(chunk, configuration.firstFrameMaximumBytes)
+        let enough: @Sendable (Data) -> Bool = { data in
+            if case .complete = GIFFirstFrame.scan(data) { return true }
+            return false
+        }
+        var collected = Data()
+        var step = chunk
+        var whole = false
+        while true {
+            let start = collected.count
+            let range = "bytes=\(start)-\(start + step - 1)"
+            let reply = try await exchange(request, headers: ["Range": range], accept: [200, 206], enough: whole ? nil : enough)
+            if reply.response.statusCode == 200 {
+                // The host does not answer ranges (or sent everything): the whole body, read up to
+                // the end of a GIF's first frame when it is one.
+                guard start == 0 else { throw WorkshopCatalogError.unavailable("\(what): the host answered a later range with the whole picture") }
+                return GIFFirstFrame.cut(reply.data) ?? reply.data
+            }
+            guard let parts = ContentRange(reply.response.value(forHTTPHeaderField: "Content-Range")), parts.first == start, parts.length == reply.data.count else {
+                throw WorkshopCatalogError.unavailable("\(what): a partial reply whose Content-Range does not fit what was asked")
+            }
+            collected.append(reply.data)
+            if let total = parts.total, collected.count >= total { return GIFFirstFrame.cut(collected) ?? collected }
+            if !whole {
+                switch GIFFirstFrame.scan(collected) {
+                case .complete:
+                    return GIFFirstFrame.cut(collected)!
+                case .needsMore:
+                    guard collected.count < ceiling else {
+                        throw WorkshopCatalogError.unavailable("\(what): the first frame does not end within \(ceiling) bytes")
+                    }
+                    step = min(step * 2, ceiling - collected.count)
+                    continue
+                case .notGIF, .malformed:
+                    whole = true
+                }
+            }
+            // Not a GIF (or one that cannot be followed): the rest in one request.
+            guard let total = parts.total else {
+                throw WorkshopCatalogError.unavailable("\(what): the host does not say how large the picture is")
+            }
+            guard total <= configuration.maximumPictureBytes else {
+                throw WorkshopCatalogError.unavailable("\(what): the reply is larger than \(configuration.maximumPictureBytes) bytes")
+            }
+            step = total - collected.count
         }
     }
 }

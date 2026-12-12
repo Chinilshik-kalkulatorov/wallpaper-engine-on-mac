@@ -199,9 +199,9 @@ public enum UninstallGuard {
         let named: [(UninstallCategory, [URL])] = [
             (.jobFiles, [paths.jobDirectory]),
             (.library, [paths.libraryRoot]),
-            (.socketsAndLocks, [paths.socket, paths.agentLock, paths.instanceLock]),
-            (.logs, [paths.agentLog, paths.launchLog, paths.agentJobLog]),
-            (.state, [paths.agentState, paths.agentRuns, paths.windowState]),
+            (.socketsAndLocks, [paths.socket, paths.agentLock, paths.instanceLock, paths.steamRowWatchLock]),
+            (.logs, [paths.agentLog, paths.launchLog, paths.agentJobLog, paths.steamRowLog, paths.steamRowJobLog]),
+            (.state, [paths.agentState, paths.agentRuns, paths.windowState, paths.steamRowSettings]),
             (.steam, [paths.steamBackupDirectory, paths.steamCMDDirectory]),
             (.caches, [paths.cacheDirectory]),
             (.sceneStorage, [paths.storageDirectory]),
@@ -437,6 +437,10 @@ public struct UninstallSurvey: Sendable, Equatable {
     public var row: SteamRowReport?
     /// The launch entry or the launcher of ours is in the Steam folder: «Удалить…» takes them back.
     public var rowGoes: Bool { row.map { $0.installed && ($0.patched || $0.launcher != .missing) } ?? false }
+    /// 1.1.1: the keeper's service is managed by this application (the installed bundle): it goes
+    /// first. `service` is its `status` (nil when that could not be read).
+    public var serviceManaged = false
+    public var service: SteamRowServiceReport?
 
     public func entries(_ category: UninstallCategory) -> [SupportEntry] { entries.filter { $0.category == category } }
     public func bytes(_ category: UninstallCategory) -> Int64 { entries(category).reduce(0) { $0 + $1.bytes } }
@@ -486,6 +490,10 @@ public struct UninstallSurvey: Sendable, Equatable {
         }
         survey.webStores = webStoreCount(paths)
         survey.row = target.rowHelper?.run(.status).report
+        if let service = target.rowService {
+            survey.serviceManaged = true
+            survey.service = service.run(.status).report
+        }
         survey.outside = outsideEntries(home: target.home, identifier: target.applicationIdentifier)
         if let application = target.application {
             if let problem = UninstallGuard.applicationProblem(application, identifier: target.applicationIdentifier)
@@ -585,6 +593,9 @@ public struct UninstallTarget: Sendable {
     /// Increment 11: the row helper next to the application (`driftglass-steamrow`), which takes
     /// the launch entry and the launcher back out of the Steam folder; nil outside a bundle.
     public var rowHelper: (any SteamRowHelping)?
+    /// 1.1.1: the keeper's service (`driftglass-steamrow service remove`), removed before anything
+    /// else goes, so that it cannot put the button back; nil when this build does not manage it.
+    public var rowService: (any SteamRowServiceRunning)?
 
     public init(paths: AppPaths, jobs: any AgentJobControlling, transport: any AgentTransport, application: URL?,
                 applicationIdentifier: String, runner: any CommandRunning, trash: @escaping @Sendable (URL) async throws -> URL?,
@@ -675,6 +686,19 @@ public enum Uninstaller {
         if let rowHelper, let row = await Task.detached(operation: { rowHelper.run(.status).report }).value,
            row.installed, row.patched || row.launcher != .missing, row.steamRunning {
             return stop(Text.uninstallRowSteamRunning)
+        }
+
+        // 1.1.1: the keeper's service goes first: left running it would put the button «ЗАПУСТИТЬ»
+        // back after the helper took it out. A service that cannot be removed stops everything.
+        if let service = target.rowService {
+            switch await Task.detached(operation: { service.run(.remove) }).value {
+            case .report(let removed) where removed.exitCode == 0:
+                report.lines.append(removed.result == .absent ? Text.uninstallServiceAbsent(removed.label) : Text.uninstallServiceRemoved(removed.label))
+            case .report(let removed):
+                return stop(Text.uninstallServiceFailed(Text.steamRowServiceDetail(removed)))
+            case .unreadable(let why):
+                return stop(Text.uninstallServiceFailed(why))
+            }
         }
 
         // The helper that captures sound for this agent ends after the agent; its process id is

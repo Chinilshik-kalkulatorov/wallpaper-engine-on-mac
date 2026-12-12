@@ -112,6 +112,8 @@ enum SelfTestWorld {
         environment.now = { clock.now }
         if liveWorkshop { return environment }
         environment.catalogTransport = workshop.transport
+        // 1.1.0: the catalogue keeps pages and pictures on disk, in the run's own folder.
+        environment.catalogConfiguration.diskCache = WorkshopDiskCache(directory: paths.workshopCacheDirectory)
         environment.workshop.apiBase = "https://\(webHost)"
         environment.workshop.pacingSeconds = 0
         environment.workshop.sleep = { _ in }

@@ -121,6 +121,10 @@ final class TestBox<Value: Sendable>: @unchecked Sendable {
         #expect(!tile.isEveryoneWallpaper)
         tile.tags = ["Everyone", "Wallpaper", "Scene"]
         #expect(tile.isEveryoneWallpaper)
+        // 1.1.1 touch-up (the owner's word): nothing for a portrait (phone) display in any row.
+        tile.tags = ["Everyone", "Wallpaper", "Scene", "Portrait 1080 x 1920"]
+        #expect(!tile.isEveryoneWallpaper)
+        tile.tags = ["Everyone", "Wallpaper", "Scene"]
 
         var state = ExploreState()
         state.custom = [ExploreCustomRow(id: "custom:1", category: .author, value: Sample.creator, sort: .topRated, createdAt: 1)]

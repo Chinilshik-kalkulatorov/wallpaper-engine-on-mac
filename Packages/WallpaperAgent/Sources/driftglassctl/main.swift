@@ -146,6 +146,13 @@ func describe(_ state: AgentState) -> String {
             if wallpaper.mutedByRule == true {
                 lines.append("  sound: silenced by the rules" + ((display.playback?.mutedBy.isEmpty ?? true) ? "" : " (\(display.playback?.mutedBy.joined(separator: ", ") ?? ""))"))
             }
+            if let kept = display.playback?.soundKeptBy, !kept.isEmpty {
+                // 1.1.0 (review): worded by what happened; only a scene host that slows down holds the picture.
+                let held = display.playback?.pictureHeldBy?.isEmpty == false
+                lines.append("  rules: the sound plays on; " + (held ? "only the picture is held (at most \(PictureHold.sceneFrameRate) frames a second)"
+                                                                   : "the picture is not held, the wallpaper plays on as it is")
+                             + " (\(kept.joined(separator: ", ")))")
+            }
             if let playback = display.playback, !playback.stopHeldBack.isEmpty {
                 lines.append("  rules: stop held back while the window is open (\(playback.stopHeldBack.joined(separator: ", ")))")
             }

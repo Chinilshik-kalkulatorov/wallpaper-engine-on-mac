@@ -47,10 +47,14 @@ public enum EngineSetting: String, Sendable, CaseIterable, Equatable {
 
     /// What the rule takes. `playbackRules`: the agent lists `playback-rules`, with which the
     /// two power rules also take `stop`.
-    public func kind(playbackRules: Bool = true) -> Kind {
+    ///
+    /// 1.1.0 (contract rule 3): `pausePicture` (the agent lists `pause-picture`) adds the value
+    /// `pause-picture` to the cover and full-screen rules: the picture is held, the sound plays on.
+    public func kind(playbackRules: Bool = true, pausePicture: Bool = true) -> Kind {
         switch self {
         case .whenFocused, .whenOtherAudio: return .choice(["run", "mute", "pause"])
-        case .whenCovered, .whenFullscreen: return .choice(["run", "mute", "pause", "stop"])
+        case .whenCovered, .whenFullscreen:
+            return .choice(pausePicture ? ["run", "mute", EngineSetting.pausePictureValue, "pause", "stop"] : ["run", "mute", "pause", "stop"])
         case .whenDisplayAsleep: return .choice(["pause", "stop"])
         case .onBattery, .lowPowerMode: return .choice(playbackRules ? ["keep", "pause", "stop"] : ["keep", "pause"])
         case .msaa: return .choice(["none", "x2", "x4", "x8"])
@@ -62,6 +66,22 @@ public enum EngineSetting: String, Sendable, CaseIterable, Equatable {
         case .sceneScale: return .number(0.5...1, step: 0.05)
         case .audioGain: return .number(0...200, step: 1)
         case .audioThreshold: return .number(0...10, step: 0.1)
+        }
+    }
+
+    /// 1.1.0: the word of «пауза изображения, звук продолжается» (the agent's capability and value
+    /// `pause-picture`).
+    public static let pausePictureValue = "pause-picture"
+
+    /// The default of the contract for an agent with or without `pause-picture` (1.1.0, rule 3:
+    /// another application focused or covering the desktop keeps the wallpaper running, full
+    /// screen holds its picture and keeps its sound).
+    public func standard(pausePicture: Bool) -> PropertyValue {
+        guard pausePicture else { return standard }
+        switch self {
+        case .whenCovered: return .string("run")
+        case .whenFullscreen: return .string(EngineSetting.pausePictureValue)
+        default: return standard
         }
     }
 
@@ -85,8 +105,8 @@ public enum EngineSetting: String, Sendable, CaseIterable, Equatable {
 
     /// The value as the agent takes it, or nil when it would refuse it: a word of the list, a
     /// flag, a number brought into its range and onto its step.
-    public func accepted(_ candidate: PropertyValue, playbackRules: Bool = true) -> PropertyValue? {
-        switch kind(playbackRules: playbackRules) {
+    public func accepted(_ candidate: PropertyValue, playbackRules: Bool = true, pausePicture: Bool = true) -> PropertyValue? {
+        switch kind(playbackRules: playbackRules, pausePicture: pausePicture) {
         case .choice(let words):
             guard case .string(let text) = candidate, words.contains(text) else { return nil }
             return candidate

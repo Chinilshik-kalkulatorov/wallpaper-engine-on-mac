@@ -29,6 +29,7 @@ final class SelfTestAgent: AgentTransport, @unchecked Sendable {
     private var forwarded: [String] = []
     /// Capabilities the stand-in leaves out of its list, to show the window an agent without them.
     private var withheld: Set<String> = SelfTestAgent.roundOneCapabilities.union(SelfTestAgent.roundTwoCapabilities).union(SelfTestAgent.roundThreeCapabilities)
+        .union(SelfTestAgent.oneOneZeroCapabilities)
     /// Increment 11: the one slot of `snapshot`, and `state.steamRow`.
     private var snapshotSlot: (held: Bool, wallpaper: [String: Any]?, options: [String: Any], named: Set<String>, engine: String) = (false, nil, [:], [], "auto")
     private var steamRow: [String: Any]?
@@ -86,7 +87,11 @@ final class SelfTestAgent: AgentTransport, @unchecked Sendable {
     static let capabilities = ["video", "web", "scene", "set-properties", "mute", "error-codes", "restart-safe", "scene-engines", "options", "playlist", "rules",
                                "clicks", "picture-check", "audio", "screensaver", "layout", "snapshot", "steam-row",
                                "playlist-modes", "playback-rules", "quality", "stop-play", "catalogue",
-                               "app-rules", "hotkeys", "profiles", "screensaver-displays", "image", "web-user-files", "reset-web-storage", "set-transition"]
+                               "app-rules", "hotkeys", "profiles", "screensaver-displays", "image", "web-user-files", "reset-web-storage", "set-transition",
+                               "pause-picture"]
+    /// 1.1.0: the value `pause-picture` of the cover and full-screen rules (listed only for the
+    /// steps of 1.1.0, SelfTestOneOneZero.swift).
+    static let oneOneZeroCapabilities: Set<String> = ["pause-picture"]
     /// The capabilities of round 3 (the contract's message shapes, RoundThreeAgent.swift): listed
     /// only for the steps of that round.
     static let roundThreeCapabilities: Set<String> = ["app-rules", "hotkeys", "profiles", "screensaver-displays", "image", "web-user-files",
@@ -190,7 +195,7 @@ final class SelfTestAgent: AgentTransport, @unchecked Sendable {
         ["enabled": false, "idleMinutes": 10, "source": "current", "respectMedia": true]
     }
     static var defaultRules: [String: Any] {
-        ["onBattery": "keep", "lowPowerMode": "keep", "fps": 30, "sceneScale": 1.0, "pauseWhenCovered": true, "clicks": true, "audio": "on"]
+        ["onBattery": "keep", "lowPowerMode": "keep", "fps": 30, "sceneScale": 1.0, "pauseWhenCovered": true, "clicks": true, "hideIcons": false, "audio": "on"]
     }
     /// The sound of a stand-in that nobody asked yet: no permission decided, nothing captured.
     static var defaultAudio: [String: Any] {
@@ -226,6 +231,7 @@ final class SelfTestAgent: AgentTransport, @unchecked Sendable {
         failures = []
         rules = SelfTestAgent.defaultRules.merging(SelfTestAgent.roundTwoRules) { first, _ in first }
         withheld = SelfTestAgent.roundOneCapabilities.union(SelfTestAgent.roundTwoCapabilities).union(SelfTestAgent.roundThreeCapabilities)
+        .union(SelfTestAgent.oneOneZeroCapabilities)
         stoppedByUser = false
         restoreSkipped = nil
         restores = 0

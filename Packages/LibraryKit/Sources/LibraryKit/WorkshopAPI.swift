@@ -602,6 +602,11 @@ final class BoundedReceiver: NSObject, URLSessionDataDelegate, @unchecked Sendab
         /// Says whether a redirect to this address may be followed; nil follows every redirect.
         var allowRedirect: (@Sendable (URL) -> Bool)?
         var refusedRedirect: URL?
+        /// Says, as the body arrives, that what has come is all the caller needs: the transfer is
+        /// then stopped and what came is the answer (a GIF's first frame from a host that ignores
+        /// `Range`).
+        var enough: (@Sendable (Data) -> Bool)?
+        var complete = false
         let continuation: CheckedContinuation<(Data, URLResponse), Error>
     }
 
@@ -610,12 +615,13 @@ final class BoundedReceiver: NSObject, URLSessionDataDelegate, @unchecked Sendab
 
     /// `allowRedirect` is asked for every redirect of this request. When it says no, the redirect
     /// is not followed, the transfer is stopped and `RedirectRefused` is thrown.
-    func fetch(_ request: URLRequest, limit: Int, allowRedirect: (@Sendable (URL) -> Bool)? = nil, in session: URLSession) async throws -> (Data, URLResponse) {
+    func fetch(_ request: URLRequest, limit: Int, allowRedirect: (@Sendable (URL) -> Bool)? = nil, enough: (@Sendable (Data) -> Bool)? = nil,
+               in session: URLSession) async throws -> (Data, URLResponse) {
         let task = session.dataTask(with: request)
         let identifier = task.taskIdentifier
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<(Data, URLResponse), Error>) in
-                lock.withLock { pending[identifier] = Pending(limit: limit, allowRedirect: allowRedirect, continuation: continuation) }
+                lock.withLock { pending[identifier] = Pending(limit: limit, allowRedirect: allowRedirect, enough: enough, continuation: continuation) }
                 task.resume()
             }
         } onCancel: {
@@ -656,15 +662,16 @@ final class BoundedReceiver: NSObject, URLSessionDataDelegate, @unchecked Sendab
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         let stop: Bool = lock.withLock {
-            guard var entry = pending[dataTask.taskIdentifier], !entry.tooLarge else { return false }
+            guard var entry = pending[dataTask.taskIdentifier], !entry.tooLarge, !entry.complete else { return false }
             if entry.data.count + data.count > entry.limit {
                 entry.tooLarge = true
                 entry.data = Data()
             } else {
                 entry.data.append(data)
+                if let enough = entry.enough, (entry.response as? HTTPURLResponse)?.statusCode == 200, enough(entry.data) { entry.complete = true }
             }
             pending[dataTask.taskIdentifier] = entry
-            return entry.tooLarge
+            return entry.tooLarge || entry.complete
         }
         if stop { dataTask.cancel() }
     }
@@ -675,6 +682,8 @@ final class BoundedReceiver: NSObject, URLSessionDataDelegate, @unchecked Sendab
             entry.continuation.resume(throwing: RedirectRefused(target: target))
         } else if entry.tooLarge {
             entry.continuation.resume(throwing: TooLarge(limit: entry.limit))
+        } else if entry.complete, let response = entry.response {
+            entry.continuation.resume(returning: (entry.data, response))
         } else if let error {
             entry.continuation.resume(throwing: error)
         } else if let response = entry.response {

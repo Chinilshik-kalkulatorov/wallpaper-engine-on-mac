@@ -74,7 +74,9 @@ struct PlaylistEndToEndTests {
         try advance(agent, 7200)
         answer = try await agent.status()
         #expect(playlist(answer)?.key == "k0" && playlist(answer)?.nextChangeSeconds == 1, "\(String(describing: playlist(answer)))")
-        #expect(answer.display?.pauseReasons == ["occluded"] && answer.display?.covered == true)
+        // 1.1.0: the covered wallpaper plays on (whenCovered run); nobody sees it, so its time
+        // stands still all the same.
+        #expect(answer.display?.pauseReasons == [] && answer.display?.covered == true)
         // Seen again, and locked: the lock holds it as well.
         try covered(agent, false)
         agent.lock()
@@ -473,6 +475,9 @@ struct PlaylistEndToEndTests {
     func pauseWhenCoveredFalseKeepsACoveredWallpaperPlaying() async throws {
         let agent = try playlistAgent(["DRIFTGLASS_TEST_IGNORE_OCCLUSION": "0"])
         try await agent.start(["--no-restore"])
+        // 1.1.0: a covered wallpaper plays on by default (whenCovered run); this test is about one
+        // that the cover holds.
+        #expect(try await agent.request(["set-rules", "whenCovered=pause"]).reply.ok)
         let clip = try #require(TestWallpapers.videoClip)
         let set = try await agent.request(["set", clip.path])
         #expect(set.reply.ok)
@@ -533,7 +538,7 @@ struct PlaylistEndToEndTests {
         // (The two lists after «Изменить заставку» are round 2 of 1.0.0, capability `catalogue`;
         // «Сохраненные профили» round 3, capability `profiles`.)
         let window = ["Сменить обои", "Изменить заставку", "Недавние обои", "Сохраненные списки воспроизведения", "Сохраненные профили", "—",
-                      "Открыть Мастерскую", "Настройки", "—", "Помощь и FAQ", "—"]
+                      "Открыть Мастерскую", "Настройки", "—", "Скрыть значки рабочего стола", "—"]
         #expect(try titles() == ["Обои не выбраны: видны системные обои"] + window + ["Выкл. звук", "Пауза", "—", "Выход"])
         // A development build belongs to no application: what would open its window is disabled.
         #expect(try entries().filter { ($0["action"] as? String)?.hasPrefix("show-") == true }.allSatisfy { $0["enabled"] as? Bool == false })
@@ -558,10 +563,17 @@ struct PlaylistEndToEndTests {
         answer = try await agent.status()
         #expect(answer.display?.pauseReasons.isEmpty == true && answer.wallpaper?.muted == false)
         #expect(try titles().contains("Выкл. звук"))
-        // «Помощь и FAQ»: Wallpaper Engine's public help pages; a test opens nothing and is told the address.
-        let help = try agent.hook("menu-click", ["action": "help"])
-        #expect((help["opens"] as? [String: Any])?["url"] as? String == "https://help.wallpaperengine.io/", "\(help["opens"] ?? "nothing")")
-        #expect(agent.log.contains("TEST HOOK: the menu would open https://help.wallpaperengine.io/"))
+        // 1.1.1: «Помощь и FAQ» is gone. «Скрыть значки рабочего стола» is a switch: the rule
+        // `hideIcons` is saved, the tick follows it, and a second click takes it back. (This test
+        // agent hides its windows below the desktop picture, so they stay where they are.)
+        #expect(throws: (any Error).self, "no help entry any more") { try agent.hook("menu-click", ["action": "help"]) }
+        #expect(try entries().first { $0["title"] as? String == "Скрыть значки рабочего стола" }?["checked"] as? Bool != true)
+        try agent.hook("menu-click", ["action": "hide-icons"])
+        #expect(try await agent.status().reply.state.rules?.hideIcons == true)
+        let ticked = try entries().first { $0["title"] as? String == "Скрыть значки рабочего стола" }
+        #expect(ticked?["checked"] as? Bool == true && ticked?["action"] as? String == "show-icons", "\(ticked ?? [:])")
+        try agent.hook("menu-click", ["action": "show-icons"])
+        #expect(try await agent.status().reply.state.rules?.hideIcons == false)
         // A playlist of one item has nowhere to step: no «Следующие обои».
         let one = try setPlaylist(agent, ["name": "Одна", "items": Array(try scenes(agent).prefix(1))])
         #expect(one.ok)

@@ -25,7 +25,7 @@ final class UninstallPanel: BackgroundView {
 
     private let stack = NSStackView()
     /// The lists scroll when they are taller than the screen allows; the buttons stay below them.
-    let scrollView = NSScrollView()
+    let scrollView = ThinScrollView()
     private let document = FlippedView()
     private let buttons = NSStackView()
     private var shown: UninstallView?

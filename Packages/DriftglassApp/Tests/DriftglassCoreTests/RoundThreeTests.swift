@@ -123,9 +123,9 @@ private func files() -> [WorkshopBrowseItem] {
         #expect(usage(["-control", "openProfile"]) && usage(["-control", "applyProperties"]) && usage(["-control", "pause", "-monitor", "x"]))
         #expect(usage(["-control", "pause", "-monitor", "0", "-location", "Monitor0"]) && usage(["-control", "pause", "-bogus", "1"]))
         #expect(usage(["-control", "pause", "-preset", "x"]))
-        // hideIcons and showIcons say why they are not there; so does a window flag.
-        #expect(ControlCommand.parse(["-control", "hideIcons"]) == .usage(Text.controlIconsRefused))
-        #expect(ControlCommand.parse(["-control", "showicons"]) == .usage(Text.controlIconsRefused))
+        // 1.1.1: hideIcons and showIcons are commands (the agent's rule `hideIcons`); a window flag still says why it is not there.
+        #expect(ControlCommand.parse(["-control", "hideIcons"]) == .command(ControlCommand(verb: .hideIcons)))
+        #expect(ControlCommand.parse(["-control", "showicons"]) == .command(ControlCommand(verb: .showIcons)))
         #expect(ControlCommand.parse(["-control", "openWallpaper", "-file", "/a", "-playInWindow", "W"]) == .usage(Text.controlWindowFlag("-playInWindow")))
         #expect(ControlCommand.Exit.done == 0 && ControlCommand.Exit.refused == 1 && ControlCommand.Exit.notRunning == 2 && ControlCommand.Exit.usage == 64)
     }

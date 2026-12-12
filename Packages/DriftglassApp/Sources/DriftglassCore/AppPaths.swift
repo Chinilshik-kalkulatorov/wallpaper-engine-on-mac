@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import LibraryKit
 
 /// Where the application keeps its files: `~/Library/Application Support/Driftglass/`, the same
 /// folder the agent uses for its socket and state. `DRIFTGLASS_RUNTIME_DIR` moves all of it (tests,
@@ -71,6 +72,14 @@ public struct AppPaths: Equatable, Sendable {
     /// Valve's SteamCMD with the owner's cached login: the coordinator's tool, never run by the
     /// application; «Удалить…» names it and takes it with the folder.
     public var steamCMDDirectory: URL { supportDirectory.appendingPathComponent("steamcmd", isDirectory: true) }
+    /// 1.1.1: the keeper's files (LibraryKit's `SteamRowSettings`, `SteamRowLog`, `SteamRowService`,
+    /// `SteamRowWatch`): its two settings (the window writes them), its log (rotated to
+    /// `steamrow.log.1`), launchd's output of its job, and its one-keeper lock. Its job description
+    /// lies in `launchd/` with the agent's.
+    public var steamRowSettings: URL { SteamRowSettings.file(in: supportDirectory) }
+    public var steamRowLog: URL { supportDirectory.appendingPathComponent(SteamRowLog.fileName) }
+    public var steamRowJobLog: URL { supportDirectory.appendingPathComponent(SteamRowService.launchdLogName) }
+    public var steamRowWatchLock: URL { supportDirectory.appendingPathComponent(SteamRowWatch.instanceLockName) }
 
     // What the agent keeps in the same folder (its README, "Run-time directory"). Named here once,
     // so that «Удалить Driftglass…» says what each file is without spelling a path twice.
@@ -87,6 +96,9 @@ public struct AppPaths: Equatable, Sendable {
     public var agentRuns: URL { supportDirectory.appendingPathComponent("agent-runs.json") }
     /// Remuxed media, scene-engine caches, the web rule list and the index of web data stores.
     public var cacheDirectory: URL { supportDirectory.appendingPathComponent("cache", isDirectory: true) }
+    /// 1.1.0: the Workshop's pages and pictures on disk (`<support>/cache/workshop`, LibraryKit's
+    /// `WorkshopDiskCache` keeps them in its `v1` folder; public Steam data only, 240 MiB at most).
+    public var workshopCacheDirectory: URL { cacheDirectory.appendingPathComponent("workshop", isDirectory: true) }
     /// Which persistent web data stores this folder's agent created (item key to identifier). The
     /// stores themselves are where WebKit keeps them, outside this folder; the agent removes them
     /// (`driftglass-agent --remove-web-data`).

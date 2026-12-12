@@ -66,7 +66,7 @@ struct ReviewThreeCoreTests {
         if AgentRules.otherAudioSupported { expected.append("other-audio") }
         expected += ["quality", "stop-play", "catalogue", "app-rules"]
         if HotkeyProbe.passed { expected.append("hotkeys") }
-        expected += ["profiles", "screensaver-displays", "image", "web-user-files", "reset-web-storage", "set-transition"]
+        expected += ["profiles", "screensaver-displays", "image", "web-user-files", "reset-web-storage", "set-transition", "pause-picture"]
         #expect(AgentCapability.names(sceneHostAvailable: false) == expected)
 
         let scratch = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()

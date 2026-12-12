@@ -93,7 +93,7 @@ import Testing
 
     // MARK: Versions
 
-    /// Version 1.0.0 of the host (the release, increment 11 contract "Versions"; 0.10.0 until
+    /// Version 1.1.0 of the host (the release of the increment 12 contract; 1.0.0 from round 3 of increment 11, 0.10.0 until
     /// round 3), patch set 6 of the engine (patches 0021 to 0030).
     @Test func theHostSaysItsVersion() throws {
         let process = Process()
@@ -105,7 +105,7 @@ import Testing
         let output = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
         process.waitUntilExit()
         #expect(process.terminationStatus == 0)
-        #expect(output == "driftglass-scenehost-wm 1.0.0 (engine wm a27c032+driftglass.6)\n", "\(output)")
+        #expect(output == "driftglass-scenehost-wm 1.1.1 (engine wm a27c032+driftglass.6)\n", "\(output)")
     }
 
     // MARK: Patch 0021: a sprite sheet of large pictures

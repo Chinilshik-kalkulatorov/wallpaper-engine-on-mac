@@ -1,3 +1,244 @@
+# DriftglassApp: notes of 1.1.1 (2026-12-09)
+
+The window's part of "Increment 13 contract: 1.1.1, the Steam row keeps itself" (rules 3 and 4):
+`--steam-row-reset`, the panel and its restart, the two settings of `steamrow-settings.json`, the
+keeper's service in «Настройки → Общее», at the start and in «Удалить…». The README section "1.1.1"
+says what exists. Coded against LibraryKit's working tree of 2026-12-09 (`SteamRowSettings`,
+`SteamRowService.Report`, `SteamContentLog`, `SteamRowWindowOpener.resetArgument`,
+`SteamRowCommand.isInstalledHelper`). WallpaperAgent is not touched.
+
+## Where this differs from the contract, or reads it
+
+1. **Status bar and «Настройки» keep the 1.0.0 restart.** Only the panel's restart shows the steps,
+   reads the result back with `status`, and offers «Закрыть Steam» after 60 s (and «Отмена»). The
+   «Перезапустить Steam» of the status bar and of «Настройки» still ends after 60 s with «Steam не
+   закрылся…, запись не тронута» and runs `patch` only (its self-test step and tests are unchanged).
+2. **The result is read back before Steam starts again**: `patch`, then `status`, then Steam. A
+   status that disagrees (not installed or not patched) is the panel's error; Steam is started all
+   the same, as in 1.0.0.
+3. **«already» from `patch`** (the keeper patched within 2 s after the client ended) counts as done
+   and the result says «служба успела раньше окна».
+4. **The busy check counts every application**, also Wallpaper Engine (431960) itself: a restart of
+   Steam would end its «App Running» (and close the window through the launcher). A content log
+   that cannot be read also makes the panel ask, with the reason.
+5. **A process started only for the panel** ends when the panel closes, or 4 s after a restart that
+   went well (`AppModel.rowPanelLinger`), so that the result can be read; after a failed one it stays
+   until «Закрыть». His «ЗАПУСТИТЬ» (the reopen event) or a `--show` hand-off while it runs turns it
+   into the application as usual (window, wallpapers, Steam look), and the panel moves onto the window
+   as a sheet.
+6. **Sheet or panel**: a sheet when the main window is visible and not miniaturized, the
+   application is not hidden and no other sheet is attached to the window; otherwise a panel of its
+   own (titled, closable, normal level, the application activated). The close button is «Не сейчас» /
+   «Закрыть»; while the restart runs it does nothing.
+7. **«Отмена»** is offered only with «Закрыть Steam», when the client has outlasted the 60 s wait.
+   It stops the offer and watches the client once more as long (60 s): a client that ends then gets
+   the patch and Steam started again; one that outlasts that too ends the flow with nothing touched
+   and a result that says Steam was asked to quit and did not, and that he starts Steam himself if
+   it closes later.
+8. **The service is managed only by the installed bundle**: `main.swift` makes `ProcessSteamRowService`
+   only when the helper is `/Applications/<name>.app/Contents/Helpers/driftglass-steamrow`
+   (`SteamRowCommand.isInstalledHelper`), the support folder is the real one and the Steam root is
+   the real one. Everywhere else the switch only writes the file and says so, and «Общее» says that
+   the service is managed by the installed application.
+9. **At the start** the window runs `service install --json` (quietly) after its first look at the
+   Steam folders, when the setting is on and that look found the row installed; otherwise it asks
+   `status` for «Общее». `install` of a running service answers «already». A failure is said.
+10. **«Возвращать кнопку…»**: the file first, then `install` (on) or `remove` (off); «Отмена» of
+    «Настройки» puts both settings back, and with them the service.
+11. **«Удалить…»**: `service remove` is the first step after the refusals that leave everything in
+    place (a folder or bundle that is not ours, Steam running with our launch entry). A service that
+    cannot be removed stops the removal before the agent's job. The sheet's first line says so. The
+    keeper's files (`steamrow.log` and `.1`, `steamrow-launchd.log`, `steamrow-settings.json`,
+    `steamrow-watch.lock`) are the application's, not foreign entries.
+12. **«Закрыть Steam»**: `NSRunningApplication.terminate` of every running `com.valvesoftware.steam`
+    instance, on his click only; it says when no instance was found or none accepted.
+13. **«Когда Steam убирает кнопку «ЗАПУСТИТЬ»»** is written without a colon, as the contract writes
+    it (the other pop-ups of «Настройки» end in a colon).
+14. **A quit during a restart is held once** (`QuitAnswer.afterSteamRestart`, any restart: panel,
+    status bar, «Настройки»). The window is hidden at once; the process stays for the restart and its
+    panel (then a panel of its own) and ends when the restart has finished, or when the panel closes.
+    A second request goes through and leaves Steam closed; the reopen event withdraws the held quit.
+15. **A `--steam-row-reset` that finds the panel open** is logged in launch.log: a question is
+    brought forward; a finished panel is replaced by a new question; during a restart it is not
+    needed.
+
+## Older steps and tests changed by this stage
+
+- `RoundTwoTests.aControlExistsOnlyWhenTheAgentListsItsCapability`: «Общее» has the section
+  `steamRow` after `steam` (one id added to the expected list).
+- `UninstallGuardTests.theApplicationsOwnPathsAreAllDirectlyInsideItsFolder`: the locks include
+  `steamrow-watch.lock`; four category checks of the keeper's files added.
+- No older self-test step was changed; the whole self-test gains the 22 steps of `oneOneOneFlows`
+  (19, then 3 for the review; `DRIFTGLASS_SELFTEST_ONLY=v111` shows 27: those 22, its own first line
+  and the run's four end checks). The review changed one expectation of a 1.1.1 step: the result
+  reads «(изменение 40000002)».
+
+## Review of 1.1.1, fixed
+
+- High: «Отмена» or the panel's close button during «Steam закрывается…» came after `steam://exit`
+  and left Steam closed and not started again, with a result that said Steam had not quit. Now
+  points 6 and 7. Tests: `RowResetReviewTests.cancelAndTheCloseButtonDoNothingBeforeTheOffer…`,
+  `cancelAfterTheOfferWatchesOn…`, `theCancelledTextSays…`; self-test steps of the review.
+- High: Steam's «ЗАКРЫТЬ» of Wallpaper Engine (caused by `steam://exit`, sent through the launcher as
+  `--quit-window`) ended the window during the restart. Now point 14. Tests:
+  `aQuitDuringTheStatusBarRestartIsHeld…`, `aQuitDuringThePanelsRestartWaitsForThePanel`,
+  `aReopenWithdrawsTheHeldQuit`; a self-test step through `AppDelegate.mayEndNow`.
+- Medium: the panel as a sheet queued unseen behind «Настройки» or a question. Now point 6
+  (`RowResetPresenter.place(…, otherSheet:)`, `wanted` reads `attachedSheet`); a self-test step checks
+  the placement. Not seen on the screen (sheets are never shown in tests).
+- Low: later events swallowed by an open panel: point 15; test `aLaterResetReplacesAFinishedPanel…`.
+- Low: wording: the unloaded service is no longer said to be «остановлена»; the result says
+  «(изменение N)», not «(запись Steam N)». Test `theReviewedWordsOfTheResultAndTheUninstallSheet`.
+- LibraryKit's review: `SteamContentLog.appsRunningOrUpdating(steamRoot:)` now reads the whole log up
+  to 16 MiB; the call is unchanged, the README says so.
+
+## What is proven, and how
+
+- `tools/swift-test.sh Packages/DriftglassApp`: 598 tests (18 new in `OneOneOneTests.swift`, then 8
+  more in `RowResetReviewTests` for the review).
+- `DRIFTGLASS_SELFTEST_ONLY=v111|v110|round-1|round-2|uninstall` with the debug build: 27, 54, 56,
+  58, 40 steps, all passing (after the review); pictures of the panel (question, result, busy, «Закрыть Steam») and of
+  «Общее».
+
+## Not run here
+
+- The whole self-test (`tools/build-app.sh --selftest`, the 649 steps of 1.1.0 plus these 22, so 671
+  expected): it loads a test agent job; not run by this stage nor by its review fix.
+- The quit held during a restart on the real screen (the window hidden by `orderOut`, the panel
+  moving from sheet to a panel of its own) and the panel beside a real «Настройки» sheet.
+- The real hand-off: `open -n -a <bundle> --args --steam-row-reset` from the keeper, the panel on the
+  screen (sheet and standalone), the real `steam://exit`, `NSRunningApplication.terminate` of the
+  real client, and the real `service install|remove|status` from `/Applications`.
+
+# DriftglassApp: notes of 1.1.0 (2026-12-09)
+
+The window as Wallpaper Engine on Windows, one-click subscriptions, the fast Workshop. The README
+section "1.1.0" says what exists; this says where it reads the contract and what is proven. Coded
+against LibraryKit's working tree of 2026-12-09 (`SteamUGCClient`, `WorkshopDiskCache`, the catalogue's
+policies and priorities) and the agent's capability `pause-picture` (its NOTES, "1.1.0").
+
+## Where this differs from the contract or the research, or reads it
+
+1. **A one-click subscription stays `pending-subscribe` in the library** until the client lists the
+   id (LibraryKit's sync confirms it). Marking it `subscribed` at once would let a look at a client
+   whose manifest does not list it yet take it for «отписано в Steam». The window remembers such ids
+   (`window-state.json` → `workshop.oneclick.subscribed`, each id until the library stops waiting for
+   it) and tells their jobs as made subscriptions (`AppModel.presentedJobs`: `waiting`, «ждёт
+   Steam»): they are not in «Ждут подписки в Steam», the Steam bar does not count them, the tile reads
+   the helper's words (`workshopProgress`) or «Подписка оформлена: Steam скачивает». Their
+   «Отменить загрузку» ends the subscription in Steam through the helper, then the library stops
+   waiting (review of 1.1.0).
+2. **One follow at a time**: only the first file of a click is followed with `--follow` (each helper
+   run shows Wallpaper Engine as running in Steam); the others are followed by the regular look at the
+   client. The follow ends when the window closes.
+3. **«Подписаться на оба?»** is asked only with the helper (Steam's page asks itself), when the
+   library has neither the base's files nor a subscription; «Отмена» subscribes nothing (the preset
+   alone would not show). The research's reading that SubscribeItem does not subscribe required
+   items is not tested against Steam.
+4. **The tab bar** keeps `tabs` (the segmented control) and `installedMenuButton` as objects in no
+   view: many older self-test steps set `tabs.selectedSegment`. The research allowed it.
+5. **The panel frame** is an overlay view of `ThinScrollView` (`PanelFrameView`), not a view behind
+   it; the winter fill is the scroll view's background. Same look, fewer views.
+6. **Frost masks are 8-bit** (gray coverage, the frost colour filled through them): the research's
+   3.5 MB would not hold a 2940×280 RGBA band plus two corners; as masks they are about 1.2 MB at 2x.
+7. **Symbols for titles no table names** come from words of the title and, last, `circle.dashed`,
+   so that every button carries one; 79 names of the research plus a few for dialogs it did not list.
+8. **The self-test starts in the plain skin** (its run folder is fresh and December would make it
+   winter): the pictures and colour checks of the older steps were made with it. The 1.1.0 steps
+   switch the skins themselves.
+9. **Placeholders** show only when nothing of the asked page is held and the shown result is another
+   query; a re-check of a held page shows no spinner.
+10. **Prefetch** starts when the window's picture store has no thumbnail on its way after a new page
+   (`WorkshopPictureStore.onPageLoaded`), and the tab is seen (the self-test's window counts as seen).
+11. The app icon from Wallpaper Engine's `launcher.exe` (research section 7) is a build step of
+   `tools/build-app.sh` / `tools/app-artwork.swift`, not of this package: not done here.
+12. **«Отписаться…» is blue too** (the contract: «Подписаться» / «Отписаться» in the accent): the
+   Workshop details' step button is the accent for «Подписаться» and «Отписаться…», plain only for
+   «Отменить загрузку»; the installed details' «Отписаться…» gets the accent as its bezel colour while
+   the one-click way is offered (an `NSButton` bezel, so its blue shows only in a key window).
+
+## The review of 1.1.0 (fixed 2026-12-09)
+
+Report: `content/reports/v110-review-DriftglassApp`. Tests: `OneClickReviewTests` in
+`OneOneZeroTests.swift`; self-test steps added to `SelfTestOneOneZero.swift`.
+
+1. **High: «Подписаться» after a one-click «Отписаться» was taken for «still subscribed».** The
+   library's change of mind (`pending-unsubscribe` → `subscribed`) is still made, but with the helper
+   every such id is now asked of Steam as well (also when the files are here): after a one-click
+   «Отписаться» Steam no longer holds it, after one on Steam's page nobody knows whether he clicked
+   there, and subscribing what is subscribed is harmless. A refusal puts it back to
+   `pending-unsubscribe` (as before the click). When the helper cannot be used, an id unsubscribed in
+   one click in this run of the window (`AppModel.oneClickUnsubscribed`, memory only) is not «kept»:
+   its Steam page opens and the message says why. After a restart of the window that memory is gone
+   and the 1.0.0 rule («Подписка остаётся») applies to such an id if Steam cannot be reached.
+2. **High: a one-click subscription was still «Ждут подписки в Steam», and «Отменить загрузку» left
+   the Steam subscription.** See reading 1 above. Without the helper (Steam not running) «Отменить
+   загрузку» stops the wait, opens the page and says that the subscription in Steam stayed; a refusal
+   changes nothing.
+3. **Medium: two selected files whose one click fell back were taken for a preset pair.** The pair is
+   now its own action, `.workshopSubscribePreset(preset:base:)`, sent only by «Подписаться на оба»;
+   `.workshopSubscribe` of two ids that fall back lists both under «Ждут подписки в Steam» as 1.0.0 did.
+4. **Medium: the share froze when the follow ended unsettled.** At the end of a follow that is not
+   `ok` and settled (its 30 minutes, the runner's kill, the helper failing, Steam quitting) the tile
+   keeps only the state the client last named, without numbers («Steam скачивает», «в очереди»). A
+   follow ended from here (window closed, «Отписаться», «Отменить загрузку») leaves the tile to whoever
+   ended it. No new follow is started by a later look at the client: the regular look imports the file.
+5. **Low: the header was not compact at the default 1200 pt.** `updateHeaderCompaction()` now runs at
+   the end of every `renderLook` as well as on resize, and sets each button to what the width asks
+   without the early return; a button without its symbol yet keeps its title.
+6. **Low: «Отписаться» was not blue.** Reading 12 above.
+
+## Older steps and tests changed by this stage
+
+- `SelfTestRoundOne`: the first look at «Мастерская» is one request for page 1 and at most one for
+  page 2 (asked ahead); the pager's page 2 may come from what was asked ahead (the check now asks that
+  the stand-in served exactly the shown query at some time).
+- `SelfTestRoundTwo`: «Общее» begins with «Внешний вид».
+- `SelfTestRoundThree`: «Настроить заставку» is chosen from the tab bar's menu.
+- `RoundTwoTests.aControlExistsOnlyWhenTheAgentListsItsCapability`: the sections of «Общее» begin
+  with `appearance`.
+- `RoundOneTests.WorkshopGridModelTests`: `workshopFilterDelay` 0.01 in its fixture; in
+  `aBoxIsAQueryAtOnceAndIsStoredAfterTheLastChange` the save delay is 1 s (0.2 s raced the 300 ms
+  wait under the full run).
+- `Text.installedMenuWallpapers` is «Настроить обои»; `Text.buttonHeart` has no ♡/♥.
+
+## Review of 1.1.1, fixed
+
+- High: «Отмена» or the panel's close button during «Steam закрывается…» came after `steam://exit`
+  and left Steam closed and not started again, with a result that said Steam had not quit. Now
+  points 6 and 7. Tests: `RowResetReviewTests.cancelAndTheCloseButtonDoNothingBeforeTheOffer…`,
+  `cancelAfterTheOfferWatchesOn…`, `theCancelledTextSays…`; self-test steps of the review.
+- High: Steam's «ЗАКРЫТЬ» of Wallpaper Engine (caused by `steam://exit`, sent through the launcher as
+  `--quit-window`) ended the window during the restart. Now point 14. Tests:
+  `aQuitDuringTheStatusBarRestartIsHeld…`, `aQuitDuringThePanelsRestartWaitsForThePanel`,
+  `aReopenWithdrawsTheHeldQuit`; a self-test step through `AppDelegate.mayEndNow`.
+- Medium: the panel as a sheet queued unseen behind «Настройки» or a question. Now point 6
+  (`RowResetPresenter.place(…, otherSheet:)`, `wanted` reads `attachedSheet`); a self-test step checks
+  the placement. Not seen on the screen (sheets are never shown in tests).
+- Low: later events swallowed by an open panel: point 15; test `aLaterResetReplacesAFinishedPanel…`.
+- Low: wording: the unloaded service is no longer said to be «остановлена»; the result says
+  «(изменение N)», not «(запись Steam N)». Test `theReviewedWordsOfTheResultAndTheUninstallSheet`.
+- LibraryKit's review: `SteamContentLog.appsRunningOrUpdating(steamRoot:)` now reads the whole log up
+  to 16 MiB; the call is unchanged, the README says so.
+
+## What is proven, and how
+
+- `tools/swift-test.sh Packages/DriftglassApp`: 566 tests in 140 suites pass (15 new in
+  `OneOneZeroTests.swift`).
+- `DRIFTGLASS_SELFTEST_ONLY=v110`: 51 steps pass (`content/reports/v110-ui-app/st-v110`, eight
+  pictures); the timing step measured a cold page in 0.73 s and 30 thumbnails by 2.13 s through the
+  real `WorkshopNetworkTransport` against the delayed stand-in, warm 0.014 s.
+- The other only-modes after the change: round-1 56, round-2 58, round-3 37, increment-6 32,
+  increment-7 43, increment-9 22, uninstall 40 steps, all passing.
+
+## Not run here
+
+- The whole self-test (it starts an agent under launchd) and `tools/build-app.sh`: the bundle stage.
+- The real helper against Steam, a real «ЗАКРЫТЬ», the live Workshop.
+- The snow on screen: its CPU and GPU cost, the occlusion pause with a real window, the frame rate cap
+  as the render server applies it. Only the layer tree and its animations were checked.
+- The tab menu opened by a real click or a held press, the hover tracking area with a real pointer.
+
 # DriftglassApp: notes of increment 11, round 3 (2026-12-02)
 
 The rest of one to one. The README section "Increment 11, round 3" says what exists; this file says
@@ -68,8 +309,9 @@ message shapes of round 3 as the agent colleague's working tree had them on 2026
     `resume` without; `stop` is Windows' stop (`stop-playback`; refused with 1 without `stop-play`);
     `closeWallpaper` is `stop`. `-location` takes a UUID, a display id, or `MonitorN` (the research
     reads Wallpaper Engine's `Monitor0` as a location; not seen on his PC). `applyProperties` changes
-    nothing that is saved. Every refusal is 1 with its reason; `hideIcons`, `showIcons` and the
-    play-in-window flags are 64 with theirs.
+    nothing that is saved. Every refusal is 1 with its reason; the play-in-window flags are 64 with
+    theirs (`hideIcons` and `showIcons` were too, until 1.1.1 made them send the agent's rule
+    `hideIcons`).
 12. **«Открыть фоновое изображение» has no tile in «Установлено»**: LibraryKit imports item folders
     and video files only, and a picture is neither; the window clones the picture into
     `<support>/pictures/` and shows it as the agent's still-picture kind. Wallpaper Engine lists such a
@@ -169,6 +411,25 @@ Missing contract bullets:
 
 Also: «работает» after a hot key became «зарегистрирована» (the agent's probe answered registration
 only; the agent colleague asked not to present `registered` as proof).
+
+## Review of 1.1.1, fixed
+
+- High: «Отмена» or the panel's close button during «Steam закрывается…» came after `steam://exit`
+  and left Steam closed and not started again, with a result that said Steam had not quit. Now
+  points 6 and 7. Tests: `RowResetReviewTests.cancelAndTheCloseButtonDoNothingBeforeTheOffer…`,
+  `cancelAfterTheOfferWatchesOn…`, `theCancelledTextSays…`; self-test steps of the review.
+- High: Steam's «ЗАКРЫТЬ» of Wallpaper Engine (caused by `steam://exit`, sent through the launcher as
+  `--quit-window`) ended the window during the restart. Now point 14. Tests:
+  `aQuitDuringTheStatusBarRestartIsHeld…`, `aQuitDuringThePanelsRestartWaitsForThePanel`,
+  `aReopenWithdrawsTheHeldQuit`; a self-test step through `AppDelegate.mayEndNow`.
+- Medium: the panel as a sheet queued unseen behind «Настройки» or a question. Now point 6
+  (`RowResetPresenter.place(…, otherSheet:)`, `wanted` reads `attachedSheet`); a self-test step checks
+  the placement. Not seen on the screen (sheets are never shown in tests).
+- Low: later events swallowed by an open panel: point 15; test `aLaterResetReplacesAFinishedPanel…`.
+- Low: wording: the unloaded service is no longer said to be «остановлена»; the result says
+  «(изменение N)», not «(запись Steam N)». Test `theReviewedWordsOfTheResultAndTheUninstallSheet`.
+- LibraryKit's review: `SteamContentLog.appsRunningOrUpdating(steamRoot:)` now reads the whole log up
+  to 16 MiB; the call is unchanged, the README says so.
 
 ## What is proven, and how
 
@@ -361,6 +622,25 @@ throw-away run-time folder and hidden windows: `round-2` 58, `round-1` 56, `incr
 обои» now checks that the strip keeps its two thumbnails. Not run: the bundle, the real agent,
 `real-library`, `tools/verify-all.sh`, `tools/real-pass.sh`.
 
+## Review of 1.1.1, fixed
+
+- High: «Отмена» or the panel's close button during «Steam закрывается…» came after `steam://exit`
+  and left Steam closed and not started again, with a result that said Steam had not quit. Now
+  points 6 and 7. Tests: `RowResetReviewTests.cancelAndTheCloseButtonDoNothingBeforeTheOffer…`,
+  `cancelAfterTheOfferWatchesOn…`, `theCancelledTextSays…`; self-test steps of the review.
+- High: Steam's «ЗАКРЫТЬ» of Wallpaper Engine (caused by `steam://exit`, sent through the launcher as
+  `--quit-window`) ended the window during the restart. Now point 14. Tests:
+  `aQuitDuringTheStatusBarRestartIsHeld…`, `aQuitDuringThePanelsRestartWaitsForThePanel`,
+  `aReopenWithdrawsTheHeldQuit`; a self-test step through `AppDelegate.mayEndNow`.
+- Medium: the panel as a sheet queued unseen behind «Настройки» or a question. Now point 6
+  (`RowResetPresenter.place(…, otherSheet:)`, `wanted` reads `attachedSheet`); a self-test step checks
+  the placement. Not seen on the screen (sheets are never shown in tests).
+- Low: later events swallowed by an open panel: point 15; test `aLaterResetReplacesAFinishedPanel…`.
+- Low: wording: the unloaded service is no longer said to be «остановлена»; the result says
+  «(изменение N)», not «(запись Steam N)». Test `theReviewedWordsOfTheResultAndTheUninstallSheet`.
+- LibraryKit's review: `SteamContentLog.appsRunningOrUpdating(steamRoot:)` now reads the whole log up
+  to 16 MiB; the call is unchanged, the README says so.
+
 ## What is proven, and how
 
 - `tools/swift-test.sh Packages/DriftglassApp`: 500 tests in 126 suites (468 before the round).
@@ -536,6 +816,25 @@ others by a test written to the reviewer's scenario, which is now its regression
   `tools/build-app.sh` are not this package's; pass `--disable-build-manifest-caching` when a
   dependency gained a file).
 
+## Review of 1.1.1, fixed
+
+- High: «Отмена» or the panel's close button during «Steam закрывается…» came after `steam://exit`
+  and left Steam closed and not started again, with a result that said Steam had not quit. Now
+  points 6 and 7. Tests: `RowResetReviewTests.cancelAndTheCloseButtonDoNothingBeforeTheOffer…`,
+  `cancelAfterTheOfferWatchesOn…`, `theCancelledTextSays…`; self-test steps of the review.
+- High: Steam's «ЗАКРЫТЬ» of Wallpaper Engine (caused by `steam://exit`, sent through the launcher as
+  `--quit-window`) ended the window during the restart. Now point 14. Tests:
+  `aQuitDuringTheStatusBarRestartIsHeld…`, `aQuitDuringThePanelsRestartWaitsForThePanel`,
+  `aReopenWithdrawsTheHeldQuit`; a self-test step through `AppDelegate.mayEndNow`.
+- Medium: the panel as a sheet queued unseen behind «Настройки» or a question. Now point 6
+  (`RowResetPresenter.place(…, otherSheet:)`, `wanted` reads `attachedSheet`); a self-test step checks
+  the placement. Not seen on the screen (sheets are never shown in tests).
+- Low: later events swallowed by an open panel: point 15; test `aLaterResetReplacesAFinishedPanel…`.
+- Low: wording: the unloaded service is no longer said to be «остановлена»; the result says
+  «(изменение N)», not «(запись Steam N)». Test `theReviewedWordsOfTheResultAndTheUninstallSheet`.
+- LibraryKit's review: `SteamContentLog.appsRunningOrUpdating(steamRoot:)` now reads the whole log up
+  to 16 MiB; the call is unchanged, the README says so.
+
 ## What is proven, and how
 
 - `tools/swift-test.sh Packages/DriftglassApp`: 468 tests in 120 suites (446 before the review,
@@ -623,6 +922,25 @@ with nothing seen, repeated ids count once. The review found the window's words 
   per reason with the count and the names in its detail (up to 250, LibraryKit keeps at most 200 per
   code). Notes about a bare library key, `<key>:<preset>` and `<key>.<property>` show the wallpaper's
   title (titles by reference, library key, Workshop id and the result's copied keys).
+
+## Review of 1.1.1, fixed
+
+- High: «Отмена» or the panel's close button during «Steam закрывается…» came after `steam://exit`
+  and left Steam closed and not started again, with a result that said Steam had not quit. Now
+  points 6 and 7. Tests: `RowResetReviewTests.cancelAndTheCloseButtonDoNothingBeforeTheOffer…`,
+  `cancelAfterTheOfferWatchesOn…`, `theCancelledTextSays…`; self-test steps of the review.
+- High: Steam's «ЗАКРЫТЬ» of Wallpaper Engine (caused by `steam://exit`, sent through the launcher as
+  `--quit-window`) ended the window during the restart. Now point 14. Tests:
+  `aQuitDuringTheStatusBarRestartIsHeld…`, `aQuitDuringThePanelsRestartWaitsForThePanel`,
+  `aReopenWithdrawsTheHeldQuit`; a self-test step through `AppDelegate.mayEndNow`.
+- Medium: the panel as a sheet queued unseen behind «Настройки» or a question. Now point 6
+  (`RowResetPresenter.place(…, otherSheet:)`, `wanted` reads `attachedSheet`); a self-test step checks
+  the placement. Not seen on the screen (sheets are never shown in tests).
+- Low: later events swallowed by an open panel: point 15; test `aLaterResetReplacesAFinishedPanel…`.
+- Low: wording: the unloaded service is no longer said to be «остановлена»; the result says
+  «(изменение N)», not «(запись Steam N)». Test `theReviewedWordsOfTheResultAndTheUninstallSheet`.
+- LibraryKit's review: `SteamContentLog.appsRunningOrUpdating(steamRoot:)` now reads the whole log up
+  to 16 MiB; the call is unchanged, the README says so.
 
 ## What is proven, and how
 
@@ -737,6 +1055,25 @@ increment 7 follow below.
   the image holds exactly three entries and that the application's cdhash in it is the source's,
   and runs under the build lock because it signs. The volume's file system is what `hdiutil create
   -srcfolder` chooses on macOS 26.5.2: APFS.
+
+## Review of 1.1.1, fixed
+
+- High: «Отмена» or the panel's close button during «Steam закрывается…» came after `steam://exit`
+  and left Steam closed and not started again, with a result that said Steam had not quit. Now
+  points 6 and 7. Tests: `RowResetReviewTests.cancelAndTheCloseButtonDoNothingBeforeTheOffer…`,
+  `cancelAfterTheOfferWatchesOn…`, `theCancelledTextSays…`; self-test steps of the review.
+- High: Steam's «ЗАКРЫТЬ» of Wallpaper Engine (caused by `steam://exit`, sent through the launcher as
+  `--quit-window`) ended the window during the restart. Now point 14. Tests:
+  `aQuitDuringTheStatusBarRestartIsHeld…`, `aQuitDuringThePanelsRestartWaitsForThePanel`,
+  `aReopenWithdrawsTheHeldQuit`; a self-test step through `AppDelegate.mayEndNow`.
+- Medium: the panel as a sheet queued unseen behind «Настройки» or a question. Now point 6
+  (`RowResetPresenter.place(…, otherSheet:)`, `wanted` reads `attachedSheet`); a self-test step checks
+  the placement. Not seen on the screen (sheets are never shown in tests).
+- Low: later events swallowed by an open panel: point 15; test `aLaterResetReplacesAFinishedPanel…`.
+- Low: wording: the unloaded service is no longer said to be «остановлена»; the result says
+  «(изменение N)», not «(запись Steam N)». Test `theReviewedWordsOfTheResultAndTheUninstallSheet`.
+- LibraryKit's review: `SteamContentLog.appsRunningOrUpdating(steamRoot:)` now reads the whole log up
+  to 16 MiB; the call is unchanged, the README says so.
 
 ## What is proven, and how
 
@@ -861,6 +1198,25 @@ contract in a way of its own, and what is not proven yet. The notes of increment
 - **Stale evidence**: the real-library look was run again after the last change; its pictures are
   in `content/reports/app7-fix/real-library/` (git-ignored).
 
+## Review of 1.1.1, fixed
+
+- High: «Отмена» or the panel's close button during «Steam закрывается…» came after `steam://exit`
+  and left Steam closed and not started again, with a result that said Steam had not quit. Now
+  points 6 and 7. Tests: `RowResetReviewTests.cancelAndTheCloseButtonDoNothingBeforeTheOffer…`,
+  `cancelAfterTheOfferWatchesOn…`, `theCancelledTextSays…`; self-test steps of the review.
+- High: Steam's «ЗАКРЫТЬ» of Wallpaper Engine (caused by `steam://exit`, sent through the launcher as
+  `--quit-window`) ended the window during the restart. Now point 14. Tests:
+  `aQuitDuringTheStatusBarRestartIsHeld…`, `aQuitDuringThePanelsRestartWaitsForThePanel`,
+  `aReopenWithdrawsTheHeldQuit`; a self-test step through `AppDelegate.mayEndNow`.
+- Medium: the panel as a sheet queued unseen behind «Настройки» or a question. Now point 6
+  (`RowResetPresenter.place(…, otherSheet:)`, `wanted` reads `attachedSheet`); a self-test step checks
+  the placement. Not seen on the screen (sheets are never shown in tests).
+- Low: later events swallowed by an open panel: point 15; test `aLaterResetReplacesAFinishedPanel…`.
+- Low: wording: the unloaded service is no longer said to be «остановлена»; the result says
+  «(изменение N)», not «(запись Steam N)». Test `theReviewedWordsOfTheResultAndTheUninstallSheet`.
+- LibraryKit's review: `SteamContentLog.appsRunningOrUpdating(steamRoot:)` now reads the whole log up
+  to 16 MiB; the call is unchanged, the README says so.
+
 ## What is proven, and how
 
 - Unit tests: `IncrementSevenTests.swift` (26 tests in 5 suites): reading the new fields, what is
@@ -959,6 +1315,25 @@ Decisions taken where the contract left a choice, and what differs from its text
   The wallpaper previews inside the rectangles were not added.
 - **Stale evidence**: the real-library look was run again after the last change; its pictures are
   in `content/reports/app7-fix/real-library/` (git-ignored).
+
+## Review of 1.1.1, fixed
+
+- High: «Отмена» or the panel's close button during «Steam закрывается…» came after `steam://exit`
+  and left Steam closed and not started again, with a result that said Steam had not quit. Now
+  points 6 and 7. Tests: `RowResetReviewTests.cancelAndTheCloseButtonDoNothingBeforeTheOffer…`,
+  `cancelAfterTheOfferWatchesOn…`, `theCancelledTextSays…`; self-test steps of the review.
+- High: Steam's «ЗАКРЫТЬ» of Wallpaper Engine (caused by `steam://exit`, sent through the launcher as
+  `--quit-window`) ended the window during the restart. Now point 14. Tests:
+  `aQuitDuringTheStatusBarRestartIsHeld…`, `aQuitDuringThePanelsRestartWaitsForThePanel`,
+  `aReopenWithdrawsTheHeldQuit`; a self-test step through `AppDelegate.mayEndNow`.
+- Medium: the panel as a sheet queued unseen behind «Настройки» or a question. Now point 6
+  (`RowResetPresenter.place(…, otherSheet:)`, `wanted` reads `attachedSheet`); a self-test step checks
+  the placement. Not seen on the screen (sheets are never shown in tests).
+- Low: later events swallowed by an open panel: point 15; test `aLaterResetReplacesAFinishedPanel…`.
+- Low: wording: the unloaded service is no longer said to be «остановлена»; the result says
+  «(изменение N)», not «(запись Steam N)». Test `theReviewedWordsOfTheResultAndTheUninstallSheet`.
+- LibraryKit's review: `SteamContentLog.appsRunningOrUpdating(steamRoot:)` now reads the whole log up
+  to 16 MiB; the call is unchanged, the README says so.
 
 ## What is proven, and how
 

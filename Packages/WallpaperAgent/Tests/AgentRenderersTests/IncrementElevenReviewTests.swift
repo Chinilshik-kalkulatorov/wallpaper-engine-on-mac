@@ -67,7 +67,7 @@ extension IncrementElevenEndToEndTests {
         #expect(said.status == 0 && said.output == "driftglass-agent \(AgentBuild.text)\n", "\(said.output) \(said.error)")
         let client = await agent.control(["--version"], timeout: 20)
         #expect(client.status == 0 && client.output == "driftglassctl \(AgentBuild.text)\n", "\(client.output) \(client.error)")
-        #expect(AgentBuild.text.hasPrefix("1.0.0"))
+        #expect(AgentBuild.text.hasPrefix("1.1.1"))
     }
 
     // MARK: A playlist in the layout clone

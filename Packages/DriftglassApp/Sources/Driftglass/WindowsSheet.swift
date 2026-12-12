@@ -30,7 +30,7 @@ final class WindowsTransferPanel: BackgroundView {
     var onClose: (() -> Void)?
 
     private let stack = NSStackView()
-    let scrollView = NSScrollView()
+    let scrollView = ThinScrollView()
     private let document = FlippedView()
     private let buttons = NSStackView()
     private var shown: WindowsTransferView?

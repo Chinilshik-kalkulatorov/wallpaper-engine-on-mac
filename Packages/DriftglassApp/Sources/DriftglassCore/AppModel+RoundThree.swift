@@ -355,8 +355,9 @@ extension AppModel {
         await refreshAgentState()
         var values: [String: PropertyValue] = [:]
         if let state = snapshot {
-            for setting in offeredSettings(EngineSetting.allCases) where state.rules?.value(of: setting) != setting.standard {
-                values[setting.rawValue] = setting.standard
+            let pausePicture = offersPausePicture
+            for setting in offeredSettings(EngineSetting.allCases) where state.rules?.value(of: setting) != setting.standard(pausePicture: pausePicture) {
+                values[setting.rawValue] = setting.standard(pausePicture: pausePicture)
             }
             if state.can("audio"), state.rules?.audio != "on" { values[AgentRules.Name.audio.rawValue] = .string("on") }
         }

@@ -481,6 +481,8 @@ extension FakeAgent {
         let fixture = try await fourFixture()
         defer { fixture.sandbox.remove() }
         let model = fixture.model
+        // Written before playlists were places (1.1.1 touch-up): the grid shows «Все обои».
+        await model.showEverything()
         #expect(model.playlists.isEmpty)
         await model.execute(.createPlaylist("Вечер", adding: ["300", "100"]))
         #expect(model.message?.text == "Плейлист «Вечер» создан, обоев в нём: 2." && model.playlists.map(\.name) == ["Вечер"])
@@ -642,6 +644,8 @@ extension FakeAgent {
         let fixture = try await fourFixture()
         defer { fixture.sandbox.remove() }
         let model = fixture.model
+        // Written before playlists were places (1.1.1 touch-up): the grid shows «Все обои».
+        await model.showEverything()
         await model.execute(.createPlaylist("Вечер", adding: ["100", "300"]))
         await model.execute(.createPlaylist("Другой", adding: ["300"]))
         await model.execute(.assignPlaylist("Вечер", display: 1))
@@ -711,6 +715,8 @@ extension FakeAgent {
         let fixture = try await fourFixture()
         defer { fixture.sandbox.remove() }
         let model = fixture.model
+        // Written before playlists were places (1.1.1 touch-up): the grid shows «Все обои».
+        await model.showEverything()
         try fixture.world.want("555", title: "Не здесь")
         await model.execute(.reloadLibraryQuietly)
         await model.execute(.createPlaylist("Вечер", adding: ["100", "555"]))

@@ -12,7 +12,9 @@ struct RoundTwoRuleTests {
 
     @Test func everyNewRuleHasItsDefaultAndIsInTheState() throws {
         let rules = AgentRules()
-        #expect(rules.whenFocused == .run && rules.whenCovered == .pause && rules.whenFullscreen == .pause)
+        // 1.1.0 (contract rule 3): another application focused or covering: run; full screen:
+        // the picture pauses, the sound plays on.
+        #expect(rules.whenFocused == .run && rules.whenCovered == .run && rules.whenFullscreen == .pausePicture)
         #expect(rules.whenOtherAudio == .run && rules.whenDisplayAsleep == .pause)
         #expect(rules.onBattery == .keep && rules.lowPowerMode == .keep)
         #expect(rules.audioOutput && rules.audioGain == 50 && rules.audioThreshold == 0 && rules.safeMode)
@@ -22,8 +24,9 @@ struct RoundTwoRuleTests {
         var expected = Set(AgentRules.names)
         if !AgentRules.otherAudioSupported { expected.remove("whenOtherAudio") }
         #expect(Set(object.keys) == expected, "every name is present: \(object.keys.sorted())")
-        #expect(object["pauseWhenCovered"] as? Bool == true, "the old name stays for one more version")
-        #expect(object["whenCovered"] as? String == "pause" && object["msaa"] as? String == "none")
+        #expect(object["pauseWhenCovered"] as? Bool == false, "the old name stays for one more version")
+        #expect(object["whenCovered"] as? String == "run" && object["whenFullscreen"] as? String == "pause-picture"
+                && object["msaa"] as? String == "none")
         #expect(AgentRules.otherAudioSupported == OtherAudioProbe.passed)
         #expect((object["whenOtherAudio"] != nil) == AgentRules.otherAudioSupported)
     }
@@ -37,7 +40,8 @@ struct RoundTwoRuleTests {
         }
         for action in ["run", "mute", "pause"] { #expect(code(["whenFocused": action]) == "ok") }
         #expect(code(["whenFocused": "stop"]) == "invalid-property", "«Другое приложение выбрано» has no stop")
-        for action in ["run", "mute", "pause", "stop"] {
+        #expect(code(["whenFocused": "pause-picture"]) == "invalid-property", "pause-picture is for the cover and the full screen")
+        for action in ["run", "mute", "pause-picture", "pause", "stop"] {
             #expect(code(["whenCovered": action]) == "ok" && code(["whenFullscreen": action]) == "ok")
         }
         #expect(code(["whenDisplayAsleep": "pause"]) == "ok" && code(["whenDisplayAsleep": "stop"]) == "ok")
@@ -74,7 +78,7 @@ struct RoundTwoRuleTests {
                                                             "audioThreshold", "safeMode", "msaa", "shadows", "textureResolution"])
         // null puts a rule back.
         let back = try Self.changes(["whenCovered": NSNull(), "msaa": NSNull(), "safeMode": NSNull()]).get().applied(to: applied)
-        #expect(back.whenCovered == .pause && back.msaa == .none && back.safeMode)
+        #expect(back.whenCovered == .run && back.msaa == .none && back.safeMode)
     }
 
     @Test func pauseWhenCoveredIsReadAsWhenCoveredForOneMoreVersion() throws {
@@ -88,7 +92,7 @@ struct RoundTwoRuleTests {
         #expect(AgentRules(whenCovered: .mute).pauseWhenCovered == false, "muted, and it plays on")
         // A file of an agent before round 2.
         let old = try JSONDecoder().decode(AgentRules.self, from: Data(#"{"onBattery":"pause","fps":24,"pauseWhenCovered":false,"clicks":true}"#.utf8))
-        #expect(old.whenCovered == .run && old.onBattery == .pause && old.fps == 24 && old.whenFullscreen == .pause && old.msaa == .none)
+        #expect(old.whenCovered == .run && old.onBattery == .pause && old.fps == 24 && old.whenFullscreen == .pausePicture && old.msaa == .none)
         // A value a rule does not take in a damaged file keeps the default.
         let damaged = try JSONDecoder().decode(AgentRules.self, from: Data(#"{"whenFocused":"stop","whenDisplayAsleep":"run","audioGain":999}"#.utf8))
         #expect(damaged.whenFocused == .run && damaged.whenDisplayAsleep == .pause && damaged.audioGain == 50)
@@ -105,9 +109,10 @@ struct RoundTwoRuleTests {
         func outcome(_ rules: AgentRules, _ display: DisplayConditions, power: PowerState = power, open: Bool = false) -> RuleOutcome {
             PlaybackRules.outcome(rules: rules, display: display, power: power, windowAppOpen: open)
         }
-        // The defaults: a covered window and a full-screen application hold; focus does nothing.
+        // The defaults (1.1.0): a covered window plays on, focus does nothing, and a full-screen
+        // application holds a wallpaper that plays no sound (`pause-picture`; `audible` false).
         var result = outcome(AgentRules(), DisplayConditions(focused: true, covered: true, fullscreen: true, otherAudio: true))
-        #expect(result.holds == [.occluded, .fullscreen] && !result.mutes && !result.stops)
+        #expect(result.holds == [.fullscreen] && !result.mutes && !result.stops && result.pictureHeldBy.isEmpty)
         #expect(outcome(AgentRules(), DisplayConditions()) == RuleOutcome())
         // Each rule with each action.
         result = outcome(AgentRules(whenFocused: .pause), DisplayConditions(focused: true))

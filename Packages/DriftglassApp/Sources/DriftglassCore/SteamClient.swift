@@ -280,6 +280,30 @@ public struct WindowState: Codable, Sendable, Equatable {
     /// Round 3: «Установлено ▾ → Настроить заставку»: «Настраивается отдельно» (true) or
     /// «Совпадает с обоями».
     public var screensaverSeparate: Bool
+    /// 1.1.0: the skin of the window: `plain` («Обычная»), `winter` («Зимняя»), `seasonal`
+    /// («Авто по сезону», the default: winter from 1 December to the end of February).
+    public var skin: String
+    /// 1.1.0: «Падающий снег» of the winter skin (on by default).
+    public var snowfall: Bool
+    /// 1.1.0: which side panels show, by `PanelKey` (`installed.left`, `installed.right`,
+    /// `workshop.left`, `workshop.right`). A missing key means the panel's default; an unknown
+    /// key is ignored.
+    public var panels: [String: Bool]
+    /// 1.1.1 touch-up: besides the side panels, the open groups of the filter column of
+    /// «Установлено» (`installed.filter.<group>`), at most 32 of them.
+    public static let filterSectionPrefix = "installed.filter."
+    static func keepsPanelKey(_ key: String) -> Bool {
+        PanelKey(rawValue: key) != nil || (key.hasPrefix(filterSectionPrefix) && key.count <= filterSectionPrefix.count + 32
+            && key.dropFirst(filterSectionPrefix.count).allSatisfy { $0.isLetter || $0.isNumber || $0 == "_" })
+    }
+    /// 1.1.0: the files subscribed in one click (through the helper) whose arrival the library
+    /// still waits for. Such a file is no longer «ждёт подписки в Steam» (the subscription is made),
+    /// and «Отменить загрузку» undoes the subscription in Steam too. Each id leaves the list when
+    /// the library stops waiting for it.
+    public var oneClickSubscribed: [String]
+
+    /// At most this many ids are kept in `oneClickSubscribed`.
+    public static let oneClickLimit = 500
 
     public static let themes = ["system", "light", "dark"]
 
@@ -289,16 +313,31 @@ public struct WindowState: Codable, Sendable, Equatable {
         case fadeTransition = "window.transition.fade"
         case theme = "window.theme"
         case screensaverSeparate = "screensaver.separate"
+        case skin = "window.skin"
+        case snowfall = "window.winter.snowfall"
+        case panels = "window.panels"
+        case oneClickSubscribed = "workshop.oneclick.subscribed"
     }
 
     public init(lastSelectedMonitor: String? = nil, openSteamPageOnSubscribe: Bool = true, monitorFromFile: String? = nil, fadeTransition: Bool = true,
-                theme: String = "system", screensaverSeparate: Bool = false) {
+                theme: String = "system", screensaverSeparate: Bool = false, skin: String = WindowSkin.defaultChoice, snowfall: Bool = true,
+                panels: [String: Bool] = [:], oneClickSubscribed: [String] = []) {
         self.lastSelectedMonitor = lastSelectedMonitor
         self.openSteamPageOnSubscribe = openSteamPageOnSubscribe
         self.monitorFromFile = monitorFromFile
         self.fadeTransition = fadeTransition
         self.theme = WindowState.themes.contains(theme) ? theme : "system"
         self.screensaverSeparate = screensaverSeparate
+        self.skin = WindowSkin.choices.contains(skin) ? skin : WindowSkin.defaultChoice
+        self.snowfall = snowfall
+        self.panels = panels.filter { WindowState.keepsPanelKey($0.key) }
+        self.oneClickSubscribed = WindowState.cleanIDs(oneClickSubscribed)
+    }
+
+    /// Workshop ids only, each once, in order, at most `oneClickLimit`.
+    static func cleanIDs(_ ids: [String]) -> [String] {
+        var seen = Set<String>()
+        return Array(ids.compactMap { WorkshopID.normalize($0) }.filter { seen.insert($0).inserted }.suffix(oneClickLimit))
     }
 
     public init(from decoder: any Decoder) throws {
@@ -311,6 +350,12 @@ public struct WindowState: Codable, Sendable, Equatable {
         let theme = (try? container.decodeIfPresent(String.self, forKey: .theme)) ?? "system"
         self.theme = WindowState.themes.contains(theme) ? theme : "system"
         screensaverSeparate = (try? container.decodeIfPresent(Bool.self, forKey: .screensaverSeparate)) ?? false
+        let skin = (try? container.decodeIfPresent(String.self, forKey: .skin)) ?? WindowSkin.defaultChoice
+        self.skin = WindowSkin.choices.contains(skin) ? skin : WindowSkin.defaultChoice
+        snowfall = (try? container.decodeIfPresent(Bool.self, forKey: .snowfall)) ?? true
+        let panels = (try? container.decodeIfPresent([String: Bool].self, forKey: .panels)) ?? [:]
+        self.panels = panels.filter { WindowState.keepsPanelKey($0.key) }
+        oneClickSubscribed = WindowState.cleanIDs((try? container.decodeIfPresent([String].self, forKey: .oneClickSubscribed)) ?? [])
     }
 
     public func encode(to encoder: any Encoder) throws {
@@ -319,6 +364,10 @@ public struct WindowState: Codable, Sendable, Equatable {
         try container.encode(fadeTransition, forKey: .fadeTransition)
         try container.encode(theme, forKey: .theme)
         try container.encode(screensaverSeparate, forKey: .screensaverSeparate)
+        try container.encode(skin, forKey: .skin)
+        try container.encode(snowfall, forKey: .snowfall)
+        try container.encode(panels, forKey: .panels)
+        if !oneClickSubscribed.isEmpty { try container.encode(oneClickSubscribed, forKey: .oneClickSubscribed) }
         // Only a value the library has not taken over yet stays in the file.
         try container.encodeIfPresent(monitorFromFile, forKey: .lastSelectedMonitor)
     }
@@ -361,16 +410,30 @@ public struct LaunchRequest: Sendable, Equatable {
     /// `--show` named a place this version does not know: the window opens as it would without it.
     public var unknownPlace: String?
     public var quitWindow = false
+    /// 1.1.1: `--steam-row-reset`, the keeper's word that Steam took the button «ЗАПУСТИТЬ» away
+    /// while the client runs. A running instance is handed it like `--show`; a process started for
+    /// it alone shows only the panel.
+    public var steamRowReset = false
+    /// 1.1.1 touch-up: `--steam-close`, Steam's «ЗАКРЫТЬ» from the row's launcher: the window
+    /// closes and the wallpapers stop (unless the program itself is restarting Steam).
+    public var steamClose = false
 
-    public init(show: ShowPlace? = nil, unknownPlace: String? = nil, quitWindow: Bool = false) {
+    public init(show: ShowPlace? = nil, unknownPlace: String? = nil, quitWindow: Bool = false, steamRowReset: Bool = false, steamClose: Bool = false) {
+        self.steamClose = steamClose
         self.show = show
         self.unknownPlace = unknownPlace
         self.quitWindow = quitWindow
+        self.steamRowReset = steamRowReset
     }
+
+    /// The argument the keeper starts the application with (LibraryKit's `SteamRowWindowOpener`).
+    public static let steamRowResetArgument = SteamRowWindowOpener.resetArgument
 
     public static func parse(_ arguments: [String]) -> LaunchRequest {
         var request = LaunchRequest()
         if arguments.contains("--quit-window") { request.quitWindow = true }
+        if arguments.contains(steamRowResetArgument) { request.steamRowReset = true }
+        if arguments.contains(steamCloseArgument) { request.steamClose = true }
         if let index = arguments.firstIndex(of: "--show"), index + 1 < arguments.count {
             let name = arguments[index + 1].lowercased()
             if let place = ShowPlace(rawValue: name) {
@@ -387,17 +450,28 @@ public struct LaunchRequest: Sendable, Equatable {
         var fields: [String: String] = [:]
         if let show { fields[LaunchRequest.showKey] = show.rawValue }
         if quitWindow { fields[LaunchRequest.quitKey] = "1" }
+        if steamRowReset { fields[LaunchRequest.steamRowResetKey] = "1" }
+        if steamClose { fields[LaunchRequest.steamCloseKey] = "1" }
         return fields
     }
 
+    /// The argument Steam's «ЗАКРЫТЬ» starts the application with (LibraryKit's `SteamRowAttach`).
+    public static let steamCloseArgument = SteamRowAttach.closeArgument
+    public static let steamCloseKey = "steam-close"
+    /// Neither a window to show nor a panel: a start that only carries a word to the running one.
+    public var bringsNothingForward: Bool { quitWindow || steamClose }
+
     public static let showKey = "show"
     public static let quitKey = "quit-window"
+    public static let steamRowResetKey = "steam-row-reset"
 
     /// Reads what `handOver` wrote (the values arrive as property-list objects).
     public static func received(_ userInfo: [AnyHashable: Any]?) -> LaunchRequest {
         var request = LaunchRequest()
         if let name = userInfo?[showKey] as? String { request.show = ShowPlace(rawValue: name) }
         if let quit = userInfo?[quitKey] as? String, quit == "1" { request.quitWindow = true }
+        if let close = userInfo?[steamCloseKey] as? String, close == "1" { request.steamClose = true }
+        if let reset = userInfo?[steamRowResetKey] as? String, reset == "1" { request.steamRowReset = true }
         return request
     }
 }

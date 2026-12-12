@@ -83,7 +83,8 @@ public enum WorkshopSamplePages {
         served["required_apps_preset"] = 0
         served["admin_view"] = false
         if !query.requiredTags.isEmpty { served["required_tags"] = query.requiredTags }
-        if !query.excludedTags.isEmpty { served["excluded_tags"] = query.excludedTags }
+        // Steam echoes what the address sent.
+        if !query.sentExcludedTags.isEmpty { served["excluded_tags"] = query.sentExcludedTags }
         if query.createdFrom != nil || query.createdUntil != nil {
             served["date_range_created"] = ["timestamp_start": query.createdFrom ?? 0, "timestamp_end": query.createdUntil ?? 0]
         }

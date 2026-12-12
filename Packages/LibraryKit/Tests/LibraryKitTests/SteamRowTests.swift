@@ -109,6 +109,13 @@ struct FakeRowSteam {
 
     var appInfoURL: URL { root.appendingPathComponent("appcache/appinfo.vdf") }
     var launcherURL: URL { root.appendingPathComponent("steamapps/common/wallpaper_engine/launch-driftglass.sh") }
+    /// The content log the launcher of this root follows (1.1.0), as the gate spells it.
+    var contentLog: String { PathTools.canonical(root) + "/logs/content_log.txt" }
+
+    func launcherText(bundle: String = "/Applications/Invented.app") -> String {
+        // 1.1.1 touch-up: the gate names its support folder (the keeper's attach request lies there).
+        SteamRowGate.launcherText(bundle: bundle, contentLog: contentLog, support: support.path)
+    }
     var backups: [String] { ((try? FileManager.default.contentsOfDirectory(atPath: support.appendingPathComponent("steam-backup").path)) ?? []).filter { $0.hasSuffix(".vdf") }.sorted() }
 
     func writeManifest(stateFlags: Int, installDir: String = "wallpaper_engine") {
@@ -314,7 +321,7 @@ struct FakeRowSteam {
         #expect(patched == Data(expected.bytes))
         // The launcher: executable, with the bundle's path, and nothing else new in the Steam folder.
         let launcher = try #require(readText(steam.launcherURL))
-        #expect(launcher == SteamRowGate.launcherText(bundle: "/Applications/Invented.app"))
+        #expect(launcher == steam.launcherText())
         #expect(try (FileManager.default.attributesOfItem(atPath: steam.launcherURL.path)[.posixPermissions] as? NSNumber)?.intValue == 0o755)
         #expect(Set(steam.everything().keys) == ["appcache/appinfo.vdf", "config/config.vdf", "steamapps/appmanifest_431960.acf", "steamapps/common/wallpaper_engine/launch-driftglass.sh"])
 
@@ -354,7 +361,7 @@ struct FakeRowSteam {
             defer { scratch.remove() }
             let steam = FakeRowSteam(scratch, installed: item.installed, appInfo: item.bytes)
             // The launcher is there already, so that "nothing written" covers every file.
-            write(SteamRowGate.launcherText(bundle: "/Applications/Invented.app"), to: steam.launcherURL)
+            write(steam.launcherText(), to: steam.launcherURL)
             let before = steam.everything()
             let report = steam.gate(running: item.running).patch()
             #expect(report.result == item.result && report.exitCode == item.exit && report.backup == nil && report.detail != nil, "\(item.name): \(report)")
@@ -380,7 +387,7 @@ struct FakeRowSteam {
         write("#!/bin/sh\nexec /usr/bin/open -W -a /Applications/Invented.app\n", to: steam.launcherURL)
         let next = steam.gate().patch()
         #expect(next.result == .patched && next.launcher == .written)
-        #expect(readText(steam.launcherURL) == SteamRowGate.launcherText(bundle: "/Applications/Invented.app"))
+        #expect(readText(steam.launcherURL) == steam.launcherText())
     }
 
     @Test func theRealSteamFolderIsWrittenOnlyThroughTheInterlock() throws {
@@ -583,28 +590,52 @@ struct FakeRowSteam {
 }
 
 @Suite struct SteamRowLauncherTests {
-    /// Runs the launcher text with stand-ins for `open` and for the window app: no application is
-    /// started and nothing appears on the screen.
+    /// Runs the launcher text with stand-ins for `open`, for the window app and for Steam's
+    /// content log (written here by hand, CR LF as Steam writes, invented lines): no application
+    /// is started, Steam is not involved and nothing appears on the screen.
     struct Stage {
         let scratch = Scratch("launch")
         let bundle: URL
         let opener: URL
         let script: URL
+        let log: URL
+        /// 1.1.1 touch-up: the support folder of the attach (the keeper's request lies there).
+        let support: URL
 
-        init() {
+        init(attach: Bool = false) {
             bundle = scratch.url.appendingPathComponent("Stand In.app")
             opener = scratch.url.appendingPathComponent("fake-open")
             script = scratch.url.appendingPathComponent("launcher.sh")
+            log = scratch.url.appendingPathComponent("Steam/logs/content_log.txt")
+            support = scratch.url.appendingPathComponent("support")
             let folder = scratch.url.path
-            // The stand-in for `open -W`: notes its arguments and stays until it is told to end, or
+            // The stand-in for `open -W`: notes its arguments and stays until the window closes, or
             // until its folder is gone or a minute has passed (a test run that dies leaves nothing behind).
             write("#!/bin/sh\necho $$ > '\(folder)/open-pid'\nprintf '%s\\n' \"$@\" > '\(folder)/open-arguments'\nn=0\nwhile [ ! -f '\(folder)/window-closed' ] && [ -d '\(folder)' ] && [ \"$n\" -lt 1200 ]; do sleep 0.05; n=$((n + 1)); done\nexit 0\n", to: opener)
-            // The stand-in for the window app: notes that it was asked to close its window.
+            // The stand-in for the window app: notes that it was asked to close its window, and
+            // stops the stand-in agent as «ЗАКРЫТЬ» does (1.1.1 touch-up).
             let app = bundle.appendingPathComponent("Contents/MacOS/Driftglass")
-            write("#!/bin/sh\nprintf '%s\\n' \"$@\" > '\(folder)/app-arguments'\n[ -f '\(folder)/ignore-quit' ] || touch '\(folder)/window-closed'\nexit 0\n", to: app)
-            write(SteamRowGate.launcherText(bundle: bundle.path, openTool: opener.path), to: script)
+            write("#!/bin/sh\nprintf '%s\\n' \"$@\" >> '\(folder)/app-arguments'\n[ -f '\(folder)/ignore-quit' ] || { touch '\(folder)/window-closed'; rm -f '\(folder)/agent-runs'; }\nexit 0\n", to: app)
+            // The stand-in for `pgrep -qx driftglass-agent`: a file stands for the running agent.
+            write(SteamRowGate.launcherText(bundle: bundle.path, contentLog: log.path, support: attach ? support.path : nil, openTool: opener.path,
+                                            agentCheck: "[ -f '\(folder)/agent-runs' ]"), to: script)
             for url in [opener, app, script] { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path) }
+            try? FileManager.default.createDirectory(at: log.deletingLastPathComponent(), withIntermediateDirectories: true)
         }
+
+        /// Appends one line as Steam does (CR LF).
+        func logLine(_ text: String) {
+            let data = Data((text + "\r\n").utf8)
+            if let handle = FileHandle(forWritingAtPath: log.path) {
+                handle.seekToEndOfFile()
+                handle.write(data)
+                try? handle.close()
+            } else {
+                write(data, to: log)
+            }
+        }
+
+        static let terminating = "[2026-01-01 00:00:04] AppID 431960 state changed : Fully Installed,App Running,Terminating,"
 
         func start() throws -> Process {
             let process = Process()
@@ -615,6 +646,32 @@ struct FakeRowSteam {
             process.standardError = FileHandle.nullDevice
             try process.run()
             return process
+        }
+
+        /// Starts the launcher the way steam_osx may: every blockable signal blocked except
+        /// SIGCHLD (posix_spawn with a signal mask). Returns its process id.
+        func startBlocked() throws -> pid_t {
+            var attributes: posix_spawnattr_t?
+            posix_spawnattr_init(&attributes)
+            defer { posix_spawnattr_destroy(&attributes) }
+            var mask = sigset_t()
+            sigfillset(&mask)
+            sigdelset(&mask, SIGCHLD)
+            posix_spawnattr_setsigmask(&attributes, &mask)
+            posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETSIGMASK))
+            var actions: posix_spawn_file_actions_t?
+            posix_spawn_file_actions_init(&actions)
+            defer { posix_spawn_file_actions_destroy(&actions) }
+            for descriptor in [Int32(0), 1, 2] {
+                posix_spawn_file_actions_addopen(&actions, descriptor, "/dev/null", descriptor == 0 ? O_RDONLY : O_WRONLY, 0)
+            }
+            var pid: pid_t = 0
+            let arguments = ["/bin/sh", script.path]
+            var argv: [UnsafeMutablePointer<CChar>?] = arguments.map { strdup($0) } + [nil]
+            defer { for pointer in argv { free(pointer) } }
+            let status = posix_spawn(&pid, "/bin/sh", &actions, &attributes, &argv, environ)
+            guard status == 0 else { throw PathTools.posixError("cannot spawn", "/bin/sh") }
+            return pid
         }
 
         func waitFor(_ name: String, seconds: Double = 10) -> Bool {
@@ -631,19 +688,225 @@ struct FakeRowSteam {
             while process.isRunning, Date() < deadline { usleep(20_000) }
             return !process.isRunning
         }
+
+        /// Waits for a spawned process; its exit status, or nil when it is still running.
+        func waitForExit(_ pid: pid_t, seconds: Double) -> Int32? {
+            let deadline = Date().addingTimeInterval(seconds)
+            var status: Int32 = 0
+            while Date() < deadline {
+                let result = waitpid(pid, &status, WNOHANG)
+                if result == pid { return (status & 0x7F) == 0 ? (status >> 8) & 0xFF : 128 + (status & 0x7F) }
+                usleep(20_000)
+            }
+            return nil
+        }
+
+        /// Processes whose command line names this stage's folder (the launcher's children included).
+        func leftovers() -> [String] {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/bin/ps")
+            process.arguments = ["-axo", "pid=,command="]
+            let pipe = Pipe()
+            process.standardOutput = pipe
+            process.standardError = FileHandle.nullDevice
+            guard (try? process.run()) != nil else { return ["ps did not run"] }
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            return String(decoding: data, as: UTF8.self).split(separator: "\n").map(String.init).filter { $0.contains(scratch.url.path) }
+        }
+
+        func nothingLeft(seconds: Double = 3) -> Bool {
+            let deadline = Date().addingTimeInterval(seconds)
+            while Date() < deadline {
+                if leftovers().isEmpty { return true }
+                usleep(100_000)
+            }
+            return leftovers().isEmpty
+        }
+
+        /// The window is opened and the launcher has begun to follow the log.
+        func started() -> Bool {
+            guard waitFor("open-arguments") else { return false }
+            // `tail -F` reads from the end: give it a moment to open the log first.
+            usleep(1_000_000)
+            return true
+        }
     }
 
     @Test func itStartsTheBundleAndEndsWhenTheWindowAppEnds() throws {
         let stage = Stage()
         defer { stage.scratch.remove() }
         let process = try stage.start()
-        #expect(stage.waitFor("open-arguments"))
+        #expect(stage.started())
         #expect(readText(stage.scratch.url.appendingPathComponent("open-arguments")) == "-W\n-a\n\(stage.bundle.path)\n--args\n--show\ninstalled\n")
         #expect(process.isRunning)
-        // The window app ends by itself: the launcher ends with it and never asked for a close.
+        // ⌘Q: the window app ends by itself; the launcher ends with it and never asked for a close.
+        let quit = Date()
         write("", to: stage.scratch.url.appendingPathComponent("window-closed"))
         #expect(stage.waitForExit(process, seconds: 10) && process.terminationStatus == 0)
+        #expect(Date().timeIntervalSince(quit) < 3)
         #expect(!exists(stage.scratch.url.appendingPathComponent("app-arguments")))
+        #expect(stage.nothingLeft())
+    }
+
+    @Test func steamsTerminatingLineClosesTheWindowAndNothingElseDoes() throws {
+        let stage = Stage()
+        defer { stage.scratch.remove() }
+        // History before the start is not read.
+        stage.logLine(Stage.terminating)
+        let process = try stage.start()
+        #expect(stage.started())
+        // Another application ending, ours running, a Workshop update: the window stays.
+        stage.logLine("[2026-01-01 00:00:01] AppID 4000 state changed : Fully Installed,App Running,Terminating,")
+        stage.logLine("[2026-01-01 00:00:02] AppID 431960 state changed : Fully Installed,App Running,")
+        stage.logLine("[2026-01-01 00:00:03] AppID 431960 Workshop update changed : Running Update,")
+        usleep(1_200_000)
+        #expect(process.isRunning && !exists(stage.scratch.url.appendingPathComponent("app-arguments")))
+        // «ЗАКРЫТЬ»: the window is asked to close and the launcher ends at once, with 0.
+        let closed = Date()
+        stage.logLine(Stage.terminating)
+        #expect(stage.waitForExit(process, seconds: 5) && process.terminationReason == .exit && process.terminationStatus == 0)
+        #expect(Date().timeIntervalSince(closed) < 3, "took \(Date().timeIntervalSince(closed)) s")
+        #expect(readText(stage.scratch.url.appendingPathComponent("app-arguments")) == "--steam-close\n")
+        #expect(stage.nothingLeft())
+    }
+
+    // MARK: 1.1.1 touch-up: Steam stands for the wallpapers
+
+    /// The keeper's request: no window opens; the launcher stands for the wallpapers in Steam while
+    /// the agent runs, and ends when it ends (the menu's «Выход»).
+    @Test func aStartTheKeeperAskedForOpensNoWindowAndEndsWithTheAgent() throws {
+        let stage = Stage(attach: true)
+        defer { stage.scratch.remove() }
+        write("", to: stage.scratch.url.appendingPathComponent("agent-runs"))
+        try SteamRowAttach.writeRequest(in: stage.support)
+        let process = try stage.start()
+        usleep(1_500_000)
+        #expect(process.isRunning && !exists(stage.scratch.url.appendingPathComponent("open-arguments")), "a window was opened for the keeper's start")
+        #expect(!exists(SteamRowAttach.requestFile(in: stage.support)), "the request is taken")
+        try FileManager.default.removeItem(at: stage.scratch.url.appendingPathComponent("agent-runs"))
+        #expect(stage.waitForExit(process, seconds: 6) && process.terminationStatus == 0)
+        #expect(!exists(stage.scratch.url.appendingPathComponent("app-arguments")), "nothing to close: the agent ended by itself")
+        #expect(stage.nothingLeft())
+    }
+
+    /// «ЗАКРЫТЬ» of such a start stops the wallpapers (`--steam-close`), and the launcher ends once
+    /// the agent has ended.
+    @Test func closeOfAStartTheKeeperAskedForStopsTheWallpapers() throws {
+        let stage = Stage(attach: true)
+        defer { stage.scratch.remove() }
+        write("", to: stage.scratch.url.appendingPathComponent("agent-runs"))
+        try SteamRowAttach.writeRequest(in: stage.support)
+        let process = try stage.start()
+        usleep(1_500_000)
+        stage.logLine(Stage.terminating)
+        #expect(stage.waitForExit(process, seconds: 8) && process.terminationStatus == 0)
+        #expect(readText(stage.scratch.url.appendingPathComponent("app-arguments")) == "--steam-close\n")
+        #expect(!exists(stage.scratch.url.appendingPathComponent("agent-runs")) && !exists(stage.scratch.url.appendingPathComponent("open-arguments")))
+        #expect(stage.nothingLeft())
+    }
+
+    /// A request older than 30 s is not the keeper's any more: his «ЗАПУСТИТЬ» opens the window.
+    @Test func aStaleRequestIsTakenAndTheWindowOpens() throws {
+        let stage = Stage(attach: true)
+        defer { stage.scratch.remove() }
+        try SteamRowAttach.writeRequest(in: stage.support)
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-120)], ofItemAtPath: SteamRowAttach.requestFile(in: stage.support).path)
+        let process = try stage.start()
+        #expect(stage.started(), "the window did not open")
+        #expect(!exists(SteamRowAttach.requestFile(in: stage.support)))
+        stage.logLine(Stage.terminating)
+        #expect(stage.waitForExit(process, seconds: 6) && process.terminationStatus == 0)
+        #expect(stage.nothingLeft())
+    }
+
+    @Test func theRestartMarkerIsFreshForFiveMinutes() throws {
+        let scratch = Scratch("restart-marker")
+        defer { scratch.remove() }
+        let support = scratch.url
+        #expect(!SteamRowAttach.restartUnderWay(in: support))
+        SteamRowAttach.beginRestart(in: support)
+        #expect(SteamRowAttach.restartUnderWay(in: support))
+        #expect(!SteamRowAttach.restartUnderWay(in: support, now: Date().addingTimeInterval(301)))
+        SteamRowAttach.endRestart(in: support)
+        #expect(!SteamRowAttach.restartUnderWay(in: support))
+        #expect(SteamRowAttach.runAddress == "steam://rungameid/431960" && SteamRowAttach.closeArgument == "--steam-close")
+    }
+
+    @Test func theLaunchRequestAndTheStopsMarkAreTakenOnce() throws {
+        let scratch = Scratch("launch-request")
+        defer { scratch.remove() }
+        let support = scratch.url
+        try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+        // Review fix: the launcher's word for a running window app (taken once, fresh for 15 s).
+        #expect(!SteamRowAttach.takeLaunchRequest(in: support))
+        FileManager.default.createFile(atPath: SteamRowAttach.launchRequestFile(in: support).path, contents: Data())
+        #expect(!SteamRowAttach.takeLaunchRequest(in: support, now: Date().addingTimeInterval(16)))
+        #expect(!FileManager.default.fileExists(atPath: SteamRowAttach.launchRequestFile(in: support).path), "a stale request is removed too")
+        FileManager.default.createFile(atPath: SteamRowAttach.launchRequestFile(in: support).path, contents: Data())
+        #expect(SteamRowAttach.takeLaunchRequest(in: support))
+        #expect(!SteamRowAttach.takeLaunchRequest(in: support))
+        // The stop of «ЗАКРЫТЬ»: its time, until the keeper clears it.
+        #expect(SteamRowAttach.closeStoppedAt(in: support) == nil)
+        SteamRowAttach.markCloseStopped(in: support)
+        let stopped = try #require(SteamRowAttach.closeStoppedAt(in: support))
+        #expect(abs(stopped.timeIntervalSinceNow) < 5)
+        SteamRowAttach.clearCloseStopped(in: support)
+        #expect(SteamRowAttach.closeStoppedAt(in: support) == nil)
+        // The window start leaves the request; the attach waits on the real job, not on a name.
+        let text = SteamRowGate.launcherText(bundle: "/Applications/Driftglass.app", contentLog: "/tmp/content_log.txt", support: support.path)
+        #expect(text.contains("/usr/bin/touch '\(support.path)/steam-launch.request'"))
+        #expect(text.contains("/bin/launchctl list local.driftglass.agent 2>/dev/null | /usr/bin/grep -q '\"PID\" = '"))
+        #expect(!text.contains("pgrep"))
+        // No support folder named: no request.
+        #expect(!SteamRowGate.launcherText(bundle: "/Applications/Driftglass.app", contentLog: "/tmp/content_log.txt").contains("steam-launch.request"))
+    }
+
+    @Test func aJobDescriptionThatIsNotThereIsSaidAndNothingRuns() throws {
+        let scratch = Scratch("restore-agent")
+        defer { scratch.remove() }
+        let why = SteamRowAttach.restoreAgentJob(support: scratch.url, launchAgents: scratch.url.appendingPathComponent("LaunchAgents"))
+        #expect(why?.hasPrefix("no description of the agent's job at ") == true)
+    }
+
+    @Test func itClosesAlsoWhenSteamStartsItWithEverySignalBlocked() throws {
+        let stage = Stage()
+        defer { stage.scratch.remove() }
+        let pid = try stage.startBlocked()
+        #expect(stage.started())
+        // A TERM stays pending in this state (as on 2026-12-09); the log line still closes the window.
+        kill(pid, SIGTERM)
+        usleep(500_000)
+        #expect(!exists(stage.scratch.url.appendingPathComponent("app-arguments")))
+        stage.logLine(Stage.terminating)
+        let status = stage.waitForExit(pid, seconds: 5)
+        #expect(status != nil, "the launcher with blocked signals did not end")
+        if status == nil { kill(pid, SIGKILL); _ = stage.waitForExit(pid, seconds: 2) }
+        #expect(readText(stage.scratch.url.appendingPathComponent("app-arguments")) == "--steam-close\n")
+        #expect(stage.nothingLeft())
+    }
+
+    @Test func aRenamedATruncatedAndALaterLogAreStillFollowed() throws {
+        for change in ["renamed", "truncated", "created later"] {
+            let stage = Stage()
+            defer { stage.scratch.remove() }
+            if change != "created later" { stage.logLine("[2026-01-01 00:00:00] AppID 431960 state changed : Fully Installed,") }
+            let process = try stage.start()
+            #expect(stage.started(), "\(change)")
+            switch change {
+            case "renamed":
+                try FileManager.default.moveItem(at: stage.log, to: stage.log.deletingLastPathComponent().appendingPathComponent("content_log.previous.txt"))
+            case "truncated":
+                write("", to: stage.log)
+            default:
+                break
+            }
+            usleep(1_200_000)
+            stage.logLine(Stage.terminating)
+            #expect(stage.waitForExit(process, seconds: 6) && process.terminationStatus == 0, "\(change)")
+            if process.isRunning { process.terminate() }
+            #expect(stage.nothingLeft(), "\(change)")
+        }
     }
 
     @Test func onTermItAsksTheWindowAppToCloseAndExitsZero() throws {
@@ -651,11 +914,12 @@ struct FakeRowSteam {
             let stage = Stage()
             defer { stage.scratch.remove() }
             let process = try stage.start()
-            #expect(stage.waitFor("open-arguments"))
+            #expect(stage.started())
             kill(process.processIdentifier, signal)
             #expect(stage.waitForExit(process, seconds: 8), "signal \(signal)")
             #expect(process.terminationReason == .exit && process.terminationStatus == 0)
-            #expect(readText(stage.scratch.url.appendingPathComponent("app-arguments")) == "--quit-window\n")
+            #expect(readText(stage.scratch.url.appendingPathComponent("app-arguments")) == "--steam-close\n")
+            #expect(stage.nothingLeft())
         }
     }
 
@@ -664,14 +928,14 @@ struct FakeRowSteam {
         defer { stage.scratch.remove() }
         write("", to: stage.scratch.url.appendingPathComponent("ignore-quit"))
         let process = try stage.start()
-        #expect(stage.waitFor("open-arguments"))
+        #expect(stage.started())
         let started = Date()
-        kill(process.processIdentifier, SIGTERM)
+        stage.logLine(Stage.terminating)
         #expect(stage.waitForExit(process, seconds: 20) && process.terminationStatus == 0)
         let took = Date().timeIntervalSince(started)
         // A deadline by the clock: between 9 and 10 s of waiting, plus what the processes cost.
         #expect(took >= 8.9 && took < 13, "took \(took) s")
-        // The launcher ended the stand-in for `open` before it left: nothing of it stays behind.
+        // The launcher ended the stand-in for `open` (KILL) before it left: nothing of it stays behind.
         let pid = pid_t(readText(stage.scratch.url.appendingPathComponent("open-pid"))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "") ?? 0
         #expect(pid > 1)
         var gone = false
@@ -680,6 +944,35 @@ struct FakeRowSteam {
             if !gone { usleep(20_000) }
         }
         #expect(gone, "the stand-in for open (pid \(pid)) is still running")
+        #expect(stage.nothingLeft())
         write("", to: stage.scratch.url.appendingPathComponent("window-closed"))
+    }
+
+    @Test func theOneZeroLauncherIsReplacedAndTheLogIsOnlyRead() throws {
+        let scratch = Scratch("row")
+        defer { scratch.remove() }
+        let steam = FakeRowSteam(scratch)
+        _ = steam.gate().patch()
+        // The launcher of 1.0.0 (TERM trap only) compares as different and is written over.
+        write("""
+            #!/bin/sh
+            # Wallpaper Engine on this Mac: Steam starts this for app 431960.
+            # Written by driftglass-steamrow, which replaces it when its text changes. Do not edit.
+            APP='/Applications/Invented.app'
+            '/usr/bin/open' -W -a "$APP" --args --show installed &
+            OPENER=$!
+            trap closing TERM INT
+            wait "$OPENER"
+            exit 0
+
+            """, to: steam.launcherURL)
+        let report = steam.gate(running: true).patch()
+        #expect(report.result == .already && report.launcher == .written)
+        let text = try #require(readText(steam.launcherURL))
+        #expect(text == steam.launcherText() && text.contains("LOG='\(steam.contentLog)'"))
+        #expect(text.contains("*\"AppID 431960 state changed : \"*Terminating*) close_window; exit 0 ;;"))
+        // Nothing was written into the logs folder: the launcher only reads it.
+        #expect(!exists(steam.root.appendingPathComponent("logs")))
+        #expect(SteamRowGate.contentLogRelativePath == "logs/content_log.txt")
     }
 }

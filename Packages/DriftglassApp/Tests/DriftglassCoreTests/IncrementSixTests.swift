@@ -457,11 +457,27 @@ func writeColourTables(_ fixture: ModelFixture, _ stems: [String]) throws {
         await model.execute(.copyWorkshopLink(itemID: "100"))
         #expect(fixture.recorder.copied.last == "https://steamcommunity.com/sharedfiles/filedetails/?id=100")
         await model.execute(.openInWorkshop(itemID: "100"))
+        // A Steam page shows in the tab, not behind the grid.
+        #expect(model.workshop.showsSteamPages)
+        // 1.1.1 touch-up (the owner's word): the author's works and the presets of a Workshop file
+        // show in the grid of «Мастерская», which comes forward; no Steam page is opened for them.
+        var paneShown = 0
+        model.showWorkshopPane = { paneShown += 1 }
         await model.execute(.showAuthorWorks(itemID: "100"))
+        if case .author(let steamID, _, let sort)? = model.workshop.related {
+            #expect(steamID == "76561198000000001" && sort == .newest)
+        } else {
+            Issue.record("no author view: \(String(describing: model.workshop.related))")
+        }
+        #expect(paneShown == 1 && !model.workshop.showsSteamPages)
         await model.execute(.showWorkshopPresets(itemID: "100"))
-        #expect(opened.map(\.absoluteString) == ["https://steamcommunity.com/sharedfiles/filedetails/?id=100",
-                                                 "https://steamcommunity.com/profiles/76561198000000001/myworkshopfiles/?appid=431960",
-                                                 "https://steamcommunity.com/workshop/browse/?appid=431960&searchtext=%D0%9E%D0%BA%D0%B5%D0%B0%D0%BD&requiredtags%5B%5D=Preset"])
+        if case .presets(let id, _)? = model.workshop.related {
+            #expect(id == "100")
+        } else {
+            Issue.record("no presets view: \(String(describing: model.workshop.related))")
+        }
+        #expect(paneShown == 2)
+        #expect(opened.map(\.absoluteString) == ["https://steamcommunity.com/sharedfiles/filedetails/?id=100"])
         #expect(opened.allSatisfy { model.workshopSite.classify($0) != .steamLink && model.workshopSite.classify($0) != .signIn })
         // «Отписаться в Steam…»: the only thing that asks Steam to show a page, on its own action.
         #expect(fixture.recorder.opened.isEmpty)

@@ -324,6 +324,28 @@ public struct SteamGate: Sendable {
         return text
     }
 
+    /// The last bytes of one of the download logs, and whether they are the whole file. When they
+    /// are not, the first (cut) line is dropped.
+    func readTailBytes(_ location: Location, maximumBytes: Int) throws -> (bytes: [UInt8], isWhole: Bool) {
+        guard location.rule == .downloadLog else {
+            throw LibraryError.steamAccessDenied("\(location.path) is not a download log")
+        }
+        let (descriptor, size) = try openRegularFile(location)
+        defer { close(descriptor) }
+        let count = Int(min(size, Int64(max(0, maximumBytes))))
+        let data = try readBytes(descriptor, offset: size - Int64(count), count: count, path: location.path)
+        var bytes = [UInt8](data)
+        let isWhole = Int64(count) >= size
+        if !isWhole {
+            if let lineBreak = bytes.firstIndex(where: { $0 == 0x0A || $0 == 0x0D }) {
+                bytes.removeSubrange(0...lineBreak)
+            } else {
+                bytes.removeAll()
+            }
+        }
+        return (bytes, isWhole)
+    }
+
     /// The names inside a content folder, sorted. Links are listed like everything else and are
     /// recognised by `entryKind`.
     public func children(of location: Location) throws -> [Location] {

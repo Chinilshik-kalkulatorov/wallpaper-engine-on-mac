@@ -108,6 +108,60 @@ private func requests(_ fixture: ModelFixture, named name: String) -> [[String: 
 }
 
 @Suite @MainActor struct InstalledTabTests {
+    @Test func aRefusedRenameKeepsThePlaceShown() async throws {
+        let fixture = try await started()
+        defer { fixture.sandbox.remove() }
+        let model = fixture.model
+        await model.perform(.createPlaylist("Море", adding: ["100"])).value
+        await model.perform(.createPlaylist("Ночь", adding: ["200"])).value
+        var filter = model.filter
+        filter.place = .playlist("Море")
+        model.setFilter(filter)
+        await model.waitUntilIdle()
+        #expect(model.items.map(\.id) == ["100"])
+        // Review fix: a name another playlist has is refused, and «Море» stays the place.
+        await model.perform(.renamePlaylist("Море", to: "ночь")).value
+        await model.waitUntilIdle()
+        #expect(model.message?.isError == true && model.filter.place == .playlist("Море") && model.items.map(\.id) == ["100"], "\(model.message?.text ?? "")")
+        // A wallpaper removed meanwhile does not stop the others from going into a playlist.
+        await model.perform(.addToPlaylist("Ночь", keys: ["no-such-wallpaper", "300"])).value
+        await model.waitUntilIdle()
+        #expect(model.playlist(named: "Ночь")?.keys == ["200", "300"] && model.message?.isError == false, "\(model.message?.text ?? "")")
+    }
+
+    @Test func aPlaylistIsAPlaceAndItsWallpapersLeaveTheMainOne() async throws {
+        let fixture = try await started()
+        defer { fixture.sandbox.remove() }
+        let model = fixture.model
+        #expect(model.filter.place == .main && model.items.count == 3)
+        // 1.1.1 touch-up (the owner's word): put into a playlist, a wallpaper leaves «Главная».
+        await model.perform(.createPlaylist("Море", adding: ["100", "200"])).value
+        await model.waitUntilIdle()
+        #expect(model.items.map(\.id) == ["300"])
+        var filter = model.filter
+        filter.place = .playlist("Море")
+        model.setFilter(filter)
+        await model.waitUntilIdle()
+        #expect(Set(model.items.map(\.id)) == ["100", "200"] && model.installed.page == 1)
+        // In two playlists at once; out of one, still out of «Главная» while in the other.
+        await model.perform(.createPlaylist("Ночь", adding: ["100"])).value
+        await model.perform(.removeFromPlaylist("Море", keys: ["100"])).value
+        await model.waitUntilIdle()
+        #expect(model.items.map(\.id) == ["200"])
+        // Renamed, it stays the place; deleted, «Главная» again with its wallpapers back.
+        await model.perform(.renamePlaylist("Море", to: "Океан")).value
+        await model.waitUntilIdle()
+        #expect(model.filter.place == .playlist("Океан") && model.items.map(\.id) == ["200"])
+        await model.perform(.deletePlaylist("Океан")).value
+        await model.waitUntilIdle()
+        #expect(model.filter.place == .main && Set(model.items.map(\.id)) == ["200", "300"])
+        filter = model.filter
+        filter.place = .all
+        model.setFilter(filter)
+        await model.waitUntilIdle()
+        #expect(model.items.count == 3)
+    }
+
     @Test func theGridIsAPageOfTheFilterColumnAndSaysHowMuchItHides() async throws {
         let fixture = try await started()
         defer { fixture.sandbox.remove() }
@@ -119,13 +173,14 @@ private func requests(_ fixture: ModelFixture, named name: String) -> [[String: 
         let titles = model.installedFilterPanel.sections.map(\.title)
         var order: [String] = []
         for title in titles where order.last != title { order.append(title) }
-        #expect(order == ["Показать только", "Тип", "Обои / Пресет", "Возрастной рейтинг", "Разрешение", "Источник", "Метки", "Загруженные / Не загруженные"])
-        #expect(model.installedFilterPanel.sections.first?.boxes.map(\.title) == ["Одобренные", "Избранные", "Реагирует на звук", "Настраиваемые"])
+        // 1.1.1 touch-up: the words of Wallpaper Engine's Russian panel.
+        #expect(order == ["Показать только", "Тип", "Обои / Пресет", "Возрастной рейтинг", "Разрешение экрана", "Источник", "Жанр", "Загруженные / Не загруженные"])
+        #expect(model.installedFilterPanel.sections.first?.boxes.map(\.title) == ["Рекомендованные", "Избранные", "Реагирующие на звук", "Настраиваемые"])
         // «Видео» off: only the scene stays, and the button counts.
         model.workshopSaveDelay = 0.05
         await model.perform(.installedFilterBox(group: "typetags", tag: "Video", on: false)).value
         #expect(model.items.map(\.id) == ["200"] && model.installed.isFiltering)
-        #expect(model.installedFilterButtonTitle == "Фильтры (1 из 3)")
+        #expect(model.installedFilterButtonTitle == "Фильтры" && model.installedFilterButtonTip == "Фильтры (1 из 3)")
         // Stored a moment after the change, in Wallpaper Engine's own object.
         await model.waitUntilIdle()
         #expect(!model.installedFilterUnsaved)
@@ -155,7 +210,7 @@ private func requests(_ fixture: ModelFixture, named name: String) -> [[String: 
         #expect(model.installed.filter.sort == .favorite)
         // «Избранные» of «Показать только» is a filter of the moment.
         await model.perform(.installedShowOnly(tag: InstalledFilterPanel.favouritesTag, on: true)).value
-        #expect(model.items.map(\.id) == ["300"] && model.installedFilterButtonTitle == "Фильтры (1 из 3)")
+        #expect(model.items.map(\.id) == ["300"] && model.installedFilterButtonTitle == "Фильтры" && model.installedFilterButtonTip == "Фильтры (1 из 3)")
         await model.perform(.installedShowOnly(tag: InstalledFilterPanel.favouritesTag, on: false)).value
         #expect(model.items.count == 3)
     }
@@ -189,7 +244,7 @@ private func requests(_ fixture: ModelFixture, named name: String) -> [[String: 
         filter.text = "Доп 51"
         model.setFilter(filter)
         await model.waitUntilIdle()
-        #expect(model.installed.page == 1 && model.items.map(\.title) == ["Доп 51"] && model.installedFilterButtonTitle == "Фильтры (1 из 55)")
+        #expect(model.installed.page == 1 && model.items.map(\.title) == ["Доп 51"] && model.installedFilterButtonTitle == "Фильтры" && model.installedFilterButtonTip == "Фильтры (1 из 55)")
     }
 
     @Test func showOnlyIsForgottenAtTheStartAndTheOldNarrowingStillReads() async throws {
@@ -200,7 +255,7 @@ private func requests(_ fixture: ModelFixture, named name: String) -> [[String: 
         stored.tags["Anime"] = false
         try fixture.world.service.store().setInstalledFilter(stored)
         await fixture.model.start(startAgent: false)
-        // «Одобренные» would hide all three; Wallpaper Engine forgets it at every start.
+        // «Рекомендованные» would hide all three; Wallpaper Engine forgets it at every start.
         #expect(fixture.model.installed.filter.utilitytags["Approved"] != 1 && fixture.model.installed.filter.tags["Anime"] == false)
         #expect(fixture.model.items.count == 3)
         #expect(try fixture.world.service.store().installedFilter().utilitytags["Approved"] != 1)
@@ -438,8 +493,9 @@ private func requests(_ fixture: ModelFixture, named name: String) -> [[String: 
         #expect(view.section("playback")?.rows.map(\.id) == ["whenFocused", "whenCovered", "whenFullscreen", "whenDisplayAsleep", "onBattery", "lowPowerMode"])
         #expect(view.section("quality")?.rows.map(\.id) == ["fps", "msaa", "postprocessing", "textureResolution", "shadows", "volumetrics", "reflection", "sceneScale"])
         #expect(view.section("quality")?.offersPresets == true)
-        // Round 3 added «Обновления Мастерской» and «Ещё».
-        #expect(view.general.map(\.id) == ["startup", "sound", "screensaver", "steam", "updates", "more"])
+        // Round 3 added «Обновления Мастерской» and «Ещё»; 1.1.0 «Внешний вид» in front; 1.1.1 the
+        // keeper's «Кнопка «ЗАПУСТИТЬ» в Steam» after «Steam».
+        #expect(view.general.map(\.id) == ["appearance", "startup", "sound", "screensaver", "steam", "steamRow", "updates", "more"])
         #expect(view.section("startup")?.rows.map(\.label) == ["Запускать при входе в систему", "Защита от сбоев:"])
         #expect(view.section("sound")?.rows.map(\.id) == ["audioOutput", "audioRule", "audioGain", "audioThreshold"])
         if case .choice(let choices)? = view.row("whenCovered")?.control {
@@ -733,5 +789,16 @@ private func requests(_ fixture: ModelFixture, named name: String) -> [[String: 
         #expect(row.present && row.value == .bool(true))
         await fixture.model.perform(.setOption(itemID: "400", name: .audio, value: .bool(false))).value
         #expect(try fixture.world.service.savedSettings(key: "400").options.audio == false)
+    }
+}
+
+extension AppModel {
+    /// «Все обои»: a test written before playlists were places (1.1.1 touch-up) sees every
+    /// wallpaper in the grid, also one that is in a playlist.
+    func showEverything() async {
+        var everything = filter
+        everything.place = .all
+        setFilter(everything)
+        await waitUntilIdle()
     }
 }

@@ -84,18 +84,20 @@ public struct InstalledFilterPanel: Sendable, Equatable {
             Section(group: group.rawValue, title: title, subtitle: nil, boxes: boxes(group, group.names), hasAllNone: allNone)
         }
         var sections: [Section] = []
-        // «Показать только»: Одобренные, Избранные, Реагирующие на звук, Настраиваемый.
+        // «Показать только»: Рекомендованные, Избранные, Реагирующие на звук, Настраиваемые.
         var only = [Box(tag: "Approved", title: Text.workshopTag("Approved"), on: filter.utilitytags["Approved"] == 1),
                     Box(tag: Self.favouritesTag, title: Text.filterMyFavourites, on: favouritesOnly)]
         for name in InstalledFilter.utilityNames where name != "Approved" {
-            only.append(Box(tag: name, title: Text.workshopTag(name), on: filter.utilitytags[name] == 1))
+            let title = name == "Audio responsive" ? Text.filterAudioResponsive : Text.workshopTag(name)
+            only.append(Box(tag: name, title: title, on: filter.utilitytags[name] == 1))
         }
         sections.append(Section(group: Self.showOnlyGroup, title: Text.filterShowOnly, subtitle: nil, boxes: only, hasAllNone: false))
         sections.append(whole(.typetags, Text.filterType))
         sections.append(whole(.categorytags, Text.filterCategory))
         sections.append(whole(.ratingtags, Text.filterRating))
         let resolutions = InstalledFilter.Group.resolutiontags.names
-        for part in WorkshopFilterPanel.resolutionParts {
+        // 1.1.1 touch-up: wallpapers for a portrait display are hidden, so are their boxes.
+        for part in WorkshopFilterPanel.resolutionParts where part.title != Text.resolutionPortrait {
             let tags = Array(resolutions[min(part.range.lowerBound, resolutions.count)..<min(part.range.upperBound, resolutions.count)])
             guard !tags.isEmpty else { continue }
             sections.append(Section(group: InstalledFilter.Group.resolutiontags.rawValue, title: Text.filterResolution, subtitle: part.title,
@@ -133,7 +135,9 @@ extension AppModel {
     }
 
     /// «Фильтры», or «Фильтры (N из M)» while something is hidden.
-    public var installedFilterButtonTitle: String {
+    /// 1.1.1 touch-up: the button says «Фильтры» only; what is hidden is its tip.
+    public var installedFilterButtonTitle: String { Text.filtersButton }
+    public var installedFilterButtonTip: String {
         installed.isFiltering ? Text.installedFiltersCounted(shown: installed.filteredCount, total: installed.totalCount) : Text.filtersButton
     }
 
@@ -165,8 +169,8 @@ extension AppModel {
     func executeInstalled(_ action: Action) async {
         switch action {
         case .installedToggleFilterPanel:
-            installed.panelShown.toggle()
-            changed()
+            // 1.1.0: remembered in `window.panels`.
+            setPanel(.installedLeft, shown: !installed.panelShown)
         case .installedFilterBox(let group, let tag, let on):
             guard let group = InstalledFilter.Group(rawValue: group), group.names.contains(tag) else { return }
             installed.filter[group][tag] = on

@@ -9,6 +9,21 @@ final class PropertyRow: NSView {
     private(set) var property: PropertyDescription
     private let titleLabel = NSTextField(labelWithString: "")
     let valueLabel = NSTextField(labelWithString: "")
+    /// 1.1.1 touch-up: Wallpaper Engine's small picture in front of the name (its own options).
+    private let iconView = NSImageView()
+    /// The name of a slider row wraps to its column's width.
+    private var wrapsName = false
+
+    override func layout() {
+        super.layout()
+        guard wrapsName else { return }
+        let width = titleLabel.frame.width
+        if width > 0, abs(titleLabel.preferredMaxLayoutWidth - width) > 0.5 {
+            titleLabel.preferredMaxLayoutWidth = width
+            titleLabel.invalidateIntrinsicContentSize()
+        }
+    }
+    var icon: String? { didSet { renderIcon() } }
     private(set) var slider: NSSlider?
     private(set) var checkbox: NSButton?
     private(set) var colourWell: NSColorWell?
@@ -68,6 +83,29 @@ final class PropertyRow: NSView {
         return stack
     }
 
+    /// 1.1.1 touch-up (the owner's word, Wallpaper Engine's panel): the name at the left, what
+    /// changes it at the right, on one line.
+    private func nameAndControl(_ control: NSView, value: NSView? = nil, fixedName: Bool = false) -> NSStackView {
+        let gap = NSView()
+        gap.setContentHuggingPriority(NSLayoutConstraint.Priority(1), for: .horizontal)
+        gap.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(1), for: .horizontal)
+        var views: [NSView] = [iconView, titleLabel]
+        if !fixedName { views.append(gap) }
+        views.append(control)
+        if let value { views.append(value) }
+        return line(views)
+    }
+
+    private func renderIcon() {
+        guard let icon, let image = NSImage(systemSymbolName: icon, accessibilityDescription: nil) else {
+            iconView.isHidden = true
+            return
+        }
+        iconView.image = image.withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 12, weight: .regular))
+        iconView.contentTintColor = .secondaryLabelColor
+        iconView.isHidden = false
+    }
+
     private func column(_ views: [NSView]) -> NSStackView {
         let stack = NSStackView(views: views)
         stack.orientation = .vertical
@@ -79,7 +117,8 @@ final class PropertyRow: NSView {
 
     private func build() {
         titleLabel.stringValue = property.label
-        titleLabel.toolTip = property.name
+        // 1.1.1 touch-up: a name that does not fit is read in full in its tip.
+        titleLabel.toolTip = property.label
         titleLabel.lineBreakMode = .byTruncatingTail
         titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         titleLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
@@ -87,6 +126,9 @@ final class PropertyRow: NSView {
         valueLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
         valueLabel.setContentHuggingPriority(.required, for: .horizontal)
         valueLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        iconView.widthAnchor.constraint(equalToConstant: 18).isActive = true
+        iconView.isHidden = true
 
         switch property.control {
         case .heading:
@@ -97,12 +139,13 @@ final class PropertyRow: NSView {
             titleLabel.maximumNumberOfLines = 3
             fill(titleLabel)
         case .toggle:
-            let box = NSButton(checkboxWithTitle: property.label, target: self, action: #selector(toggled(_:)))
+            // The name at the left, the box at the right (Wallpaper Engine's «Отразить ☐»).
+            let box = NSButton(checkboxWithTitle: "", target: self, action: #selector(toggled(_:)))
             box.toolTip = property.name
-            box.lineBreakMode = .byTruncatingTail
-            box.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            box.setAccessibilityLabel(property.label)
+            box.setContentHuggingPriority(.required, for: .horizontal)
             checkbox = box
-            fill(box)
+            fill(nameAndControl(box))
         case .slider(let minimum, let maximum, let whole):
             let control = NSSlider(value: minimum, minValue: minimum, maxValue: maximum, target: self, action: #selector(slid(_:)))
             control.isContinuous = true
@@ -111,7 +154,23 @@ final class PropertyRow: NSView {
                 control.allowsTickMarkValuesOnly = true
             }
             slider = control
-            fill(column([line([titleLabel, valueLabel]), control]))
+            // One line: the name, the slider, the value (Wallpaper Engine's «Громкость ——●—— 50»).
+            control.setContentHuggingPriority(.defaultLow, for: .horizontal)
+            control.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            control.controlSize = .small
+            valueLabel.alignment = .right
+            // Review fix: a short value does not fight the value column's least width.
+            valueLabel.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+            valueLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 34).isActive = true
+            // The names make one column (40 % of the row); a long one takes two lines, and its
+            // tip says it whole. Review fix: tied to the row only once the label is in it.
+            titleLabel.lineBreakMode = .byWordWrapping
+            titleLabel.maximumNumberOfLines = 2
+            titleLabel.cell?.truncatesLastVisibleLine = true
+            titleLabel.setContentCompressionResistancePriority(.defaultHigh, for: .vertical)
+            wrapsName = true
+            fill(nameAndControl(control, value: valueLabel, fixedName: true))
+            titleLabel.widthAnchor.constraint(equalTo: widthAnchor, multiplier: 0.4).isActive = true
         case .number:
             let input = NSTextField()
             input.target = self
@@ -119,7 +178,7 @@ final class PropertyRow: NSView {
             input.alignment = .right
             input.widthAnchor.constraint(equalToConstant: 90).isActive = true
             field = input
-            fill(line([titleLabel, input]))
+            fill(nameAndControl(input))
         case .colour:
             let well = NSColorWell()
             well.target = self
@@ -130,7 +189,7 @@ final class PropertyRow: NSView {
             // Only the swatch, as in the Windows version; the numbers stay in the label's text
             // (and the value in its tooltip) for whoever reads them.
             valueLabel.isHidden = true
-            fill(line([titleLabel, valueLabel, well]))
+            fill(nameAndControl(well))
         case .choice:
             let menu = NSPopUpButton(frame: .zero, pullsDown: false)
             for option in property.options { menu.addItem(withTitle: option.label.isEmpty ? option.value.plainText : option.label) }
@@ -139,7 +198,7 @@ final class PropertyRow: NSView {
             menu.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
             menu.widthAnchor.constraint(lessThanOrEqualToConstant: 170).isActive = true
             popup = menu
-            fill(line([titleLabel, menu]))
+            fill(nameAndControl(menu))
         case .text:
             let input = NSTextField()
             input.target = self
@@ -182,7 +241,7 @@ final class PropertyRow: NSView {
         control?.isEnabled = enabled
         control?.toolTip = enabled ? property.name : reason
         titleLabel.textColor = enabled ? .labelColor : .disabledControlTextColor
-        titleLabel.toolTip = enabled ? property.name : reason
+        titleLabel.toolTip = enabled ? property.label : reason
     }
 
     private func numberLabel(_ number: Double) -> String {
@@ -350,15 +409,37 @@ final class PropertyRow: NSView {
 /// state of its own except what is on its way to the model.
 @MainActor
 final class SettingsPanel: NSView {
-    private let scrollView = NSScrollView()
+    private let scrollView = ThinScrollView()
     let document = FlippedView()
     private let stack = NSStackView()
+    /// 1.1.0: a side panel; the winter skin gives its top edge a snow cap.
+    var capped: Bool {
+        get { scrollView.capped }
+        set { scrollView.capped = newValue }
+    }
     private let heading = NSTextField(labelWithString: Text.settingsTitle)
     let titleLabel = NSTextField(wrappingLabelWithString: "")
     let stateLabel = NSTextField(wrappingLabelWithString: "")
     /// «Реагирует на звук», for a wallpaper that reads the sound.
     let readsAudioLabel = NSTextField(labelWithString: "♪ " + Text.readsAudioLine)
-    let soundCheckbox = NSButton(checkboxWithTitle: Text.checkboxItemSound, target: nil, action: nil)
+    let soundCheckbox = NSButton(checkboxWithTitle: "", target: nil, action: nil)
+    /// 1.1.1 touch-up: «Звук» as the other rows: the name at the left, the box at the right.
+    private let soundNameLabel = NSTextField(labelWithString: Text.checkboxItemSound)
+    private(set) lazy var soundRow: NSStackView = {
+        let icon = NSImageView(image: NSImage(systemSymbolName: "speaker.fill", accessibilityDescription: nil)?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 12, weight: .regular)) ?? NSImage())
+        icon.contentTintColor = .secondaryLabelColor
+        icon.translatesAutoresizingMaskIntoConstraints = false
+        icon.widthAnchor.constraint(equalToConstant: 18).isActive = true
+        soundNameLabel.toolTip = Text.itemSoundTip
+        let gap = NSView()
+        gap.setContentHuggingPriority(NSLayoutConstraint.Priority(1), for: .horizontal)
+        let row = NSStackView(views: [icon, soundNameLabel, gap, soundCheckbox])
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 8
+        return row
+    }()
     let networkCheckbox = NSButton(checkboxWithTitle: Text.checkboxNetwork, target: nil, action: nil)
     let networkLabel = NSTextField(wrappingLabelWithString: "")
     private let propertiesHeading = NSTextField(labelWithString: Text.propertiesHeading)
@@ -387,6 +468,37 @@ final class SettingsPanel: NSView {
     let unsubscribeButton = NSButton(title: Text.buttonUnsubscribe, target: nil, action: nil)
     let authorWorksButton = NSButton(title: Text.buttonAuthorWorks, target: nil, action: nil)
 
+    // 1.1.1 touch-up: the head of the details as Wallpaper Engine has it. The author with the
+    // avatar and, at the right, the number of the author's files; the kind with the green trophy
+    // and «Реагирует на звук» beside it; the tags as pills; the stars and the heart; «✓ Вы
+    // подписаны», Steam and «≡». The buttons of before that are not in it (copy the link, the
+    // author's files) are entries of «≡».
+    let avatarView = ThumbnailView()
+    let authorNameButton = LinkLabel(labelWithString: "")
+    let worksButton = NSButton(title: "", target: nil, action: nil)
+    let authorRow = NSStackView()
+    let metaRow = NSStackView()
+    /// 1.1.1 touch-up: a wallpaper its author removed from the Workshop says so in red.
+    let goneLabel = NSTextField(wrappingLabelWithString: "")
+    let tagPills = TagPillsView(maxWidth: SettingsPanel.width - 24)
+    let starsLabel = NSTextField(labelWithString: "")
+    let heartButton = NSButton(title: "", target: nil, action: nil)
+    let starsRow = NSStackView()
+    let moreButton = NSButton(title: "", target: nil, action: nil)
+    let subscribeRow = NSStackView()
+    private(set) var isFavourite = false
+    private(set) var isSubscribed = false
+    private var subscribeWorkshopID: String?
+    /// The menu of «≡» for the shown wallpaper (the window builds it: the tile's own menu).
+    var menuForItem: ((String) -> NSMenu?)?
+    /// Loads the author's avatar (the window's picture store).
+    var loadPicture: ((String, @escaping @MainActor (NSImage?) -> Void) -> NSImage?)?
+    private var avatarAddress: String?
+    /// The menu «≡» showed last (for the self-test).
+    private(set) var lastMoreMenu: NSMenu?
+    /// False in the self-test: «≡» and «?» build what they show without showing it.
+    var popsUp = true
+
     // Playback options: the options of Wallpaper Engine under «Свойства», the loudness, the
     // frame-rate limit and the engine under «Звук и воспроизведение».
     private let playbackHeading = NSTextField(labelWithString: Text.soundAndPlaybackHeading)
@@ -414,6 +526,12 @@ final class SettingsPanel: NSView {
     let shareButton = NSButton(title: Text.buttonShareJSON, target: nil, action: nil)
     let resetAllButton = NSButton(title: Text.buttonResetAll, target: nil, action: nil)
     let presetsLabel = NSTextField(wrappingLabelWithString: "")
+    // 1.1.1 touch-up: «Пресеты» as in Wallpaper Engine: «Обзор» «?», then «Загрузить»
+    // «Сохранить» «▾» (applying to all, sharing and resetting are the entries of «▾»).
+    private let presetsBlockHeading = NSTextField(labelWithString: Text.presetsBlockHeading)
+    let presetsHelpButton = NSButton(title: "?", target: nil, action: nil)
+    let presetsMoreButton = NSPopUpButton(frame: .zero, pullsDown: true)
+    private var presetsRows: [NSView] = []
     private var presetRows: [NSView] = []
     private var shownPresets: [String] = []
 
@@ -430,13 +548,36 @@ final class SettingsPanel: NSView {
     let previewView = ThumbnailView()
     private var previewPath: String?
     /// «Дополнительно (Mac)»: our own rows (network, frame limit, engine), closed until it is clicked.
-    let ownGroupButton = NSButton(title: "", target: nil, action: nil)
+    let ownGroupButton = DisclosureButton(title: "", target: nil, action: nil)
     private(set) var ownGroupOpen = false
     private let ownGroupStack = NSStackView()
     /// The groups of the wallpaper's own properties: the header and the rows it folds.
-    private(set) var groupButtons: [String: NSButton] = [:]
+    private(set) var groupButtons: [String: DisclosureButton] = [:]
     private var groupMembers: [String: [NSView]] = [:]
     private var openGroups: Set<String> = []
+
+    /// 1.1.1 touch-up: the small pictures Wallpaper Engine puts in front of its options.
+    static func optionIcon(_ name: OptionName) -> String? {
+        switch name {
+        case .volume: return "speaker.wave.2.fill"
+        case .rate: return "play.fill"
+        case .scaling: return "photo"
+        case .background: return "rectangle.inset.filled"
+        case .flip: return "arrow.left.arrow.right"
+        case .filter: return "camera.filters"
+        case .color: return "slider.horizontal.3"
+        case .brightness: return "sun.max"
+        case .contrast: return "circle.lefthalf.filled"
+        case .saturation: return "drop"
+        case .hue: return "paintpalette"
+        case .filterStrength: return "dial.low"
+        case .position, .panX, .panY: return "arrow.up.and.down.and.arrow.left.and.right"
+        case .zoom: return "plus.magnifyingglass"
+        case .audio: return "waveform"
+        case .parallax: return "move.3d"
+        case .fps: return "speedometer"
+        }
+    }
 
     /// What an option is built from: the same row as a declared property of that kind.
     static func optionDescription(_ name: OptionName) -> PropertyDescription {
@@ -551,6 +692,7 @@ final class SettingsPanel: NSView {
         noteLabel.textColor = .secondaryLabelColor
         noteLabel.isSelectable = true
         soundCheckbox.toolTip = Text.itemSoundTip
+        soundCheckbox.setAccessibilityLabel(Text.checkboxItemSound)
         networkCheckbox.toolTip = Text.networkTip
         resetButton.toolTip = Text.resetTip
         resetButton.controlSize = .small
@@ -575,14 +717,7 @@ final class SettingsPanel: NSView {
         small(copyLinkButton, #selector(copyLinkPressed(_:)))
         small(unsubscribeButton, #selector(unsubscribePressed(_:)), tip: Text.unsubscribeTip)
         small(authorWorksButton, #selector(authorWorksPressed(_:)))
-        workshopBox.orientation = .vertical
-        workshopBox.alignment = .leading
-        workshopBox.spacing = 4
-        for view in [kindSizeLabel, authorLabel, tagsLabel, updatedLabel, favouriteCheckbox, pair(openInWorkshopButton, copyLinkButton),
-                     pair(unsubscribeButton, authorWorksButton)] as [NSView] {
-            workshopBox.addArrangedSubview(view)
-            view.widthAnchor.constraint(equalTo: workshopBox.widthAnchor).isActive = true
-        }
+        buildHead()
 
         playbackHeading.font = NSFont.systemFont(ofSize: 12, weight: .bold)
         resetOptionsButton.toolTip = Text.resetOptionsTip
@@ -599,6 +734,7 @@ final class SettingsPanel: NSView {
             }
             optionRows[name] = row
         }
+        for (name, row) in optionRows { row.icon = Self.optionIcon(name) }
         optionRows[.filter]?.toolTip = Text.filterTip
         optionRows[.color]?.toolTip = Text.colourTip
         optionRows[.parallax]?.toolTip = Text.parallaxTip
@@ -635,8 +771,36 @@ final class SettingsPanel: NSView {
         propertiesStack.alignment = .leading
         propertiesStack.spacing = 9
 
-        // «Пресеты Мастерской», «Ваши пресеты».
+        // «Пресеты».
         small(workshopPresetsButton, #selector(workshopPresetsPressed(_:)), tip: Text.workshopPresetsTip)
+        workshopPresetsButton.title = Text.workshopPresetsBrowse
+        workshopPresetsButton.image = Self.steamIcon(size: 14)
+        workshopPresetsButton.imagePosition = .imageLeading
+        workshopPresetsButton.imageHugsTitle = true
+        small(presetsHelpButton, #selector(presetsHelpPressed(_:)), tip: Text.presetsHelpTip)
+        presetsHelpButton.image = NSImage(systemSymbolName: "questionmark", accessibilityDescription: Text.presetsHelpTip)
+        presetsHelpButton.imagePosition = .imageOnly
+        presetsHelpButton.setContentHuggingPriority(.required, for: .horizontal)
+        presetsHelpButton.widthAnchor.constraint(equalToConstant: 28).isActive = true
+        presetsMoreButton.controlSize = .small
+        presetsMoreButton.pullsDown = true
+        // One «▾»: the face's own symbol, without the pop-up's second arrow.
+        (presetsMoreButton.cell as? NSPopUpButtonCell)?.arrowPosition = .noArrow
+        presetsMoreButton.toolTip = Text.presetsMoreTip
+        presetsMoreButton.setContentHuggingPriority(.required, for: .horizontal)
+        presetsMoreButton.widthAnchor.constraint(equalToConstant: 36).isActive = true
+        if let menu = presetsMoreButton.menu {
+            menu.autoenablesItems = false
+            menu.removeAllItems()
+            // The face of the pull-down: Wallpaper Engine's «▾», as a symbol.
+            let face = menu.addItem(withTitle: "", action: nil, keyEquivalent: "")
+            face.image = NSImage(systemSymbolName: "chevron.down", accessibilityDescription: Text.presetsMoreTip)
+            for (title, action) in [(Text.buttonApplyToAll, #selector(applyToAllPressed(_:))), (Text.buttonShareJSON, #selector(sharePressed(_:))),
+                                    (Text.buttonResetAll, #selector(resetAllPressed(_:)))] {
+                let item = menu.addItem(withTitle: title, action: action, keyEquivalent: "")
+                item.target = self
+            }
+        }
         loadPresetButton.controlSize = .small
         loadPresetButton.toolTip = Text.presetLoadTip
         loadPresetButton.menu?.autoenablesItems = false
@@ -663,10 +827,6 @@ final class SettingsPanel: NSView {
         previewView.translatesAutoresizingMaskIntoConstraints = false
         previewView.heightAnchor.constraint(equalToConstant: 150).isActive = true
         previewView.isHidden = true
-        ownGroupButton.bezelStyle = .inline
-        ownGroupButton.isBordered = false
-        ownGroupButton.alignment = .left
-        ownGroupButton.font = NSFont.systemFont(ofSize: 12, weight: .bold)
         ownGroupButton.target = self
         ownGroupButton.action = #selector(ownGroupPressed(_:))
         ownGroupButton.toolTip = Text.groupCollapsedTip
@@ -680,14 +840,22 @@ final class SettingsPanel: NSView {
             ownGroupStack.addArrangedSubview(view)
             if view !== resetOptionsButton { view.widthAnchor.constraint(equalTo: ownGroupStack.widthAnchor).isActive = true }
         }
-        var wide: [NSView] = [heading, previewView, titleLabel, stateLabel, blankLabel, readsAudioLabel, workshopBox, separators[0],
-                              headingRow(propertiesHeading, resetButton), schemeHolder, soundCheckbox]
+        // 1.1.1 touch-up: no «Настройки обоев» over it (the owner's word); the head as in Windows.
+        heading.isHidden = true
+        var wide: [NSView] = [previewView, titleLabel, workshopBox, metaRow, goneLabel, tagPills, starsRow, subscribeRow, stateLabel, blankLabel, separators[0],
+                              headingRow(propertiesHeading, resetButton), schemeHolder, soundRow]
         wide += Self.propertyOptions.compactMap { optionRows[$0] }
         // What is said about the options stands under them, in «Свойства», where they are.
+        let browseRow = NSStackView(views: [workshopPresetsButton, presetsHelpButton])
+        browseRow.spacing = 6
+        let ownRow = NSStackView(views: [loadPresetButton, savePresetButton, presetsMoreButton])
+        ownRow.spacing = 6
+        loadPresetButton.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        savePresetButton.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        loadPresetButton.widthAnchor.constraint(equalTo: savePresetButton.widthAnchor).isActive = true
+        presetsRows = [browseRow, ownRow]
         wide += [playbackNoteLabel, noteLabel, propertiesStack, separators[1], ownGroupButton, ownGroupStack,
-                 separators[2], headingRow(workshopPresetsHeading, nil), workshopPresetsButton,
-                 separators[3], headingRow(presetsHeading, nil), pair(loadPresetButton, savePresetButton), applyToAllButton, shareButton,
-                 resetAllButton, presetsLabel]
+                 separators[2], headingRow(presetsBlockHeading, nil), browseRow, ownRow, presetsLabel]
         for view in wide {
             stack.addArrangedSubview(view)
             view.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
@@ -706,7 +874,7 @@ final class SettingsPanel: NSView {
             stack.trailingAnchor.constraint(equalTo: document.trailingAnchor, constant: -12),
             stack.bottomAnchor.constraint(equalTo: document.bottomAnchor, constant: -12),
         ])
-        for label in [titleLabel, stateLabel, blankLabel, networkLabel, noteLabel, engineStatusLabel, playbackNoteLabel, tagsLabel, presetsLabel] {
+        for label in [titleLabel, stateLabel, blankLabel, networkLabel, noteLabel, engineStatusLabel, playbackNoteLabel, tagsLabel, presetsLabel, goneLabel] {
             label.preferredMaxLayoutWidth = Self.width - 44
         }
     }
@@ -716,13 +884,255 @@ final class SettingsPanel: NSView {
     private var sectionViews: [NSView] {
         var views: [NSView] = OptionName.allCases.compactMap { optionRows[$0] }
         views += separators as [NSView]
-        views += [engineRow, engineStatusLabel, networkCheckbox, networkLabel, playbackNoteLabel, soundCheckbox, noteLabel, propertiesStack,
+        views += [engineRow, engineStatusLabel, networkCheckbox, networkLabel, playbackNoteLabel, soundRow, noteLabel, propertiesStack,
                   ownGroupButton, ownGroupStack,
-                  schemeHolder, workshopPresetsButton, applyToAllButton, shareButton, resetAllButton, presetsLabel]
-        for view in [propertiesHeading, workshopPresetsHeading, presetsHeading, loadPresetButton] as [NSView] {
+                  schemeHolder, presetsLabel, metaRow, starsRow] + presetsRows
+        for view in [propertiesHeading, presetsBlockHeading] as [NSView] {
             if let row = view.superview, row !== stack { views.append(row) }
         }
         return views
+    }
+
+    /// Steam's own icon (from the Steam application, when it is installed), or a globe.
+    static func steamIcon(size: CGFloat) -> NSImage? {
+        let image: NSImage?
+        if let steam = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.valvesoftware.steam") {
+            image = NSWorkspace.shared.icon(forFile: steam.path).copy() as? NSImage
+        } else {
+            image = NSImage(systemSymbolName: "globe", accessibilityDescription: nil)
+        }
+        image?.size = NSSize(width: size, height: size)
+        return image
+    }
+
+    private func buildHead() {
+        avatarView.translatesAutoresizingMaskIntoConstraints = false
+        avatarView.cornerRadius = 11
+        avatarView.placeholderSymbol = "person.crop.circle.fill"
+        NSLayoutConstraint.activate([avatarView.widthAnchor.constraint(equalToConstant: 22), avatarView.heightAnchor.constraint(equalToConstant: 22)])
+        authorNameButton.lineBreakMode = .byTruncatingTail
+        authorNameButton.onClick = { [weak self] in self?.authorWorksPressed(nil) }
+        authorNameButton.toolTip = Text.authorWorksTip
+        authorNameButton.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        worksButton.bezelStyle = .inline
+        worksButton.controlSize = .small
+        worksButton.image = NSImage(systemSymbolName: "person.2.fill", accessibilityDescription: Text.authorWorksTip)
+        worksButton.imagePosition = .imageLeading
+        worksButton.target = self
+        worksButton.action = #selector(authorWorksPressed(_:))
+        worksButton.toolTip = Text.authorWorksTip
+        worksButton.setContentHuggingPriority(.required, for: .horizontal)
+        let gap = NSView()
+        gap.setContentHuggingPriority(NSLayoutConstraint.Priority(1), for: .horizontal)
+        authorRow.setViews([avatarView, authorNameButton, gap, worksButton], in: .leading)
+        authorRow.orientation = .horizontal
+        authorRow.alignment = .centerY
+        authorRow.spacing = 6
+        workshopBox.orientation = .vertical
+        workshopBox.alignment = .leading
+        workshopBox.spacing = 4
+        workshopBox.addArrangedSubview(authorRow)
+        authorRow.widthAnchor.constraint(equalTo: workshopBox.widthAnchor).isActive = true
+
+        kindSizeLabel.textColor = .secondaryLabelColor
+        readsAudioLabel.setContentHuggingPriority(.required, for: .horizontal)
+        let metaGap = NSView()
+        metaGap.setContentHuggingPriority(NSLayoutConstraint.Priority(1), for: .horizontal)
+        metaRow.setViews([kindSizeLabel, readsAudioLabel, metaGap], in: .leading)
+        metaRow.orientation = .horizontal
+        metaRow.alignment = .firstBaseline
+        metaRow.spacing = 10
+
+        starsLabel.font = NSFont.systemFont(ofSize: 15)
+        starsLabel.textColor = .labelColor
+        heartButton.bezelStyle = .rounded
+        heartButton.controlSize = .regular
+        heartButton.imagePosition = .imageOnly
+        heartButton.widthAnchor.constraint(equalToConstant: 34).isActive = true
+        heartButton.target = self
+        heartButton.action = #selector(heartPressed(_:))
+        heartButton.setContentHuggingPriority(.required, for: .horizontal)
+        let starsGap = NSView()
+        starsGap.setContentHuggingPriority(NSLayoutConstraint.Priority(1), for: .horizontal)
+        starsRow.setViews([starsLabel, starsGap, heartButton], in: .leading)
+        starsRow.orientation = .horizontal
+        starsRow.alignment = .centerY
+
+        // Wallpaper Engine's row: «✓ Вы подписаны» across the panel, Steam and «≡» as squares.
+        unsubscribeButton.title = Text.subscribedButton
+        unsubscribeButton.image = NSImage(systemSymbolName: "checkmark", accessibilityDescription: nil)
+        unsubscribeButton.imagePosition = .imageLeading
+        unsubscribeButton.imageHugsTitle = true
+        unsubscribeButton.controlSize = .regular
+        unsubscribeButton.setContentHuggingPriority(NSLayoutConstraint.Priority(1), for: .horizontal)
+        unsubscribeButton.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        openInWorkshopButton.title = ""
+        openInWorkshopButton.image = Self.steamIcon(size: 16)
+        openInWorkshopButton.imagePosition = .imageOnly
+        openInWorkshopButton.controlSize = .regular
+        openInWorkshopButton.toolTip = Text.buttonOpenInWorkshop
+        openInWorkshopButton.setContentHuggingPriority(.required, for: .horizontal)
+        openInWorkshopButton.widthAnchor.constraint(equalToConstant: 34).isActive = true
+        moreButton.bezelStyle = .rounded
+        moreButton.controlSize = .regular
+        moreButton.image = NSImage(systemSymbolName: "line.3.horizontal", accessibilityDescription: Text.detailsMoreTip)
+        moreButton.imagePosition = .imageOnly
+        moreButton.target = self
+        moreButton.action = #selector(morePressed(_:))
+        moreButton.toolTip = Text.detailsMoreTip
+        moreButton.setContentHuggingPriority(.required, for: .horizontal)
+        moreButton.widthAnchor.constraint(equalToConstant: 34).isActive = true
+        for view in [unsubscribeButton, openInWorkshopButton, moreButton] { subscribeRow.addArrangedSubview(view) }
+        subscribeRow.orientation = .horizontal
+        subscribeRow.distribution = .fill
+        subscribeRow.alignment = .centerY
+        subscribeRow.spacing = 4
+    }
+
+    /// The head of a wallpaper: the author, the kind with the trophy, the pills, the stars and the heart.
+    private func updateHead(_ view: SettingsView) {
+        let head = view.head
+        let details = view.workshop
+        // The author.
+        if let head {
+            let name = head.authorName ?? head.authorID.map(Text.authorSteamProfile) ?? Text.authorUnknownShort
+            authorNameButton.attributedStringValue = NSAttributedString(string: name, attributes: [
+                .font: NSFont.systemFont(ofSize: 13, weight: .medium), .foregroundColor: head.authorID == nil ? NSColor.secondaryLabelColor : NSColor.linkColor,
+            ])
+            authorNameButton.isEnabled = head.authorID != nil
+            worksButton.title = head.authorWorks.map(String.init) ?? ""
+            worksButton.imagePosition = head.authorWorks == nil ? .imageOnly : .imageLeading
+            worksButton.isHidden = head.authorID == nil
+            if head.avatarAddress != avatarAddress {
+                avatarAddress = head.avatarAddress
+                avatarView.image = nil
+                if let address = head.avatarAddress, let loadPicture {
+                    avatarView.image = loadPicture(address) { [weak self] image in
+                        guard let self, self.avatarAddress == address else { return }
+                        self.avatarView.image = image
+                    }
+                }
+            }
+        }
+        // The kind and the size, the green trophy in front (Wallpaper Engine's line).
+        let meta = NSMutableAttributedString()
+        let font = NSFont.systemFont(ofSize: 11)
+        if head?.approved == true {
+            meta.append(InstalledFilterColumn.iconTitle("", symbol: "trophy.fill", colour: .weApproved))
+            meta.append(NSAttributedString(string: " ", attributes: [.font: font]))
+        }
+        // As Wallpaper Engine: «Видео · 1920 x 1080 - Full HD · 215 МБ»; the pills keep the genres
+        // and the age rating (the kind, the resolution and the marks have their own places).
+        let skipped = DetailsTags.notPills
+        let resolutions = DetailsTags.resolutions
+        var resolution: String?
+        var pills: [String] = []
+        for tag in details?.tags ?? [] {
+            let lower = tag.lowercased()
+            if resolutions.contains(lower) || tag.range(of: #"^\d{3,5} ?[xх×] ?\d{3,5}"#, options: .regularExpression) != nil {
+                if resolution == nil { resolution = tag }
+                continue
+            }
+            if skipped.contains(lower) { continue }
+            pills.append(Text.workshopTag(tag))
+        }
+        let kindWord = Text.kindName(view.kind.rawValue)
+        var parts = [kindWord.prefix(1).uppercased() + kindWord.dropFirst()]
+        if let resolution { parts.append(resolution) }
+        if let size = details?.sizeBytes, size > 0 { parts.append(Text.bytes(size)) }
+        let words = parts.joined(separator: " · ")
+        meta.append(NSAttributedString(string: words, attributes: [.font: font, .foregroundColor: NSColor.secondaryLabelColor]))
+        kindSizeLabel.attributedStringValue = meta
+        kindSizeLabel.toolTip = ([head?.approved == true ? Text.markApproved : nil, details?.updated.map(Text.workshopUpdated)] as [String?]).compactMap { $0 }.joined(separator: "\n")
+        // The genres and the rating as pills.
+        if let rating = details?.contentRating { pills.append(Text.contentRatingName(rating)) }
+        tagPills.titles = pills
+        tagPills.isHidden = pills.isEmpty
+        // The stars (Workshop files) and the heart (every wallpaper).
+        if let head {
+            let stars = head.stars ?? 0
+            let text = NSMutableAttributedString()
+            // Wallpaper Engine's pale blue stars.
+            let lit = NSColor(srgbRed: 0.56, green: 0.74, blue: 0.93, alpha: 1)
+            for index in 0..<5 {
+                text.append(NSAttributedString(string: "★  ", attributes: [.font: NSFont.systemFont(ofSize: 17),
+                    .foregroundColor: head.stars != nil && index < stars ? lit : NSColor.tertiaryLabelColor]))
+            }
+            starsLabel.attributedStringValue = text
+            starsLabel.toolTip = Text.starsTip(head.stars, count: head.ratingCount)
+            starsLabel.isHidden = false
+        } else {
+            starsLabel.isHidden = true
+        }
+        // The library's list is fresh after a click on the heart; the subject is read again later.
+        isFavourite = view.isFavourite
+        renderHeart()
+        let goneText = NSMutableAttributedString(attributedString: InstalledFilterColumn.iconTitle("", symbol: "icloud.slash.fill", colour: .systemRed))
+        goneText.append(NSAttributedString(string: " " + Text.detailsGone, attributes: [.font: NSFont.systemFont(ofSize: 11, weight: .medium),
+                                                                                      .foregroundColor: NSColor.systemRed]))
+        goneLabel.attributedStringValue = goneText
+        goneLabel.toolTip = Text.markGone
+        goneLabel.isHidden = !view.isGoneFromWorkshop
+        // «✓ Вы подписаны» (a click unsubscribes) or «Подписаться» (a click subscribes), as the tile's menu.
+        isSubscribed = view.isSubscribed
+        unsubscribeButton.title = isSubscribed ? Text.subscribedButton : Text.menuSubscribe
+        unsubscribeButton.image = NSImage(systemSymbolName: isSubscribed ? "checkmark" : "arrow.down.circle", accessibilityDescription: nil)
+        subscribeWorkshopID = details?.workshopID
+    }
+
+    private func renderHeart() {
+        let configuration = NSImage.SymbolConfiguration(pointSize: 12, weight: .semibold)
+            .applying(NSImage.SymbolConfiguration(paletteColors: [isFavourite ? .weFavourite : .secondaryLabelColor]))
+        heartButton.image = NSImage(systemSymbolName: isFavourite ? "heart.fill" : "heart", accessibilityDescription: nil)?.withSymbolConfiguration(configuration)
+        heartButton.toolTip = isFavourite ? Text.heartOnTip : Text.heartOffTip
+        heartButton.setAccessibilityLabel(isFavourite ? Text.heartOnTip : Text.heartOffTip)
+    }
+
+    @objc func heartPressed(_ sender: Any?) {
+        guard let itemID = shownItemID else { return }
+        isFavourite.toggle()
+        renderHeart()
+        onAction?(.setFavourite(keys: [itemID], isFavourite))
+    }
+
+    @objc func morePressed(_ sender: NSButton) {
+        guard let itemID = shownItemID, let menu = menuForItem?(itemID) ?? NSMenu() as NSMenu? else { return }
+        // The buttons of before that the head has no room for come first.
+        var extra: [NSMenuItem] = []
+        if !workshopBox.isHidden {
+            for (title, action) in [(Text.buttonCopyLink, #selector(copyLinkPressed(_:))), (Text.buttonAuthorWorks, #selector(authorWorksPressed(_:)))] {
+                let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+                item.target = self
+                item.isEnabled = action != #selector(authorWorksPressed(_:)) || authorNameButton.isEnabled
+                extra.append(item)
+            }
+            extra.append(.separator())
+        }
+        for (index, item) in extra.enumerated() { menu.insertItem(item, at: index) }
+        lastMoreMenu = menu
+        guard popsUp, window != nil else { return }
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 4), in: sender)
+    }
+
+    @objc func presetsHelpPressed(_ sender: NSButton) {
+        let label = NSTextField(wrappingLabelWithString: Text.presetsHelp)
+        label.font = NSFont.systemFont(ofSize: 12)
+        label.preferredMaxLayoutWidth = 300
+        let holder = NSView()
+        label.translatesAutoresizingMaskIntoConstraints = false
+        holder.addSubview(label)
+        NSLayoutConstraint.activate([
+            label.topAnchor.constraint(equalTo: holder.topAnchor, constant: 12), label.bottomAnchor.constraint(equalTo: holder.bottomAnchor, constant: -12),
+            label.leadingAnchor.constraint(equalTo: holder.leadingAnchor, constant: 14), label.trailingAnchor.constraint(equalTo: holder.trailingAnchor, constant: -14),
+            label.widthAnchor.constraint(equalToConstant: 300),
+        ])
+        let controller = NSViewController()
+        controller.view = holder
+        let popover = NSPopover()
+        popover.behavior = .transient
+        popover.contentViewController = controller
+        guard popsUp, window != nil else { return }
+        popover.show(relativeTo: sender.bounds, of: sender, preferredEdge: .maxY)
     }
 
     /// Draws the playback options: every control follows what the agent says it does with the
@@ -845,10 +1255,29 @@ final class SettingsPanel: NSView {
             blankLabel.isHidden = true
             readsAudioLabel.isHidden = true
             workshopBox.isHidden = true
+            tagPills.isHidden = true
+            subscribeRow.isHidden = true
+            goneLabel.isHidden = true
             rebuild([], scheme: nil, itemID: nil)
             return
         }
         updateWorkshop(view)
+        updateHead(view)
+        workshopBox.isHidden = view.head == nil
+        // A Workshop file: «✓ Вы подписаны», Steam, «≡» in their row; any other wallpaper: «≡»
+        // beside the heart, and no row of its own.
+        let fromWorkshop = view.workshop != nil
+        subscribeRow.isHidden = !fromWorkshop
+        let host = fromWorkshop ? subscribeRow : starsRow
+        if moreButton.superview !== host {
+            (moreButton.superview as? NSStackView)?.removeArrangedSubview(moreButton)
+            moreButton.removeFromSuperview()
+            if fromWorkshop {
+                subscribeRow.addArrangedSubview(moreButton)
+            } else {
+                starsRow.insertArrangedSubview(moreButton, at: max(0, starsRow.arrangedSubviews.count - 1))
+            }
+        }
         if let notPlayable = view.notPlayable {
             // A program for Windows: what it is and why nothing can be set for it.
             shownItemID = view.itemID
@@ -857,6 +1286,10 @@ final class SettingsPanel: NSView {
             stateLabel.stringValue = notPlayable
             stateLabel.textColor = .systemOrange
             for control in sectionViews { control.isHidden = true }
+            // 1.1.1 touch-up: the head stays (the kind, the stars and the heart; the author and
+            // «≡» above and below), only the controls that would do nothing go.
+            metaRow.isHidden = false
+            starsRow.isHidden = false
             blankLabel.isHidden = true
             readsAudioLabel.isHidden = true
             rebuild([], scheme: nil, itemID: view.itemID)
@@ -879,6 +1312,7 @@ final class SettingsPanel: NSView {
         blankLabel.isHidden = view.playback.engine?.blank == nil
         updatePlayback(view.playback, busy: busy)
         soundCheckbox.isEnabled = view.isPresent
+        soundNameLabel.textColor = view.isPresent ? .labelColor : .disabledControlTextColor
         soundCheckbox.state = view.soundOn ? .on : .off
         networkCheckbox.isHidden = !view.offersNetwork
         networkLabel.isHidden = !view.offersNetwork
@@ -910,7 +1344,7 @@ final class SettingsPanel: NSView {
         workshopPresetsButton.isEnabled = view.canSearchPresets && !busy
         let names = view.presets.map(\.name)
         if names != shownPresets { rebuildLoadMenu(names) }
-        for button in [loadPresetButton, savePresetButton, applyToAllButton, shareButton, resetAllButton] as [NSControl] {
+        for button in [loadPresetButton, savePresetButton, applyToAllButton, shareButton, resetAllButton, presetsMoreButton] as [NSControl] {
             button.isEnabled = view.isPresent && !busy
         }
         presetsLabel.stringValue = names.isEmpty ? Text.presetsNone : Text.presetsSaved(names)
@@ -934,6 +1368,7 @@ final class SettingsPanel: NSView {
                     guard let self, let itemID = self.shownItemID else { return }
                     self.onAction?(.setProperty(itemID: itemID, name: name, value: value))
                 }
+                row.icon = "paintpalette.fill"
                 schemeHolder.addArrangedSubview(row)
                 row.widthAnchor.constraint(equalTo: schemeHolder.widthAnchor).isActive = true
                 schemeRow = row
@@ -963,11 +1398,7 @@ final class SettingsPanel: NSView {
             }
             if property.type == "group" {
                 currentGroup = property.name
-                let header = NSButton(title: "", target: self, action: #selector(groupPressed(_:)))
-                header.bezelStyle = .inline
-                header.isBordered = false
-                header.alignment = .left
-                header.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
+                let header = DisclosureButton(title: "", target: self, action: #selector(groupPressed(_:)))
                 header.identifier = NSUserInterfaceItemIdentifier(property.name)
                 header.toolTip = Text.groupCollapsedTip
                 groupButtons[property.name] = header
@@ -990,7 +1421,7 @@ final class SettingsPanel: NSView {
         for (name, header) in groupButtons {
             let open = openGroups.contains(name)
             let label = properties.first { $0.name == name }?.label ?? name
-            header.title = (open ? "▾ " : "▸ ") + label
+            header.render(label, open: open, font: NSFont.systemFont(ofSize: 12, weight: .semibold))
             for member in groupMembers[name] ?? [] { member.isHidden = !open }
         }
     }
@@ -1010,7 +1441,7 @@ final class SettingsPanel: NSView {
     }
 
     private func renderOwnGroup() {
-        ownGroupButton.title = (ownGroupOpen ? "▾ " : "▸ ") + Text.ownRowsGroup
+        ownGroupButton.render(Text.ownRowsGroup, open: ownGroupOpen)
         ownGroupStack.isHidden = !ownGroupOpen || ownGroupButton.isHidden
     }
 
@@ -1073,9 +1504,20 @@ final class SettingsPanel: NSView {
         onAction?(.copyWorkshopLink(itemID: itemID))
     }
 
+    /// 1.1.0: «Отписаться…» in one click (the window asks first); nil: Steam's page, as before.
+    var onUnsubscribe: ((String) -> Void)?
+
     @objc func unsubscribePressed(_ sender: Any?) {
         guard let itemID = shownItemID else { return }
-        onAction?(.unsubscribeInSteam(itemID: itemID))
+        if !isSubscribed, let id = subscribeWorkshopID {
+            onAction?(.workshopSubscribe([id]))
+            return
+        }
+        if let onUnsubscribe {
+            onUnsubscribe(itemID)
+        } else {
+            onAction?(.unsubscribeInSteam(itemID: itemID))
+        }
     }
 
     @objc func authorWorksPressed(_ sender: Any?) {
@@ -1130,4 +1572,20 @@ final class SettingsPanel: NSView {
 
     /// The menu item of the load menu with this title, for the self-test.
     func loadMenuItem(titled title: String) -> NSMenuItem? { loadPresetButton.menu?.items.first { $0.title == title } }
+}
+
+/// A label that acts on a click, with the hand over it (the author's name in the details: a link
+/// rather than a button).
+@MainActor
+final class LinkLabel: NSTextField {
+    var onClick: (() -> Void)?
+
+    override func mouseDown(with event: NSEvent) {
+        guard isEnabled else { return }
+        onClick?()
+    }
+
+    override func resetCursorRects() {
+        if onClick != nil, isEnabled { addCursorRect(bounds, cursor: .pointingHand) }
+    }
 }

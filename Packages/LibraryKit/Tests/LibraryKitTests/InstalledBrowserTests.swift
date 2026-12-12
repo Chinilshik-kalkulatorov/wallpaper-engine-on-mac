@@ -165,6 +165,23 @@ import WEKit
         #expect(shown(["Approved": 1, "Customizable": 1]).isEmpty)
     }
 
+    /// 1.1.1 touch-up (2026-12-11): a hyphen or an apostrophe does not put a wallpaper before
+    /// every other name; quotes and brackets keep their place before the letters (invented titles).
+    @Test func theNameOrderPassesOverHyphensAndApostrophes() {
+        let titles = ["-Tomoe Rei [ some game ] - 4K", "\"Quiet Harbour\"", "(2019) Orchard", "[4k] NeonCity", "Amber Field",
+                      "'Twas a night", "Tangerine", "Zebra", "— Dash first"]
+        var filter = InstalledFilter()
+        filter.sort = .name
+        let order = filter.ordered(titles.enumerated().map { Self.facts("k\($0.offset)", title: $0.element) }).map(\.title)
+        #expect(order == ["\"Quiet Harbour\"", "(2019) Orchard", "[4k] NeonCity", "Amber Field", "— Dash first", "Tangerine",
+                          "-Tomoe Rei [ some game ] - 4K", "'Twas a night", "Zebra"], "\(order)")
+        #expect(InstalledFilter.sortingTitle(" -Tomoe - 4K ") == "Tomoe  4K")
+        // Digits on both sides of a hyphen stay apart: «1920-1080» is not the number 19201080.
+        #expect(InstalledFilter.sortingTitle("Clock 1920-1080") == "Clock 1920 1080")
+        let numbers = filter.ordered([Self.facts("a", title: "Clock 1920-1080"), Self.facts("b", title: "Clock 300")]).map(\.title)
+        #expect(numbers == ["Clock 300", "Clock 1920-1080"], "\(numbers)")
+    }
+
     @Test func theSixOrdersAndTheirDirection() {
         let a = Self.facts("a", favourite: true, size: 10, score: 3, subscribed: 300, updated: 30, title: "яблоко")
         let b = Self.facts("b", size: 30, score: nil, subscribed: 100, updated: 20, title: "Арбуз")
@@ -252,6 +269,66 @@ import WEKit
         #expect(placeholder.tags.isEmpty && placeholder.starRating == nil && placeholder.updatedAt != 99_999 && !placeholder.filesPresent && placeholder.typeTag == nil)
         #expect(facts["stock-deep_space"]?.sourceTag == "Official" && facts["stock-deep_space"]?.ratingTag == "Everyone")
         #expect(facts["local-page"]?.sourceTag == "Local" && facts["local-page"]?.typeTag == "Web")
+    }
+
+    @Test func aWallpaperForAPortraitDisplayIsNotListedButKept() throws {
+        let scratch = Scratch()
+        defer { scratch.remove() }
+        let store = try library(scratch)
+        // 1.1.1 touch-up (the owner's word): a phone wallpaper is hidden everywhere; its files stay.
+        var phone = WorkshopFileDetails(workshopID: "3000000002", result: 1, fetchedAt: 2)
+        phone.tags = ["Video", "Nature", "Portrait 1080 x 1920"]
+        try store.saveMetadata([phone])
+        let facts = try store.installedFacts()
+        #expect(facts.count == 6 && facts.first { $0.key == "3000000002" }?.isPortrait == true && facts.filter(\.isPortrait).count == 1)
+        let listing = try store.installedListing(InstalledQuery())
+        #expect(!listing.items.map(\.key).contains("3000000002") && listing.totalCount == 5 && listing.filteredCount == 5, "\(listing.items.map(\.key))")
+        #expect(try store.installedListing(InstalledQuery(text: "city")).filteredCount == 0)
+        #expect(WorkshopFilterDefaults.isPortrait("Portrait Standard Definition") && !WorkshopFilterDefaults.isPortrait("1920 x 1080"))
+        // Review fix: a file gone from the Workshop keeps its portrait mark, and stays hidden: it
+        // was a phone wallpaper (result 1, its tags), then its author deleted it (result 9).
+        var listed = WorkshopFileDetails(workshopID: "3000000004", result: 1, fetchedAt: 3)
+        listed.tags = ["Scene", "Portrait 720 x 1280"]
+        try store.saveMetadata([listed])
+        try store.saveMetadata([WorkshopFileDetails(workshopID: "3000000004", result: 9, fetchedAt: 4)])
+        let after = try store.installedFacts()
+        #expect(after.first { $0.key == "3000000004" }?.isPortrait == true && after.first { $0.key == "3000000004" }?.starRating == nil)
+        #expect(try store.installedListing(InstalledQuery()).totalCount == 4)
+        // The hidden Portrait boxes make no filter, here and in the Workshop's.
+        var filter = InstalledFilter()
+        filter.resolutiontags["Portrait 1080 x 1920"] = false
+        #expect(!filter.isFiltering)
+        filter.resolutiontags["1920 x 1080"] = false
+        #expect(filter.isFiltering)
+        var workshop = WorkshopFilter.defaults
+        workshop.set("Portrait 1080 x 1920", in: .resolution, on: false)
+        #expect(!workshop.isFiltered && workshop.excludedTags(ageGateConfirmed: true) == WorkshopFilter.defaults.excludedTags(ageGateConfirmed: true))
+    }
+
+    @Test func aSavedPlaylistIsAPlaceAndItsWallpapersLeaveTheMainOne() throws {
+        let scratch = Scratch()
+        defer { scratch.remove() }
+        let store = try library(scratch)
+        // 1.1.1 touch-up (the owner's word): a wallpaper put into a playlist leaves «Главная»; it
+        // can be in two playlists; «Все обои» keeps everything.
+        _ = try store.createPlaylist(name: "Море")
+        _ = try store.addToPlaylist(.saved("Море"), keys: ["3000000001", "stock-deep_space"])
+        _ = try store.createPlaylist(name: "Ночь")
+        _ = try store.addToPlaylist(.saved("Ночь"), keys: ["stock-deep_space"])
+        let main = try store.installedListing(InstalledQuery(outsidePlaylists: true))
+        #expect(Set(main.items.map(\.key)) == ["3000000002", "3000000003", "3000000004", "local-page"] && main.totalCount == 4)
+        let sea = try store.installedListing(InstalledQuery(playlist: "Море"))
+        #expect(Set(sea.items.map(\.key)) == ["3000000001", "stock-deep_space"] && sea.totalCount == 2)
+        #expect(try store.installedListing(InstalledQuery(playlist: "ночь")).items.map(\.key) == ["stock-deep_space"], "the case of a name does not count")
+        #expect(try store.installedListing(InstalledQuery(playlist: "Нет такого")).totalCount == 0)
+        #expect(try store.installedListing(InstalledQuery()).totalCount == 6)
+        // A display's own playlist (the strip) takes nothing out of «Главная».
+        _ = try store.addToPlaylist(.display("display-1"), keys: ["3000000002"])
+        #expect(try store.installedListing(InstalledQuery(outsidePlaylists: true)).totalCount == 4)
+        // Taken out of «Море», a wallpaper in no other playlist is back on «Главная».
+        _ = try store.removeFromPlaylist(.saved("Море"), keys: ["3000000001", "stock-deep_space"])
+        let after = try store.installedListing(InstalledQuery(outsidePlaylists: true))
+        #expect(after.totalCount == 5 && after.items.map(\.key).contains("3000000001") && !after.items.map(\.key).contains("stock-deep_space"))
     }
 
     @Test func aPageShowsWhatTheStateLeavesInItsOrder() throws {

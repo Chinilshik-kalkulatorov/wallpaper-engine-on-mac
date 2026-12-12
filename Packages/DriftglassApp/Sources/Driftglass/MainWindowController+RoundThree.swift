@@ -77,13 +77,19 @@ extension MainWindowController {
         })
     }
 
-    /// The window's appearance from «Оформление окна» of the wizard.
+    /// The window's appearance from «Оформление окна» of the wizard, and since 1.1.0 the skin
+    /// (MainWindowController+Look.swift).
     func applyTheme() {
-        guard live else { return }
+        applyLook()
+    }
+
+    /// The appearance «Оформление окна» asks for (a live run only: the self-test keeps the system's).
+    var themeAppearance: NSAppearance? {
+        guard live else { return nil }
         switch model.windowState.theme {
-        case "light": window.appearance = NSAppearance(named: .aqua)
-        case "dark": window.appearance = NSAppearance(named: .darkAqua)
-        default: window.appearance = nil
+        case "light": return NSAppearance(named: .aqua)
+        case "dark": return NSAppearance(named: .darkAqua)
+        default: return nil
         }
     }
 

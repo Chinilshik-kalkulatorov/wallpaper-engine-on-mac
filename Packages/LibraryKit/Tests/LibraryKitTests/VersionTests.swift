@@ -4,13 +4,13 @@ import LibraryCLI
 @testable import LibraryKit
 
 /// The version of LibraryKit's two programs (docs/02-architecture.md, "Increment 11 contract",
-/// "Versions"): 1.0.0, with the round in a round build.
+/// "Versions"; 1.1.1 since the increment 13 contract), with the round in a round build.
 @Suite struct VersionTests {
     @Test func theVersionIsOnePointZeroWithItsRound() {
-        #expect(LibraryBuild.version == "1.0.0")
-        // The release (round 3's bundle stage): no round, `--version` prints the plain 1.0.0.
+        #expect(LibraryBuild.version == "1.1.1")
+        // The release 1.1.1 (contract of increment 13): no round, `--version` prints the plain 1.1.1.
         #expect(LibraryBuild.round == "", "the release build carries no round")
-        #expect(LibraryBuild.text == "1.0.0")
+        #expect(LibraryBuild.text == "1.1.1")
     }
 
     @Test func theLibraryToolPrintsItsVersionWithoutOpeningALibrary() async {

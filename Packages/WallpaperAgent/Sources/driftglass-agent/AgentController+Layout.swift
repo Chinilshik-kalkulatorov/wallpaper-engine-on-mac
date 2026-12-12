@@ -76,7 +76,7 @@ extension AgentController {
         if !ignoreDisplaySleep, !displays.isEmpty, displays.allSatisfy({ DisplayInfo.isAsleep($0.physicalID) }) { reasons.insert(.displayAsleep) }
         let session = DisplaySession(display: description, panes: displays, spanned: true, spanMaximumSide: spanMaximumSide,
                                      level: levelValue, frameRate: rules.fps, sceneScale: rules.effectiveSceneScale,
-                                     pauseWhenCovered: rules.pauseWhenCovered, initialReasons: reasons, ignoreOcclusion: ignoreOcclusion,
+                                     coverAction: rules.whenCovered, initialReasons: reasons, ignoreOcclusion: ignoreOcclusion,
                                      log: log, makeRenderer: rendererFactory())
         configure(session)
         log.write("span: \(displays.count) display(s) (\(displays.map { String($0.id) }.joined(separator: ", "))), box "

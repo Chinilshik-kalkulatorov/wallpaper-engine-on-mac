@@ -5,7 +5,7 @@
 /// its round in `--version` and in the first line of the agent's log. `round` is empty in the
 /// build that is installed.
 public enum AgentBuild {
-    public static let version = "1.0.0"
+    public static let version = "1.1.1"
     /// "r1", "r2", or "" for the release.
     public static let round = ""
 

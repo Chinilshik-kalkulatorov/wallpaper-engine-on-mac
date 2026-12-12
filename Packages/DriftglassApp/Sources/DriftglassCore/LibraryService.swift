@@ -49,7 +49,10 @@ public struct LibraryEnvironment: Sendable {
         if let named = environment[steamRootVariable], named.hasPrefix("/") {
             steamRoot = URL(fileURLWithPath: named, isDirectory: true).standardizedFileURL
         }
-        return LibraryEnvironment(libraryRoot: paths.libraryRoot, steamRoot: steamRoot)
+        var made = LibraryEnvironment(libraryRoot: paths.libraryRoot, steamRoot: steamRoot)
+        // 1.1.0: pages and thumbnails are kept on disk, so a start from the Steam row is not cold.
+        made.catalogConfiguration.diskCache = WorkshopDiskCache(directory: paths.workshopCacheDirectory)
+        return made
     }
 }
 
@@ -640,8 +643,11 @@ public final class LibraryService: @unchecked Sendable {
             // A collection that was deleted meanwhile narrows nothing (the model then drops it
             // from the filter and reads again).
             let collection = try filter.collection.flatMap { name in try store.collections().contains { $0.name == name } ? name : nil }
+            // 1.1.1 touch-up: the place (a playlist that is gone holds nothing; the model then
+            // goes back to «Главная»).
             let listing = try store.installedListing(InstalledQuery(filter: installed.filter, text: text.isEmpty ? nil : text,
                                                                     favouritesOnly: filter.favouritesOnly, collection: collection,
+                                                                    playlist: filter.place.playlistName, outsidePlaylists: filter.place == .main,
                                                                     page: installed.page, perPage: installed.perPage))
             let withSettings = try store.keysWithSettings()
             var entries = listing.items.map { LibraryService.entry($0, store: store, hasSavedSettings: withSettings.contains($0.key)) }

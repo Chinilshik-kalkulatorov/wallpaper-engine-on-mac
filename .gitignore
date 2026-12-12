@@ -45,3 +45,4 @@ vendor/_signing/
 *.acf
 .swiftpm/
 xcuserdata/
+!content/test-clips/

@@ -35,6 +35,9 @@ final class AgentController: NSObject, NSMenuDelegate {
     /// The global monitor for the left mouse button; installed only while the rule `clicks` is
     /// on and a wallpaper that takes clicks is playing (`updateClickMonitor`).
     var clickMonitor: Any?
+    /// 1.1.1: while the desktop icons are covered (the rule `hideIcons`) the wallpaper windows
+    /// take the clicks themselves, and the global monitor sees none of them; this one does.
+    var localClickMonitor: Any?
     /// What became of the presses so far (`state.clicks`).
     var clickCounts = ClickState()
     /// The display whose wallpaper took the press that is still down.
@@ -328,6 +331,18 @@ final class AgentController: NSObject, NSMenuDelegate {
         // replacing it; --no-restore only skips showing it. First, because the rules shape the
         // displays' sessions (and the rule `safeMode` the restore guard).
         let loaded = loadPersistedState()
+        // 1.1.0 (contract rule 3): saved rules are moved once to the new defaults (another
+        // application focused or covering the desktop: run; full screen: hold the picture, keep
+        // the sound). The mark in the state makes it happen once.
+        if persisted.soundRulesMigration == nil {
+            let hadRules = persisted.rules != nil
+            let changed = persisted.migrateSoundRules()
+            if hadRules {
+                log.write("rules: moved once to the defaults of 1.1.0 (sound wins over a covered desktop): "
+                    + (changed.isEmpty ? "they were those already" : "changed \(changed.joined(separator: ", "))"))
+                save()
+            }
+        }
         rules = persisted.rules ?? AgentRules()
         appRules = persisted.appRules ?? []
         if let sceneScaleOverride { rules.sceneScale = sceneScaleOverride }
@@ -439,6 +454,8 @@ final class AgentController: NSObject, NSMenuDelegate {
         pointerTimer = nil
         if let clickMonitor { NSEvent.removeMonitor(clickMonitor) }
         clickMonitor = nil
+        if let localClickMonitor { NSEvent.removeMonitor(localClickMonitor) }
+        localClickMonitor = nil
         pressedSession = nil
         powerMonitor.stop()
         stopPlaybackRules()
@@ -573,6 +590,7 @@ final class AgentController: NSObject, NSMenuDelegate {
     /// The callbacks every session of the agent's own displays gets.
     func configure(_ session: DisplaySession) {
         session.setQuality(rules.quality)
+        session.setIconCover(iconCoverLevel)
         session.onPlaybackChange = { [weak self] in self?.updatePointerForwarding() }
         session.setAudioFeed(audioHub.feed)
         session.onSeenChange = { [weak self, weak session] seen in
@@ -583,6 +601,10 @@ final class AgentController: NSObject, NSMenuDelegate {
             guard let self, let session else { return }
             self.wallpaperLost(on: session, key: key, failure: failure)
         }
+        // 1.1.0: `pause-picture` keeps a wallpaper with sound playing and holds one without.
+        session.onSoundChange = { [weak self] in
+            self?.evaluatePlaybackRules(reason: "a wallpaper began or ended to play sound")
+        }
     }
 
     /// A session for one display, with nothing shown yet.
@@ -590,7 +612,7 @@ final class AgentController: NSObject, NSMenuDelegate {
         var reasons = globalPolicy.globalReasons
         if !ignoreDisplaySleep, DisplayInfo.isAsleep(display.physicalID) { reasons.insert(.displayAsleep) }
         let session = DisplaySession(display: display, level: levelValue, frameRate: rules.fps,
-                                     sceneScale: rules.effectiveSceneScale, pauseWhenCovered: rules.pauseWhenCovered,
+                                     sceneScale: rules.effectiveSceneScale, coverAction: rules.whenCovered,
                                      initialReasons: reasons, ignoreOcclusion: ignoreOcclusion,
                                      log: log, makeRenderer: rendererFactory())
         configure(session)
@@ -820,8 +842,44 @@ final class AgentController: NSObject, NSMenuDelegate {
             log.write("clicks: no longer watching the mouse button ("
                 + (rules.clicks ? "no wallpaper that takes clicks is playing" : "the rule clicks is off") + ")")
         }
+        // 1.1.1: the clicks on the wallpaper windows themselves, while they cover the icons.
+        let wantedLocal = wanted && iconCoverLevel != nil
+        if wantedLocal, localClickMonitor == nil {
+            localClickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseUp]) { [weak self] event in
+                let down = event.type == .leftMouseDown
+                let window = event.windowNumber
+                let said = event.locationInWindow
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.mouseButton(down: down, atScreenLocation: NSEvent.mouseLocation,
+                                     source: .monitor(eventWindow: window, eventLocation: said))
+                }
+                return event
+            }
+        } else if !wantedLocal, let monitor = localClickMonitor {
+            NSEvent.removeMonitor(monitor)
+            localClickMonitor = nil
+        }
         // A press whose wallpaper stopped playing gets no release any more.
         if let pressed = pressedSession, !wanted || !pressed.takesClicks { endPress(.cancel, atScreenLocation: pointerLocation) }
+    }
+
+    // MARK: Desktop icons (1.1.1)
+
+    /// The level just above the Finder's desktop icons while the rule `hideIcons` is on, nil
+    /// otherwise (and always for windows a test hides below the desktop picture). Every window of
+    /// an application stays above it; the Finder and its settings are not touched.
+    var iconCoverLevel: Int? {
+        guard rules.hideIcons, !hiddenWindows else { return nil }
+        return Int(CGWindowLevelForKey(.desktopIconWindow)) + 1
+    }
+
+    /// Puts every wallpaper window at the level the rule `hideIcons` asks for now.
+    func applyIconCover() {
+        let level = iconCoverLevel
+        for session in sessions.values.sorted(by: { $0.displayID < $1.displayID }) { session.setIconCover(level) }
+        log.write(level == nil ? "desktop icons: shown (the wallpaper is behind them)"
+            : "desktop icons: covered by the wallpaper (level \(level!)); the Finder is not touched")
     }
 
     /// Where a press or a release came from.
@@ -1636,6 +1694,15 @@ final class AgentController: NSObject, NSMenuDelegate {
                                        properties: properties)
         wallpaper.optionChanges = wanted.options
         wallpaper.clearStorage = item.kind == .web && wanted.resetStorage
+        // 1.1.0 (contract rule 3): whether the scene has a sound layer decides whether a rule
+        // with the action `pause-picture` keeps it playing for its sound or holds it.
+        if item.kind == .scene {
+            let payload = item.payload
+            let sceneFile = item.project?.file
+            wallpaper.declaresSound = await Task.detached(priority: .utility) {
+                SceneSound.declares(payload: payload, sceneFile: sceneFile)
+            }.value
+        }
         return .success(wallpaper)
     }
 
@@ -1813,9 +1880,11 @@ final class AgentController: NSObject, NSMenuDelegate {
             return nil
         case "sound-on", "sound-off":
             return await setMuted(action == "sound-off", display: nil)
+        case "hide-icons", "show-icons":
+            return await setRules(RuleChanges(hideIcons: action == "hide-icons"))
         case "next":
             return await stepPlaylists(.next, display: nil)
-        case "help", "show-installed", "show-screensaver", "show-workshop", "show-settings":
+        case "show-installed", "show-screensaver", "show-workshop", "show-settings":
             guard let wanted = StatusMenu.opening(action: action, appBundle: appBundle) else {
                 return Failure(.notFound, "the agent does not run from an application bundle, so there is no window to open")
             }

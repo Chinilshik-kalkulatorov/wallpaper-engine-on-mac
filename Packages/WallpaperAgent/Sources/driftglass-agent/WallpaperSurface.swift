@@ -51,7 +51,8 @@ enum DisplayInfo {
         let panel = panelPixels(of: id).map { PixelSize(width: Int($0.width), height: Int($0.height)) }
         return DisplayDescription(id: id, uuid: uuid(of: id), name: screen.localizedName, frame: DisplayFrame(screen.frame),
                                   backingScale: screen.backingScaleFactor, panelPixels: panel,
-                                  main: CGDisplayIsMain(id) != 0, builtin: CGDisplayIsBuiltin(id) != 0)
+                                  main: CGDisplayIsMain(id) != 0, builtin: CGDisplayIsBuiltin(id) != 0,
+                                  maximumFramesPerSecond: screen.maximumFramesPerSecond > 0 ? screen.maximumFramesPerSecond : nil)
     }
 }
 
@@ -67,7 +68,12 @@ extension DisplayFrame {
 /// the screensaver of a real agent (increment 7): while it shows, one of its windows may be the key
 /// window (`acceptsKeyboard`), so that the keys the owner presses reach the agent, not the
 /// application below, and are swallowed there without a sound.
-final class WallpaperWindow: NSWindow {
+///
+/// 1.1.1: a panel that does not activate the agent when it is clicked. While the wallpaper covers
+/// the desktop icons (the rule `hideIcons`) the window takes the clicks on the desktop; the
+/// application in front stays in front and keeps its menu bar, as on a desktop without icons.
+/// (The screensaver activates the agent itself.)
+final class WallpaperWindow: NSPanel {
     /// True only while a real agent's screensaver shows (never in a test agent).
     var acceptsKeyboard = false
 
@@ -157,7 +163,9 @@ final class WallpaperSurface {
     init(panes descriptions: [(display: CGDirectDisplayID, frame: NSRect, name: String)], box: NSRect, level: Int, role: String = "Wallpaper") {
         self.box = box
         panes = descriptions.map { description in
-            let window = WallpaperWindow(contentRect: description.frame, styleMask: .borderless, backing: .buffered, defer: false)
+            let window = WallpaperWindow(contentRect: description.frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+            window.isFloatingPanel = false
+            window.becomesKeyOnlyIfNeeded = false
             let hostView = NSView(frame: NSRect(origin: .zero, size: description.frame.size))
             hostView.wantsLayer = true
             hostView.layer?.backgroundColor = CGColor(gray: 0, alpha: 1)

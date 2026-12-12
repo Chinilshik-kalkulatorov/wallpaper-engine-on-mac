@@ -25,6 +25,12 @@ about them, and what he wants but does not have yet.
 - The command `driftglass-library`.
 - The row helper `driftglass-steamrow`: the only program of the project that writes into a Steam
   folder, and only two files there (`SteamRowGate`).
+- 1.1.0: the subscribe helper `driftglass-steamugc` (one click through his Steam client), the
+  launcher that closes the window on Steam's «ЗАКРЫТЬ», and the Workshop's disk cache, picture lane
+  and first frames (see "1.1.0").
+- 1.1.1: the row keeps itself: the lock of every patch, the keeper `driftglass-steamrow watch`, its
+  launchd job `driftglass-steamrow service`, its settings and log, and the running applications of
+  the content log (see "1.1.1").
 
 **No real Wallpaper Engine content and no real Steam download has been through this code.** There
 is none on the development Mac. Everything is tested on synthetic folders, pages and API replies;
@@ -35,7 +41,8 @@ the parts that rest on descriptions instead of observation are listed under "Not
 | `LibraryKit` | library | Store, import, Steam bridge, Workshop client and catalogue, wanted lists. Depends on `WEKit` and the system SQLite |
 | `LibraryCLI` | library | The commands of `driftglass-library`, callable in-process (the tests use this) |
 | `driftglass-library` | executable | The command-line tool |
-| `driftglass-steamrow` | executable | The row helper (`status`, `patch`, `unpatch`); goes into `Contents/Helpers` of the bundle |
+| `driftglass-steamrow` | executable | The row helper (`status`, `patch`, `unpatch`; since 1.1.1 `watch` and `service`); goes into `Contents/Helpers` of the bundle |
+| `driftglass-steamugc` | executable | The subscribe helper (1.1.0); goes into `Contents/Helpers`, signed with `steamugc.entitlements` |
 | `LibraryKitTests` | tests | Swift Testing, synthetic fixtures, no network |
 
 ## Building and running
@@ -1046,7 +1053,11 @@ the package spells them):
 ```
 driftglass-steamrow status|patch|unpatch [--steam-root <path>] [--if-needed] [--json]
                     [--support-dir <path>] [--bundle <path>]          (the last two are additions)
+driftglass-steamrow watch …  |  driftglass-steamrow service …       (1.1.1, see "1.1.1")
 ```
+
+Since 1.1.1 `patch` and `unpatch` hold the lock `<support>/steam-backup/patch.lock`, and `status`
+takes none (see "1.1.1", "The lock").
 
 One JSON object on one line on standard output, always with these eight names:
 
@@ -1125,11 +1136,13 @@ Exit codes: 0 for `ok`, `already`, `patched`, `unpatched`; 3 `steam-running`; 4 
   through that folder (`openat`, `renameat`, `unlinkat`). A linked folder anywhere on the way
   (`steamapps`, `common`, the install folder, `appcache`) is refused for a write and for the
   delete of the launcher alike; a link under either file name is not followed.
-- **The launcher text** (`SteamRowGate.launcherText(bundle:openTool:)`) belongs to the helper. It
-  starts `/usr/bin/open -W -a <bundle> --args --show installed` in the background and waits. On
-  TERM or INT (Steam's «ЗАКРЫТЬ») it starts `<bundle>/Contents/MacOS/Driftglass --quit-window`,
-  waits for `open` to end until a deadline 10 s ahead by the clock (`/bin/date +%s`), ends `open`
-  when it is still there, and exits 0. `<bundle>` is `--bundle`, else the bundle that
+- **The launcher text** (`SteamRowGate.launcherText(bundle:contentLog:openTool:)`, 1.1.0) belongs
+  to the helper. It starts `/usr/bin/open -W -a <bundle> --args --show installed` in the background
+  and follows `<Steam root>/logs/content_log.txt` from its end; on «AppID 431960 state changed :
+  …Terminating» (Steam's «ЗАКРЫТЬ», which sends no signal) or on TERM or INT it starts
+  `<bundle>/Contents/MacOS/Driftglass --quit-window`, waits for `open` to end until a deadline 10 s
+  ahead by the clock (`/bin/date +%s`), ends `open` with KILL when it is still there, and exits 0
+  (see "1.1.0"). `<bundle>` is `--bundle`, else the bundle that
   holds the helper (`<bundle>/Contents/Helpers/driftglass-steamrow`), else
   `/Applications/Driftglass.app`.
 - **The interlock.** `patch` and `unpatch` on the real Steam folder of the account are refused
@@ -1141,8 +1154,8 @@ Exit codes: 0 for `ok`, `already`, `patched`, `unpatched`; 3 `steam-running`; 4 
   keeps its backups in the agent's throw-away folder), else
   `~/Library/Application Support/Driftglass`; `patch` and `unpatch` of a root that is not the real
   one are refused when that resolves to the application's own folder.
-  `DRIFTGLASS_STEAMROW_TEST_RUNNING=0|1` stands in for the look at the process table, and only for
-  a root that is not the real one.
+  `DRIFTGLASS_STEAMROW_TEST_RUNNING=0|1` (since 1.1.1 also the path of a file of clients) stands in
+  for the look at the process table, and only for a root that is not the real one.
 
 From Swift: `SteamRowGate(SteamRowGate.Configuration(steamRoot:supportDirectory:bundle:)).status()`,
 `.patch()`, `.unpatch()` return a `SteamRowReport` (`exitCode`, `json`);
@@ -1177,7 +1190,7 @@ catalogue that touches the network:
 |---|---|
 | GET `steamcommunity.com`, POST `api.steampowered.com`, pictures from hosts ending in `steamusercontent.com`, `steamstatic.com`, `akamaihd.net` | `WorkshopRequestRules.check`: three kinds of request (`page`, `api`, `picture`), each with its host; https only, no port but 443, no user in the address. Anything else is `.refused` before a request is made. `WorkshopMemoryTransport` applies the same check, so the tests prove what the catalogue asks for |
 | signed out, no cookie store | an ephemeral session with `httpCookieStorage = nil`, `httpShouldSetCookies = false`, accept policy `.never`, no credential storage, no cache; every request with `httpShouldHandleCookies = false`. No key, no account, no header but a generic browser `User-Agent`, `Accept-Language: en` and, for the POST, the form's content type |
-| at most one request a second | one pacer for the whole transport: the starts of two attempts are at least `pacingSeconds` (1) apart, a retry included. A page or API request goes before waiting pictures. The session follows no redirect by itself: a redirect inside the allowed host is asked for as a request of its own, which waits its turn and counts against `requestBudget` (at most 3 per request, then `unavailable`) |
+| at most one request a second (pages and API; pictures since 1.1.0: 6 at a time per host, see "1.1.0") | the page lane: the starts of two attempts are at least `pacingSeconds` (1) apart, a retry included, the most urgent first. The session follows no redirect by itself: a redirect inside the allowed host is asked for as a request of its own, which waits its turn and counts against `requestBudget` (at most 3 per request, then `unavailable`) |
 | 20 s limit | per attempt, from its start to its last byte |
 | 4 attempts on 429 and 5xx | waits of 2, 4, 8 s or the server's `Retry-After` (at most 60 s). Every other status and every network error fails at once |
 | 16 MiB a page, 8 MiB a picture | counted while the reply arrives; the transfer is cancelled at the limit and not tried again |
@@ -1206,7 +1219,9 @@ query at a time).
 
 - **Memory.** A page that was read is served from memory for `cacheSeconds` (600): `fromCache` is
   true then. `refresh: true` asks Steam again («Перезагрузка»). A failure is never kept. At most 120
-  pages and 24 MiB of pictures are held; the oldest go first. Nothing is written to disk.
+  pages and 24 MiB of pictures are held; the oldest go first. Since 1.1.0 a `diskCache` in the
+  configuration keeps pages and pictures on disk as well (see "1.1.0"); without one nothing is
+  written to disk.
 - **`browse`** → `WorkshopBrowsePage {query, address, currentPage, totalPages (≤ 1000), totalCount,
   items, ignoredParameters, fetchedAt, fromCache}`; `reachesSteamLimit` (more results than the 1000
   pages Steam serves; `WorkshopBrowsePage.steamLimitText`), `isEmpty` (`emptyText`).
@@ -1928,7 +1943,620 @@ profiles apprules [list] | add --app B [--name N] [--condition C] [--action A] [
 profiles wizard [show] | profiles wizard set on|off                         {"shown": bool}
 ```
 
+## 1.1.0: one-click subscribe, «ЗАКРЫТЬ» that closes, the Workshop at once
+
+Basis: docs/02-architecture.md, "Increment 12 contract: 1.1.0", and the research of 2026-12-09
+(steam, workshop). What changed in this package, and the interfaces the window codes against.
+
+### `driftglass-steamugc` (rule 1: Steamworks under app 431960, subscribe and unsubscribe only)
+
+A new executable product, for `Contents/Helpers` of the bundle. Files: `SteamUGC.swift` (the
+result, the library protocol, the loader, the session, the command line), `SteamUGCClient.swift`
+(what the window calls), `Sources/driftglass-steamugc/main.swift` and
+`Sources/driftglass-steamugc/steamugc.entitlements`.
+
+```
+driftglass-steamugc subscribe|unsubscribe|state <id>... [--follow <id>] [--json]
+driftglass-steamugc count|subscribed [--json]          how many items the account subscribes to
+driftglass-steamugc subscribed <id>... [--json]         the same as state
+driftglass-steamugc --version                           "driftglass-steamugc 1.0.0" (LibraryBuild.text)
+```
+
+An id is 1 to 20 digits, not 0, within 64 bits; a repeated id is asked once. One JSON object per
+line on standard output, every name always written (null when missing), keys sorted:
+
+```
+{"bytesDownloaded":0,"bytesTotal":52000000,"count":null,"detail":null,"eresult":1,"id":"3900000101","initMs":34,
+ "result":"ok","state":{"downloading":false,"installed":false,"legacy":false,"needsUpdate":false,"pending":true,"raw":33,"subscribed":true}}
+```
+
+| `result` | exit | When |
+|---|---|---|
+| `ok` | 0 | done; for `subscribe`/`unsubscribe` Steam's EResult was 1 |
+| `failed` | 1 | a usage error (`detail` starts with `usage`), a call handle of 0, a failed call, a result of the wrong size, an EResult other than 1 (`eresult`, 15 is Access Denied), an answer for another id |
+| `steam-not-running` | 3 | no `steam_osx` process, or the process table cannot be read; the helper never starts Steam |
+| `library-missing` | 4 | no `libsteam_api.dylib` at `<Steam root>/Steam.AppBundle/Steam/Contents/MacOS/Frameworks/Steam Helper.app/Contents/MacOS/`, or `dlopen` failed |
+| `library-untrusted` | 4 | it is a link or not a regular file, its signature does not satisfy `anchor apple generic and certificate leaf[subject.OU] = "MXGJJ98X76"`, or it changed between the check and the load |
+| `interface-missing` | 4 | one of the 13 names below is not exported, or `SteamUGC_v021`/`SteamUtils_v011` gave no interface |
+| `init-failed` | 5 | `SteamAPI_InitFlat` answered 1, 2 or 3; `detail` has its meaning and Steam's message |
+| `timeout` | 6 | a subscribe or unsubscribe not completed within 20 s |
+| `not-allowed` | 1 | the real library, from a helper that is not `/Applications/<name>.app/Contents/Helpers/…` and without `DRIFTGLASS_STEAMUGC_ALLOW_REAL=1` |
+
+With several ids the exit code is that of the first line that was not `ok`. A refusal before the
+session (the last six rows, a usage error) is one line without an id.
+
+- **Order of one run.** Command line; a running client; the interlock; the file (`lstat`, regular,
+  no link); the signature (`SecStaticCodeCreateWithPath` + `SecStaticCodeCheckValidity` with the
+  requirement above; library validation is off for this helper, so it checks Valve's signature
+  itself); the same device and inode again; `setenv SteamAppId=431960`, `SteamGameId=431960`;
+  `dlopen(RTLD_NOW | RTLD_LOCAL)`; the inode once more; `dlsym` of
+  `SteamAPI_InitFlat, SteamAPI_Shutdown, SteamAPI_RunCallbacks, SteamAPI_SteamUGC_v021,
+  SteamAPI_SteamUtils_v011, SteamAPI_ISteamUGC_{SubscribeItem, UnsubscribeItem, GetNumSubscribedItems,
+  GetItemState, GetItemDownloadInfo}, SteamAPI_ISteamUtils_{IsAPICallCompleted, GetAPICallResult,
+  GetAPICallFailureReason}` (`SteamUGC.symbolNames`); `SteamAPI_InitFlat`; the command;
+  `SteamAPI_Shutdown` exactly once on every path after a successful init, never after a failed one.
+  `SteamAPI_RestartAppIfNecessary` is never called; no Steam config, token or cookie file is named in
+  these sources (a test reads them for the names).
+- **Subscribe / unsubscribe.** `SubscribeItem(ugc, id)` (0 → `failed`); every 50 ms
+  `SteamAPI_RunCallbacks` and `IsAPICallCompleted`; when done, `GetAPICallResult(utils, call, buf, 12,
+  1313 or 1315, &failed)`: Int32 eResult at 0 and UInt64 id at 4 (macOS packs callbacks by 4),
+  read with `loadUnaligned`. Then `GetItemState` and `GetItemDownloadInfo` go into the line.
+- **`--follow <id>`** after the command, only when every line of the command was `ok` (a refused or
+  timed-out subscribe is not followed: one line, its exit code): a line every 500 ms with the state
+  and bytes, until the item is installed with neither a download nor a pending one (exit 0), when
+  standard input closes (the window keeps a pipe open and closes it to stop; exit 0), or after 30
+  minutes: then a last `timeout` line with the state as it is, exit 6. Steam shows Wallpaper Engine
+  as running while the helper runs.
+- **`state`, `count` and `subscribed` call no Subscribe or Unsubscribe** (tested).
+- **The C functions** are declared as `@convention(c)` types written from the public flat-API
+  names (`DylibSteamUGC`); nothing of Valve's SDK is in the repository.
+- **Signing (for the bundle).** `build-app.sh` should sign it with `--options runtime --identifier
+  local.driftglass.steamugc --entitlements Packages/LibraryKit/Sources/driftglass-steamugc/steamugc.entitlements`
+  (only `com.apple.security.cs.disable-library-validation`, the key the research proved); its
+  entitlement check becomes "the audio helper: audio-input; driftglass-steamugc:
+  disable-library-validation; everything else none". Not done here (not this package).
+
+**What the window calls** (`SteamUGCClient`, a `Sendable` final class):
+
+```swift
+let ugc = SteamUGCClient.inBundle(Bundle.main.bundleURL)          // <bundle>/Contents/Helpers/driftglass-steamugc
+let results = await ugc.subscribe([presetID, baseID])           // [SteamUGCResult], one per id, in order; one Steam session
+let gone = await ugc.unsubscribe([id])
+let states = await ugc.state([id])                               // subscribed, installed, downloading, bytes
+let count = await ugc.count()
+let last = await ugc.follow(id, subscribeFirst: false) { line in … }   // progress every 0.5 s; cancel the task to stop; .ok only when settled
+if results[0].fallsBackToSteamPage { /* open the item's page in Steam as in 1.0.0; show results[0].russianText */ }
+```
+
+- The limit of a run is 30 s for one id plus 20 s for each further one (`limitSeconds`,
+  `perExtraIDSeconds`); `follow` 30 minutes plus 30 s. At the limit, and when the caller's task is
+  cancelled, the helper's standard input is closed, TERM follows after 2 s and KILL after 5 s.
+- `follow` returns `ok` only for a line whose state `isSettled`. With `subscribeFirst`, a subscribe
+  that is not `ok` is returned as it is. A run that ends before the file is settled returns its last
+  line (state and bytes kept) as `timeout` (the helper's 30 minutes or the window's limit) or
+  `failed` (it ended otherwise, a cancelled caller included).
+- `fallsBackToSteamPage` is true for `steam-not-running`, `library-missing`, `library-untrusted`,
+  `interface-missing`, `init-failed` and `not-allowed`; `russianText` is the tile's reason («Steam не
+  запущен», «Steam отказал в доступе к этому файлу», …). A helper that cannot be started is
+  `library-missing` with the reason in `detail`.
+- An invalid id is answered `failed` without starting anything. A preset's base is not subscribed by
+  Steam on its own through this call: the window passes both ids (and asks «Подписаться на оба?»).
+- Tests and the window's self-test replace the process with `SteamUGCHelperRunning`
+  (`run(arguments:limit:line:) async -> SteamUGCHelperExit`).
+
+### The launcher that follows «ЗАКРЫТЬ» (`SteamRowGate`)
+
+```swift
+public static let contentLogRelativePath = "logs/content_log.txt"
+public static func launcherText(bundle: String, contentLog: String, openTool: String = "/usr/bin/open") -> String
+```
+
+The Mac client's «ЗАКРЫТЬ» asks the process it started to terminate as an application
+(`NSRunningApplication`), which a shell script is not, and gives up without a signal; it does write
+«AppID 431960 state changed : …,Terminating,» into `content_log.txt`. The launcher (exact text in
+`SteamRowGate.launcherText`, as the research wrote it) starts `open -W -a <bundle> --args --show
+installed`, follows `<Steam root>/logs/content_log.txt` from its end with `tail -n 0 -F` (a renamed,
+truncated or later-created log is followed too), and on such a line for 431960 runs
+`<bundle>/Contents/MacOS/Driftglass --quit-window`, waits at most 10 s by the clock for `open` to
+end, ends it with KILL when it is still there, ends its own children with KILL and exits 0. ⌘Q ends
+`open` and with it the launcher. TERM and INT still close the window when they arrive; nothing
+depends on them (Steam may start the script with signals blocked).
+
+The gate passes `contentLog: <canonical Steam root>/logs/content_log.txt`; the launcher only reads
+that file, so the "two files only" write rule and its test stand. The 1.0.0 launcher now compares as
+different and the next `driftglass-steamrow patch` (the agent runs it at its start) replaces it by
+temporary file and rename, also while Steam runs; a launcher that is running keeps its old text.
+
+### The Workshop's speed
+
+| File | What it holds |
+|---|---|
+| `WorkshopDiskCache.swift` | `WorkshopDiskCache`: pages and pictures on disk |
+| `GIFFirstFrame.swift` | `GIFFirstFrame`: where a GIF's first frame ends, and the cut |
+| `WorkshopTransport.swift` | `WorkshopRequest.priority` and `firstFrame`; the two lanes; `Range` reading |
+| `WorkshopCatalog.swift` | the disk cache, cache policies, staleness, shared requests in flight, prefetch, picture purposes |
+
+**Rule 6 as built** (the research's proposed wording; the contract's 1.1.0 asks for "parallel picture
+loads within the host limits"):
+
+| Rule | How it is kept |
+|---|---|
+| pages and API: at most one start a second, retries and redirects included | `StartGate` of the page lane, `pacingSeconds` 1 |
+| … in the order interactive, visible, prefetch, revalidate, then of asking | the lane hands the next start to the most urgent waiting request |
+| pictures: at most 6 at a time per picture host, no pacing by the second | one `StartGate` per host, `picturesPerHost` 6, `picturePacingSeconds` 0; a second `URLSession` with `httpMaximumConnectionsPerHost` 6 |
+| after a 429 or 5xx from a picture host: one at a time and one a second for 60 s, not before `Retry-After` | `StartGate.throttle(for:retryAfter:)`, `pictureThrottleSeconds` 60, `throttledPictureInterval` 1 |
+| a request nobody waits for any more sends nothing | a waiting request whose task is cancelled leaves its lane without a start and is not counted; the catalogue cancels a shared request when its last caller is cancelled |
+| a tile or preview is read only to the end of its first frame | `firstFrame`: `Range: bytes=0-65535`, then twice as much each time, at most 2 MiB (`firstFrameChunkBytes`, `firstFrameMaximumBytes`); a GIF comes back cut behind frame 0 plus `0x3B`; another format comes whole, the rest in one more request; a host answering 200 is read until frame 0 is complete and the transfer is stopped; a `Content-Range` that does not fit is an error |
+| 20 s, 4 attempts on 429/5xx, 16 MiB a page, 8 MiB a picture, sign-in redirects never followed, signed out, no cookies | unchanged |
+
+`startedRequests` counts every attempt of both lanes (every `Range` part too). The live shape check
+(`workshop check`) still paces pictures at 1.5 s per host through `picturePacingSeconds`.
+
+**The disk cache** (`WorkshopDiskCache(directory:limits:lifetimes:now:freeSpace:)`). The window
+passes `WorkshopDiskCache.directory(inCacheDirectory: <support>/cache)` = `<support>/cache/workshop`;
+the files live in its `v1` folder: `pages/<sha256(key)>.json` (`{key, kind, storedAt, value}`, the
+parsed value, never HTML), `pictures/<sha256(address)>.<ext>`, `previews/<sha256(address)>.<ext>`.
+Folders 0700, files 0600, written under a temporary name and renamed; reading moves the access time;
+trimmed least recently used first to 80 % of 16 MiB pages, 160 MiB pictures, 64 MiB previews
+(240 MiB): a folder as soon as a write takes it over its limit (a running byte count per folder,
+set again by each trim), everything with the lifetimes when opened and every 64 writes; a file
+stamped more than 60 s in the future (a clock that was ahead) is deleted when read or trimmed, and a
+page stored less than that in the future counts as stale; nothing is written below 2 GiB free (or when the free space
+cannot be read); a file that does not read back as what it claims is deleted; a cache error never
+fails a request. Lifetimes (fresh: used without asking; usable: shown at once and asked again):
+browse pages, rows, preset queries and collections 10 min / 24 h; item pages and details 1 h /
+7 days; author pages and an author's files 1 h / 24 h; tile pictures 30 days and previews 7 days
+after their last use, never asked again while kept. `removeAll()`, `usage()`, `trim()`,
+`removePicture(address:kind:)`.
+
+**What the window calls** (everything of 1.0.0 stays, with the same meaning):
+
+```swift
+var configuration = WorkshopCatalog.Configuration()
+configuration.diskCache = WorkshopDiskCache(directory: WorkshopDiskCache.directory(inCacheDirectory: paths.cacheDirectory))
+let catalog = WorkshopCatalog.live(configuration: configuration)
+
+if let shown = await catalog.cachedBrowse(query) { /* tiles at once; shown.staleness: .fresh(age:) or .stale(age:) */ }
+let page = try await catalog.browse(query, policy: .normal, priority: shown?.staleness?.isStale == true ? .revalidate : .interactive)
+let page = try await catalog.browse(query, policy: .refresh)                 // «Перезагрузка»
+let next = try await catalog.prefetch(nextQuery)                             // page+1 and its 30 thumbnails at .prefetch; .unavailable, no request, when the held page before it is the last
+let tile = try await catalog.picture(address: item.thumbnailURL!, purpose: .tile, priority: .visible)   // or .prefetch
+let large = try await catalog.picture(address: details.previewURL!, purpose: .preview, priority: .interactive)
+let held = await catalog.cachedPicture(address: address, purpose: .tile)     // memory or disk, no network
+await catalog.forgetPicture(address: address)                               // it did not decode: asked again next time
+let many = await catalog.pictures(addresses, purpose: .tile, priority: .visible)   // (fetched, held, failed)
+let shownDetails = await catalog.cachedDetails(id: id, tile: tile)          // fresh or stale, 7 days
+let details = try await catalog.details(id: id, tile: tile, policy: .normal, priority: .prefetch)   // hover: .prefetch
+let author = try await catalog.author(steamID: creator, page: 1, policy: .normal, priority: .prefetch)
+let heldAuthor = await catalog.cachedAuthor(steamID: creator, page: 1)
+```
+
+- `WorkshopCachePolicy`: `normal` (memory or disk while fresh, else Steam), `refresh` (Steam),
+  `cacheOnly` (held, fresh or stale; else `.unavailable`). The old `refresh: Bool` forms are
+  `normal`/`refresh` at `.interactive`.
+- `WorkshopStaleness` (`network`, `fresh(age:)`, `stale(age:)`, `isStale`, `age`) is set on
+  `WorkshopBrowsePage`, `WorkshopItemDetails` and `WorkshopAuthorPage` (`staleness: WorkshopStaleness?`)
+  when they come from memory or disk; nil when Steam was asked just now. `fromCache` is true for
+  memory and disk alike.
+- **Shared requests.** A second caller of the same page, details, author page or picture while the
+  first is in flight joins it (one request). When every waiting caller is cancelled the request is
+  cancelled; a cancelled caller whose request others still wait for gets its `CancellationError`
+  when the request ends. A joining caller does not raise the request's priority.
+  `requestsInFlight` counts them.
+- **Pictures.** `firstFrameOnly` (true) asks every picture with `firstFrame` and keeps a GIF cut
+  behind its first frame (the catalogue cuts what a transport sends whole). The memory cache keeps
+  24 MiB as before; the disk keeps the rest. `purpose` chooses the disk folder (`.tile` →
+  `pictures`, `.preview` → `previews`). `picture(address:)` is `.tile` at `.visible`.
+- Without a disk cache (`diskCache` nil, the default) the catalogue behaves as in 1.0.0.
+- Related, collections and «Рекомендации» rows use the same memory and disk through `fresh` and
+  `remember`.
+
+**`driftglass-library workshop speed`** `[the options of browse] [--pictures 0..29] [--requests 1..30]
+[--cache <folder>] [--json]`: one browse page (Approved always required) and the first frames of its
+first thumbnails rated Everyone through the real transport, timed (`WorkshopSpeedReport`: page ms,
+each picture's bytes, type, ms and whether it came from the cache, all pictures' ms, requests
+started). Nothing is kept unless `--cache` names a folder for a disk cache; no picture is written
+anywhere else. At most 30 requests (`requestBudget`).
+
+## 1.1.1: the Steam row keeps itself
+
+The LibraryKit part of the increment 13 contract (rules 1 to 5): the lock of every patch, the
+keeper `driftglass-steamrow watch`, its launchd job `driftglass-steamrow service`, its settings and
+log, and the reader of running applications in the content log for «Перезапускать Steam сразу».
+
+| File | What it holds |
+|---|---|
+| `SteamRowGate.swift` | the lock in `patch()` and `unpatch()`, `applicationCacheStamp()`, `SteamRowReport.isRetryable`, `SteamRowCommand.testClients`, `service` and `watch` in the command line |
+| `SteamRowKeeper.swift` | `SteamRowSettings`, `SteamRowLog`, `SteamRowWindowOpener`, `SteamRowKeeper`, `SteamRowWatch` |
+| `SteamRowService.swift` | `SteamRowService`, `SteamRowLaunchctlRunning`, `SystemLaunchctl` |
+| `SteamContentLog.swift` | `SteamContentLog` |
+| `ProcessList.swift` | `ProcessList.Entry`, `ProcessList.processes(named:)` |
+| `Sources/driftglass-steamrow/WatchLoop.swift` | the run loop of `watch`: ticks, sleeps, TERM and INT |
+
+### The lock (rule 2)
+
+`SteamRowGate.patch()` and `unpatch()` hold an exclusive `flock` on
+`<support>/steam-backup/patch.lock` (created when missing, never deleted) for their whole run:
+leftovers, the read, the backup, the write and the read back. Any process that patches through the
+gate (the keeper, the agent's helper, the window's helper) takes the same lock, so two patchers at
+once end with one `patched` and one `already` (one backup). A root that may not be written (the
+interlock; a support folder inside the Steam folder given or inside the account's; a test root
+inside the account's Steam folder) is refused before the lock file is made. The
+lock is waited for at most `Configuration.lockTimeout` (30 s); then the answer is `failed`, `detail`
+"another patch or unpatch held the lock … for more than 30 s; nothing was written", and nothing is
+written. A process that dies releases its lock (the kernel does; tested with a holder killed by
+KILL).
+
+**`status()` takes no lock.** The gate writes by temporary file and rename, so a reader sees a whole
+file; the client may write in place. A file that does not parse is `format-changed` (exit 5), one
+that is missing or cannot be read `failed` (exit 1), both with `changeNumber` null.
+`SteamRowReport.isRetryable` (Swift only, not in the JSON) is true for exactly these:
+`changeNumber == nil && (result == .formatChanged || result == .failed)`. **A caller that gets a
+retryable status asks again 2 s later; only the same answer for an unchanged file
+(`applicationCacheStamp()`, or size and modification time) is final.** From the command line: exit
+5, or exit 1 with `"changeNumber":null`, is retryable in the same way.
+
+### `driftglass-steamrow watch`: the keeper (rules 1, 2, 3, 5)
+
+```
+driftglass-steamrow watch [--steam-root <path>] [--support-dir <path> | --support <path>] [--bundle <path>]
+```
+
+It runs until TERM or INT (it logs `keeper ended: TERM` and exits **0**) or until the setting `keep`
+is off at an event (it logs why and exits **0**). A refused command line prints the helper's usual
+failure object (`"result":"failed"`, `detail`) and exits **1**. It prints nothing else.
+
+- **Where.** Steam root: `--steam-root`, else `DRIFTGLASS_STEAM_ROOT`, else the real one; the real
+  one only from the installed helper (`/Applications/<name>.app/Contents/Helpers/`) or with
+  `DRIFTGLASS_STEAMROW_ALLOW_REAL=1`, exactly as `patch` (else exit 1, `detail` starting
+  `interlock`). `<support>`: `--support-dir`, else `DRIFTGLASS_RUNTIME_DIR`, else
+  `~/Library/Application Support/Driftglass`; a root that is not the real one needs a support folder
+  that is not the application's own (else exit 1). `<bundle>`: `--bundle`, else the bundle that holds
+  the helper, else `/Applications/Driftglass.app`.
+- **Refused at the start, before anything is written** (exit 1): a support folder inside the Steam
+  root given, inside the account's Steam folder or inside `~/Library/LaunchAgents`; a test root inside
+  the account's Steam folder. (Before the review of 1.1.1 such a keeper wrote its lock and log into
+  the Steam root and retried a refused patch every 60 s.)
+- **What it does** (`SteamRowKeeper`, the contract's numbers):
+  - every 2 s one look at the process table (`ProcessList.processes(named: "steam_osx")`, pid and
+    start time); a client run is the oldest `steam_osx` (pid and start time);
+  - **repair**: with no client, a patch (`--if-needed` semantics, under the lock) at its start and at
+    the first look after the last client ended, so within 2 s; at most one attempt in 10 s; after
+    `failed` or `format-changed` again 60 s later while the client stays closed; after
+    `steam-running` again after the 10 s; `patched`, `already` and `not-installed` end the repair
+    until the next client run ends;
+  - **while a client runs**: a `stat` of the application cache every 2 s (`applicationCacheStamp()`);
+    a parse (`status()`) when the stamp changed, once 5 s after a client run was first seen, and once
+    at the keeper's start; a retryable answer is looked at again 2 s later, once per stamp, then only
+    at the next change;
+  - **a reset** (installed, not patched, a change number): the window is told once per client run
+    and change number by `/usr/bin/open -n -a <bundle> --args --steam-row-reset`
+    (`SteamRowWindowOpener`, waited for at most 10 s), unless the settings say `onReset` `nothing`;
+  - **an unreadable process table** counts as a running client of unknown identity: nothing is
+    written, no run starts or ends (logged once).
+- **Settings** (`SteamRowSettings`, `<support>/steamrow-settings.json`, `{"keep": bool, "onReset":
+  "ask|restart|nothing"}`) are read at each event: the start, a client started or ended, before a
+  patch, before telling the window. Absent, unreadable, larger than 64 KiB, a link or not a JSON
+  object: the defaults `true`, `ask`; a member that is absent or of another type takes its default
+  alone. `keep` false: the keeper logs `keep is off in steamrow-settings.json (at <event>): the keeper
+  ends` and exits 0. The window writes the file (`SteamRowSettings.write(supportDirectory:)`, one line
+  `{"keep":true,"onReset":"ask"}` and a line break).
+- **Log** (`SteamRowLog`, `<support>/steamrow.log`): one line per event,
+  `<UTC ISO 8601> <event>`; at most 1,000,000 bytes, then the file becomes `steamrow.log.1` (the older
+  one is replaced) and a new one starts; control characters become spaces, a line is cut at 1000
+  characters. The events: `watch: the account's Steam folder` or `watch: a test Steam folder <path>`;
+  `keeper started, version <v>`; `client started: pid <n>`; `client ended: pid <n>`; `patch:
+  <result>, change <n>, launcher <state> (<detail>)`; `row: installed <b>, patched <b>, change <n>`
+  (when it differs from the last); `status: <result> …; looked at again in 2 s` or `… when the file
+  changes`; `reset found: change <n>, client pid <n>`; `window told: change <n>, onReset <word>`;
+  `window not told: onReset is nothing`; `window could not be told: <why>`; `process table
+  unreadable: …` and `… readable again`; `keep is off …`; `watch: another keeper holds
+  steamrow-watch.lock; waiting for it to end`; `keeper ended: TERM` (or `INT`). No account and
+  nothing of Steam's token files: the keeper reads only what the helper reads.
+- **One keeper per support folder**: `<support>/steamrow-watch.lock` (exclusive `flock`, held for the
+  keeper's life). A second keeper logs that it waits, looks again every 2 s, and ends with 0 on TERM
+  (`keeper ended: TERM (it never ran)`).
+- **Test variables, honoured only for a root that is not the real one**:
+  - `DRIFTGLASS_STEAMROW_TEST_RUNNING`: `0` no client, `1` one client (pid 1, started 0), or (new)
+    the absolute path of a file read at each look: missing, empty or `0` is no client, otherwise
+    each line `<pid> [<started>]` is one (`SteamRowCommand.testClients`). `status`, `patch` and
+    `unpatch` take the file form too.
+  - `DRIFTGLASS_STEAMROW_TEST_OPEN`: an absolute path run instead of `/usr/bin/open` with the same
+    arguments (`-n -a <bundle> --args --steam-row-reset`). **For a root that is not the real one
+    without it, the window is never started** (`window could not be told: a Steam root that is not
+    the real one starts no window (name DRIFTGLASS_STEAMROW_TEST_OPEN)`).
+  - `DRIFTGLASS_STEAMROW_TEST_TIME_SCALE`: a factor above 0 and at most 1 for every interval
+    (0.05: looks every 0.1 s, 0.5 s between attempts, 3 s after a failure).
+
+### `driftglass-steamrow service` (rule 4)
+
+```
+driftglass-steamrow service install|remove|status [--json] [--label <label>] [--support <dir>]
+                    [--launch-agents <dir>] [--steam-root <dir>] [--reload]
+```
+
+- **The real label** `local.driftglass.steamrow` (the default) only with the real folders: no
+  `--support` other than `~/Library/Application Support/Driftglass`, no `--launch-agents` other than
+  `~/Library/LaunchAgents`, no `--steam-root`. **`install` and `remove`** of it only from the
+  installed helper (`SteamRowCommand.isInstalledHelper`); **`status`**, which only reads
+  (`launchctl print`, two `stat`s, the settings), from any helper, so that `tools/app-install.sh
+  --dry-run` can ask the new bundle's helper in `build/` before it is installed. (In Swift the real
+  folders are `Environment.defaultSupportDirectory` and `Environment.launchAgentsDirectory`, whose
+  defaults are those two; tests give folders of their own.)
+- **Test labels** start with `local.driftglass.steamrow.test-` (and have more after it); they need
+  `--support` and `--launch-agents`. Neither may be or lie inside `~/Library/LaunchAgents`, the
+  application's support folder, the account's Steam folder or the `--steam-root` given; `install`
+  needs `--steam-root`, a root that is neither the real one nor inside it, which the job's `watch`
+  is given. Labels hold letters, digits, `.`, `-`, `_`. Anything else is `refused`.
+- **`install`** writes `<support>/launchd/<label>.plist` and the same bytes to
+  `<launch-agents>/<label>.plist`, each only when it is missing or its bytes differ (the window
+  installs at every start; an unchanged login copy is not replaced):
+
+  | Key | Value |
+  |---|---|
+  | `Label` | the label |
+  | `ProgramArguments` | the helper itself (its resolved path) and `watch`; for a test label also `--steam-root <root> --support-dir <support>` |
+  | `RunAtLoad` | true |
+  | `KeepAlive` | `{SuccessfulExit: false}` |
+  | `ProcessType` | `Background` |
+  | `LowPriorityIO` | true |
+  | `LimitLoadToSessionType` | `Aqua` |
+  | `StandardOutPath`, `StandardErrorPath` | `<support>/steamrow-launchd.log` |
+
+  Then `launchctl print gui/<uid>/<label>`: a job loaded with another program path, or with this
+  program but no process (its keeper ended with 0), or any with `--reload`, is booted out first
+  (waited for until launchd no longer knows it, at most 10 s); one loaded with this program and
+  running is left (`already`). Then `launchctl bootstrap gui/<uid> <launch-agents>/<label>.plist`
+  (tried up to five times), and up to 3 s for its process.
+- **`remove`** boots the job out (waits as above) and deletes both files (regular files only).
+- **`status`** reads: `launchctl print`, the two files, the settings.
+
+One JSON object on one line, always with these twelve names (`--json` is accepted and changes
+nothing):
+
+```
+{"action":"install","description":"<support>/launchd/<label>.plist","descriptionPresent":true,"detail":null,"label":"local.driftglass.steamrow","loaded":true,"loginCopy":true,"loginCopyPath":"<launch-agents>/<label>.plist","pid":4711,"program":"/Applications/Driftglass.app/Contents/Helpers/driftglass-steamrow","result":"installed","settings":{"keep":true,"onReset":"ask"}}
+```
+
+| Name | Value |
+|---|---|
+| `action` | `install`, `remove`, `status` (`none` for a usage error) |
+| `result` | `installed`, `reloaded`, `already` (install); `removed`, `absent` (remove); `ok` (status); `refused`; `failed` |
+| `loaded` | launchd knows the job (`launchctl print` succeeds) |
+| `pid` | its process; null when loaded without a process, or not loaded |
+| `program` | the program the loaded job runs (its first argument); null when not loaded |
+| `descriptionPresent`, `loginCopy` | the two files are there |
+| `settings` | `steamrow-settings.json` of `<support>` as the keeper reads it |
+| `detail` | why, for `refused` and `failed`; null otherwise |
+
+Exit codes: **0** installed, reloaded, already, removed, absent, ok; **2** refused (nothing was
+looked at or done: `loaded`, `pid`, the presences and `settings` of a refused answer are not facts);
+**1** failed (`detail` has launchctl's words or the file error).
+
+### The content log (rule 3, «Перезапускать Steam сразу»)
+
+`SteamContentLog.appsRunningOrUpdating(steamRoot:maximumBytes:)` reads `logs/content_log.txt`
+through the read gate (rule `downloadLog`, already on the list) and returns the app ids, ascending,
+whose **last** «AppID N state changed : …» line contains «App Running» or «Update Running».
+
+- **How much.** The whole log while it is at most `maximumBytes` (default `tailBytes`, 16 MiB). State
+  lines are rare and Workshop downloads write thousands of other lines a day, so a short tail loses
+  the last state line of a game that still runs (the review of 1.1.1: with 256 KiB, a game started
+  before a burst of Workshop syncing was no longer seen). A larger log is read from its last
+  `maximumBytes` (the first, cut line dropped) only when those hold a start of the client
+  (`clientStartMark`, «Client version: »), so that the whole current client run is inside;
+  otherwise it **throws** ("… what runs cannot be told"), and the window asks.
+- The lines are read as bytes (LF, CR LF or CR); a log of 3 MB takes well under a second.
+- An absent log is `[]`; a link or a file that cannot be read throws. 431960 itself is not left
+  out: the window decides what to ignore.
+
+### From Swift
+
+```swift
+// SteamRowGate.swift
+extension SteamRowGate {
+    public static let lockName: String                          // "patch.lock"
+    public var lockFile: URL                                    // <support>/steam-backup/patch.lock
+    public func applicationCacheStamp() -> SteamRowGate.FileStamp?
+    public struct FileStamp: Sendable, Equatable, Hashable {
+        public var size: Int64; public var modified: Int64 /* ns since 1970 */; public var inode: UInt64; public var device: Int64
+        public init(size: Int64, modified: Int64, inode: UInt64, device: Int64)
+    }
+}
+// SteamRowGate.Configuration: public var lockTimeout: TimeInterval = 30
+extension SteamRowReport { public var isRetryable: Bool }
+extension SteamRowCommand {
+    public static func testClients(_ value: String) -> (@Sendable () -> [ProcessList.Entry]?)?
+}
+// SteamRowCommand.Environment: public var launchAgentsDirectory: URL; public var userID: uid_t;
+//                              public var launchctl: (any SteamRowLaunchctlRunning)?
+
+// ProcessList.swift
+extension ProcessList {
+    public struct Entry: Sendable, Hashable, Codable { public var pid: Int32; public var started: Double; public init(pid: Int32, started: Double) }
+    public static func processes(named name: String) -> [ProcessList.Entry]?   // nil: table unreadable
+}
+
+// SteamRowKeeper.swift
+public struct SteamRowSettings: Sendable, Equatable, Codable {
+    public enum OnReset: String, Sendable, Codable, CaseIterable { case ask, restart, nothing }
+    public static let fileName: String                          // "steamrow-settings.json"
+    public static let maximumBytes: Int                         // 65536
+    public var keep: Bool
+    public var onReset: OnReset
+    public init(keep: Bool = true, onReset: OnReset = .ask)
+    public static func file(in supportDirectory: URL) -> URL
+    public static func decode(_ data: Data) -> SteamRowSettings
+    public static func read(supportDirectory: URL) -> SteamRowSettings
+    public var json: String
+    public func write(supportDirectory: URL) throws
+}
+public final class SteamRowLog: @unchecked Sendable {
+    public static let fileName: String, olderFileName: String  // "steamrow.log", "steamrow.log.1"
+    public static let maximumBytes: Int, maximumLineCharacters: Int   // 1_000_000, 1000
+    public let file: URL; public let olderFile: URL
+    public init(supportDirectory: URL, maximumBytes: Int = SteamRowLog.maximumBytes, now: @escaping @Sendable () -> Date = { Date() })
+    public func write(_ event: String)
+}
+public struct SteamRowWindowOpener: Sendable {
+    public static let resetArgument: String                     // "--steam-row-reset"
+    public static let defaultTool: String                       // "/usr/bin/open"
+    public var tool: String; public var bundle: URL; public var timeout: TimeInterval   // 10
+    public init(tool: String = SteamRowWindowOpener.defaultTool, bundle: URL)
+    public var arguments: [String]                              // ["-n", "-a", bundle.path, "--args", "--steam-row-reset"]
+    public func open() -> String?                               // nil: told
+}
+public struct SteamRowKeeper {
+    public struct Timings: Sendable, Equatable {
+        public var poll: TimeInterval, attemptSpacing: TimeInterval, retryAfterFailure: TimeInterval
+        public var lookAfterClientStart: TimeInterval, lookAgain: TimeInterval   // 2, 10, 60, 5, 2
+        public init(); public static let contract: Timings; public func scaled(by factor: Double) -> Timings
+    }
+    public struct Dependencies {
+        public var now: () -> TimeInterval; public var clients: () -> [ProcessList.Entry]?
+        public var stamp: () -> SteamRowGate.FileStamp?; public var status: () -> SteamRowReport; public var patch: () -> SteamRowReport
+        public var settings: () -> SteamRowSettings; public var tellWindow: () -> String?; public var log: (String) -> Void
+        public init(now:clients:stamp:status:patch:settings:tellWindow:log:)
+    }
+    public enum Step: Sendable, Equatable { case wait(TimeInterval); case stop(String) }
+    public let timings: Timings
+    public private(set) var run: ProcessList.Entry?
+    public private(set) var needsPatch: Bool
+    public init(timings: Timings = .contract, dependencies: Dependencies)
+    public mutating func tick() -> Step
+}
+public enum SteamRowWatch {
+    public static let testOpenVariable: String                  // "DRIFTGLASS_STEAMROW_TEST_OPEN"
+    public static let testTimeScaleVariable: String             // "DRIFTGLASS_STEAMROW_TEST_TIME_SCALE"
+    public static let instanceLockName: String                  // "steamrow-watch.lock"
+    public struct Prepared: Sendable {
+        public var gate: SteamRowGate; public var supportDirectory: URL; public var timings: SteamRowKeeper.Timings
+        public var opener: SteamRowWindowOpener?; public var clients: @Sendable () -> [ProcessList.Entry]?
+        public var log: SteamRowLog; public var realRoot: Bool
+        public var instanceLockFile: URL; public var startLine: String
+        public func makeKeeper(now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) -> SteamRowKeeper
+    }
+    public struct WatchRefusal: Error, Sendable { public var exitCode: Int32; public var output: String }
+    public static func verb(of arguments: [String]) -> String?
+    public static func isWatch(_ arguments: [String]) -> Bool
+    public static func usage(_ detail: String) -> (exitCode: Int32, output: String)
+    public static func prepare(_ arguments: [String], environment: SteamRowCommand.Environment) -> Result<Prepared, WatchRefusal>
+    public static func tryInstanceLock(_ file: URL) -> Int32?
+}
+
+// SteamRowService.swift
+public protocol SteamRowLaunchctlRunning: Sendable { func run(_ arguments: [String]) -> (status: Int32, output: String) }
+public struct SystemLaunchctl: SteamRowLaunchctlRunning { public static let path: String; public var timeout: TimeInterval; public init(timeout: TimeInterval = 20) }
+public enum SteamRowService {
+    public static let realLabel: String                         // "local.driftglass.steamrow"
+    public static let testLabelPrefix: String                   // "local.driftglass.steamrow.test-"
+    public static let launchdFolderName: String                 // "launchd"
+    public static let launchdLogName: String                    // "steamrow-launchd.log"
+    public static var defaultLaunchAgents: URL                  // ~/Library/LaunchAgents
+    public struct Configuration: Sendable {
+        public var label: String; public var helperPath: String; public var supportDirectory: URL; public var launchAgentsDirectory: URL
+        public var watchArguments: [String]; public var userID: uid_t; public var launchctl: any SteamRowLaunchctlRunning
+        public var pollInterval: TimeInterval; public var bootoutTimeout: TimeInterval
+        public init(label: String, helperPath: String, supportDirectory: URL, launchAgentsDirectory: URL)
+        public var descriptionFile: URL; public var loginCopy: URL; public var outputLog: URL
+        public var domain: String; public var target: String; public var programArguments: [String]
+    }
+    public struct Loaded: Sendable, Equatable { public var program: String?; public var arguments: [String]; public var pid: Int32?; public var state: String?
+        public var programPath: String?; public static func parse(_ output: String) -> Loaded }
+    public struct Report: Sendable, Equatable, Codable { /* the twelve names above */ public var exitCode: Int32; public var json: String }
+    public static func descriptionData(_ configuration: Configuration) throws -> Data
+    public static func loaded(_ configuration: Configuration) -> Loaded?
+    public static func install(_ configuration: Configuration, reload: Bool = false) -> Report
+    public static func remove(_ configuration: Configuration) -> Report
+    public static func status(_ configuration: Configuration) -> Report
+    public static func run(_ arguments: [String], environment: SteamRowCommand.Environment) -> (exitCode: Int32, output: String)
+}
+
+// SteamContentLog.swift
+public enum SteamContentLog {
+    public static let tailBytes: Int                            // 16_777_216 (16 MiB; 262144 before the review of 1.1.1)
+    public static let runningMarks: [String]                    // ["App Running", "Update Running"]
+    public static let clientStartMark: String                   // "Client version: "
+    public static func appsRunningOrUpdating(inLog text: String) -> [Int]
+    public static func appsRunningOrUpdating(steamRoot: URL, maximumBytes: Int = tailBytes) throws -> [Int]
+}
+```
+
+`SteamRowCommand.run` handles `service …` in-process (the window can call it with its own
+environment); `watch …` in-process answers exit 1 ("watch is the keeper's long-running loop"):
+the loop is the program's.
+
+### Measured (2026-12-09, debug build, a fake root, this Mac's real process table)
+
+`driftglass-steamrow watch` on a synthetic fake root (patched), with the owner's Steam client
+running (so a client run was seen: one look at the start, one 5 s later, a `stat` every 2 s), 60 s
+sampled every 5 s with `ps`: resident 8.96 to 9.50 MB (9504 KB 8 s after the start, 8960 to 8992
+KB afterwards); CPU time 0.02 s at 8 s and 0.08 s at 68 s, so 0.06 s over 60 s (0.1 % of one
+core, `%cpu` 0.0 to 0.7 per sample). The release build of the bundle was not measured.
+
+## 1.1.1 touch-ups (11–12 December)
+
+### No wallpapers for a portrait display
+
+- `WorkshopFilterDefaults.isPortrait(_:)` (a resolution tag that starts with «Portrait») and
+  `WorkshopFilterDefaults.portraitResolutions`.
+- `WorkshopQuery.sentExcludedTags`: for the section of files, the query's own excluded tags and
+  then the five Portrait resolutions; for other sections, the query's own. The address
+  (`parameters()`), the check of Steam's echo (`WorkshopPages.ignoredParameters`) and the sample
+  pages (`WorkshopSamplePages`) all use it, so a page that answered the query is never taken for
+  one that ignored it. Portrait boxes neither decide nor filter (`excludedTags(ageGateConfirmed:)`,
+  `isFiltered`).
+- `Explore`'s `isEveryoneWallpaper` is false for a file with a Portrait tag.
+- `InstalledFacts.isPortrait`: the item's own tags or the Workshop's (merged even for a file whose
+  stored result is not 1, such as one its author deleted). `installedListing` leaves such items out;
+  their records and files stay. `isFiltering` ignores Portrait keys.
+
+### Playlists as places
+
+- `InstalledQuery(…, playlist:, outsidePlaylists:)`: `playlist` lists only the items of that saved
+  playlist (found with `findPlaylistID(named:)`, the name's case ignored; an unknown name lists
+  nothing); `outsidePlaylists` lists only the items that are in no saved playlist (a `NOT EXISTS`
+  over `playlist_items` joined to `playlists` of `kind = 'saved'`). A display's own playlist hides
+  nothing.
+
+### The Steam row stands for the wallpapers (`SteamRowAttach`, `SteamRowKeeper`)
+
+- **The attach.** While a client runs (8 s after its start), its row is patched, the agent runs,
+  Steam is not updating 431960 and its content log does not list it as running, the keeper writes
+  `<support>/steam-attach.request` and opens `steam://rungameid/431960`. The launcher takes a
+  request of at most 30 s, opens no window and stands for the wallpapers while the agent's job runs
+  (`launchctl list local.driftglass.agent` shows a `"PID" = `). Tries: three, 30 s apart, then after
+  2, 5 and 10 minutes, then every 15 minutes (`SteamRowKeeper.attachWait(afterTry:retry:)`), started
+  again by a new agent or a new client run. Only a `driftglass-agent` of this account whose
+  executable is the installed bundle's counts (`ProcessList.isOwn`).
+- **«ЗАКРЫТЬ» and Steam's own exit.** The window's `--steam-close` leaves
+  `<support>/steam-close.stopped` when it stopped playing wallpapers. A client that ends, or is
+  replaced by a new client run, within `SteamRowAttach.quitWindowSeconds` (20 s) of that mark means
+  Steam quit (⌘Q, its update restart), not the button: the keeper loads the agent's job again
+  (`SteamRowAttach.restoreAgentJob`: `launchctl bootstrap gui/<uid>` of the login copy, else
+  `<support>/launchd/local.driftglass.agent.plist`). A client that lives on past the window means
+  the button, and the mark goes.
+- **«ЗАПУСТИТЬ» while the window runs.** The window launcher touches
+  `<support>/steam-launch.request` before `open -W`; the window takes a request of at most 15 s as
+  Steam's launch and starts stopped wallpapers.
+- **Steam's own update first.** A row reset found while the client runs is told to the window only
+  when the content log's last state of 431960 names no `Update Queued`, `Update Running` or `Update
+  Started` (looked at every 5 s meanwhile); a bare `Update Required` is waited for at most 60 s; an
+  unreadable log tells at once; a client that ends meanwhile drops the question and the repair
+  patches as always (`SteamRowUpdateState`, `SteamRowKeeper.checkPending`).
+
 ## Not verified
+
+- **1.1.1 against the real client and the installed bundle.** The keeper ran only on fake roots
+  (tests, with stand-in client lists, and the 60 s measurement, which saw the real process table).
+  Not run: the keeper on the real Steam folder, its repair after the real client ends, a real Valve
+  record arriving while the client runs, the real `/usr/bin/open -n -a … --args --steam-row-reset`
+  and the window's hand-off (the window is another stage's), the real label
+  `local.driftglass.steamrow` (only the installed helper may install it), and the job at login.
+  Whether the client writes the application cache in place (so that a reader can see half a file)
+  is not known; the keeper's look again after 2 s covers it either way. One real job of a test label
+  was loaded into `gui/<uid>` and taken out again (`SteamRowServiceTests`, only with
+  `DRIFTGLASS_TEST_LAUNCHD=1`); the measurement was of a debug build.
 
 - **Round 3 against Steam and the window.** The shapes of the seven row queries and of
   `GetCollectionDetails` were seen live on 2026-12-08 (eight signed-out requests, `NOTES.md`);

@@ -379,6 +379,9 @@ struct ClicksEndToEndTests {
     @Test func theMonitorIsThereOnlyWhileTheWallpaperPlays() async throws {
         let agent = try agent()
         try await agent.start(["--no-restore"])
+        // 1.1.0: a covered wallpaper plays on by default (whenCovered run); this test is about one
+        // that the cover holds.
+        #expect(try await agent.request(["set-rules", "whenCovered=pause"]).reply.ok)
         _ = try await agent.request(["set", Self.clickProbe.path])
         var (met, answer) = try await agent.waitForStatus { $0.reply.state.clicks?.monitoring == true }
         #expect(met)
@@ -422,6 +425,9 @@ struct ClicksEndToEndTests {
     @Test func afterASceneHostWasEndedAndStartedAgainClicksArrive() async throws {
         let agent = try agent(["DRIFTGLASS_SCENE_IDLE_SECONDS": "0.5", "DRIFTGLASS_TEST_SCENEHOST_ARGS": "--fault slow-load=700"])
         try await agent.start(["--no-restore"])
+        // 1.1.0: a covered wallpaper plays on by default (whenCovered run); this test is about one
+        // that the cover holds.
+        #expect(try await agent.request(["set-rules", "whenCovered=pause"]).reply.ok)
         let item = try TestWallpapers.patternScene(in: agent.runtime)
         let set = try await agent.request(["set", item.path])
         #expect(set.reply.ok, "\(set.reply.error ?? "")")

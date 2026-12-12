@@ -60,6 +60,13 @@ extension AppModel {
                 await reloadLibrary(report: report, note: note)
                 return
             }
+            // 1.1.1 touch-up: nor a playlist as the place: «Главная» again.
+            if let chosen = filter.place.playlistName, !playlists.contains(where: { $0.isNamed(chosen) }) {
+                filter.place = .main
+                changed()
+                await reloadLibrary(report: report, note: note)
+                return
+            }
             if report {
                 say([note, Text.libraryReloaded(present: presentCount, missing: missingCount)].compactMap { $0 }.joined(separator: " "))
             } else {

@@ -84,7 +84,7 @@ extension SelfTest {
         // Whatever an earlier step narrowed the grid to is taken back first, and the group of our
         // own rows that the option steps of the whole self-test opened is closed again.
         if window.settingsPanel.ownGroupOpen { window.settingsPanel.ownGroupPressed(nil) }
-        model.setFilter(LibraryFilter())
+        model.setFilter(SelfTest.everything)
         await settle()
         await model.perform(.installedResetFilters).value
         await model.refresh(includeJob: false)
@@ -107,17 +107,39 @@ extension SelfTest {
             && !model.installed.panelShown, window.filtersButton.title)
         _ = await click(window.filtersButton, label + "«Фильтры»")
         check(label + "the filter column has Wallpaper Engine's groups in its order, and ours last", !window.filterColumn.isHidden
-            && window.filterColumn.headings == ["Показать только", "Тип", "Обои / Пресет", "Возрастной рейтинг", "Разрешение", "Источник", "Метки",
+            && window.filterColumn.headings == ["Показать только", "Тип", "Обои / Пресет", "Возрастной рейтинг", "Разрешение экрана", "Источник", "Жанр",
                                                  "Загруженные / Не загруженные"]
             && window.filterColumn.box(group: "sourcetags", tag: "Local")?.title == "Мои обои"
-            && window.filterColumn.box(group: InstalledFilterPanel.showOnlyGroup, tag: InstalledFilterPanel.favouritesTag)?.title == "Избранные",
+            && window.filterColumn.boxTitle(group: InstalledFilterPanel.showOnlyGroup, tag: InstalledFilterPanel.favouritesTag) == "Избранные",
               window.filterColumn.headings.joined(separator: " | "))
+        // 1.1.1 touch-up: «Показать только» is a block of its own with Wallpaper Engine's marks; the
+        // groups fold under arrows («Тип» closed, «Источник» open at first), and a click is kept.
+        let showOnly = InstalledFilterPanel.showOnlyGroup
+        check(label + "«Показать только» has the marks (trophy, heart) and the words of Wallpaper Engine; the groups fold",
+              window.filterColumn.boxIcons["\(showOnly)|Approved"] != nil
+                && window.filterColumn.boxIcons["\(showOnly)|\(InstalledFilterPanel.favouritesTag)"] != nil
+                && window.filterColumn.boxIcons["\(showOnly)|Approved"].map { icon in (icon.superview as? NSStackView)?.arrangedSubviews.first === icon } == true
+                && window.filterColumn.boxTitle(group: showOnly, tag: "Approved") == "Рекомендованные"
+                && window.filterColumn.boxTitle(group: showOnly, tag: "Audio responsive") == "Реагирующие на звук"
+                && !window.filterColumn.isOpen("typetags") && window.filterColumn.isOpen("sourcetags") && window.filterColumn.isOpen("tags"),
+              "type open \(window.filterColumn.isOpen("typetags")), source open \(window.filterColumn.isOpen("sourcetags"))")
+        if let arrow = window.filterColumn.sectionButtons["typetags"] {
+            await press(arrow)
+            let opened = window.filterColumn.isOpen("typetags") && model.filterSectionOpen("typetags")
+                && WindowState.load(from: model.paths.windowState).panels["installed.filter.typetags"] == true
+            await press(arrow)
+            check(label + "a click on «▸ Тип» opens the group and is remembered; a second click closes it", opened && !window.filterColumn.isOpen("typetags")
+                && !model.filterSectionOpen("typetags"), "")
+        } else {
+            check(label + "the arrow of «Тип»", false, "missing")
+        }
         if let box = window.filterColumn.box(group: "typetags", tag: "Video") {
             box.state = .off
             await press(box)
             let shown = model.items.count
             check(label + "a box that is off hides its wallpapers, and the button counts «Фильтры (N из M)»", shown < total && !model.items.contains { $0.kind == .video }
-                && window.filtersButton.title == "Фильтры (\(shown) из \(total))" && model.installed.isFiltering, window.filtersButton.title)
+                && window.filtersButton.title == "Фильтры" && window.filtersButton.toolTip == "Фильтры (\(shown) из \(total))" && model.installed.isFiltering,
+                  window.filtersButton.toolTip ?? "")
             picture("round2-filters")
             _ = await waitUntil { !self.model.installedFilterUnsaved }
             let stored = (try? model.library.store().installedFilter())?.typetags["Video"]
@@ -169,8 +191,12 @@ extension SelfTest {
         check(label + "an empty strip: «Плейлист», «Добавить обои», nothing to save, configure or clear", strip.titleLabel.stringValue == "Плейлист"
             && strip.toggleButton.title == "Добавить обои" && strip.toggleButton.isEnabled && !strip.saveButton.isEnabled && !strip.configureButton.isEnabled
             && strip.clearButton.isHidden && strip.view.thumbs.isEmpty, strip.titleLabel.stringValue)
-        // The check box of a tile, and «Добавить обои» for the selection.
+        // The box of a tile ticks it, and «В плейлист» → «Плейлист монитора» puts the ticked one
+        // into the display's playlist (1.1.1 touch-up); «Добавить обои» for the selection.
         window.grid.togglePlaylist(itemID: clip.id)
+        await settle()
+        check(label + "the box of a tile ticks it: the row «Отмечено: 1» shows", window.tickedKeys == [clip.id] && !window.tickBar.isHidden, window.tickCountLabel.stringValue)
+        runTickCommand(Text.ticksIntoMonitor)
         await settle()
         window.grid.select(itemID: other.id)
         await settle()
@@ -187,8 +213,8 @@ extension SelfTest {
             window.grid.collectionView.scrollToItems(at: [IndexPath(item: index, section: 0)], scrollPosition: .centeredVertically)
             window.grid.collectionView.layoutSubtreeIfNeeded()
         }
-        check(label + "the strip shows the thumbnails, the tiles carry the check box, the button turns into «Удалить обои»", strip.titleLabel.stringValue == "Плейлист — (2)"
-            && window.grid.cell(itemID: clip.id)?.playlistBox.state == .on && strip.toggleButton.title == "Удалить обои" && strip.saveButton.isEnabled
+        check(label + "the strip shows the thumbnails, the ticks are gone, the button turns into «Удалить обои»", strip.titleLabel.stringValue == "Плейлист — (2)"
+            && window.tickedKeys.isEmpty && window.grid.cell(itemID: clip.id)?.playlistBox.state == .off && strip.toggleButton.title == "Удалить обои" && strip.saveButton.isEnabled
             && strip.configureButton.isEnabled && !strip.clearButton.isHidden && strip.modeLabel.stringValue == "По таймеру: 1 ч · случайно",
               "\(strip.titleLabel.stringValue); \(strip.modeLabel.stringValue)")
         picture("round2-strip")
@@ -204,13 +230,15 @@ extension SelfTest {
                 && !strip.saveButton.isEnabled, "\(strip.view.thumbs.count) left")
         }
         window.grid.togglePlaylist(itemID: other.id)
+        runTickCommand(Text.ticksIntoMonitor)
         await settle()
         // «Сохранить», «Загрузить», deleting a saved playlist asks.
         // The whole self-test reaches this with the saved playlists of its earlier steps.
         let savedBefore = Set(model.savedPlaylistNames.filter { $0 != "Вечер" })
         type("Вечер")
         _ = await click(strip.saveButton, label + "«Сохранить»")
-        check(label + "«Сохранить» keeps the playlist under a name, and «Загрузить» lists it", Set(model.savedPlaylistNames) == savedBefore.union(["Вечер"]) && strip.loadMenuTitles.contains("Вечер")
+        check(label + "«Сохранить» keeps the playlist under a name, and «Загрузить» and the places list it", Set(model.savedPlaylistNames) == savedBefore.union(["Вечер"]) && strip.loadMenuTitles.contains("Вечер")
+            && window.collectionPopup.item(at: window.placeIndex(.playlist("Вечер")))?.title.hasPrefix("Вечер") == true
             && strip.titleLabel.stringValue == "Плейлист «Вечер» — (2)" && messageText == Text.stripSaved("Вечер", replaced: false), messageText)
         _ = await click(strip.clearButton, label + "«Очистить»")
         check(label + "«Очистить» empties the display's playlist at once and leaves the saved one", strip.view.thumbs.isEmpty && Set(model.savedPlaylistNames) == savedBefore.union(["Вечер"])
@@ -292,7 +320,8 @@ extension SelfTest {
             panel.showTab(1)
             panel.update(model.settingsWindowView, busy: model.isBusy)
             check(label + "«Общее»: the start at login, «Защита от сбоев», the sound with its state and buttons, the screensaver, the Steam row",
-                  panel.general.outline.starts(with: ["Автоматический запуск", "Запускать при входе в систему", "Защита от сбоев:", "Звук", "Вывод звука:", "Реакция на звук",
+                  // 1.1.0: «Внешний вид» stands first.
+                  panel.general.outline.starts(with: ["Внешний вид", "Тема:", "Оформление окна:", "Падающий снег", "Автоматический запуск", "Запускать при входе в систему", "Защита от сбоев:", "Звук", "Вывод звука:", "Реакция на звук",
                                                       "Громкость записи:", "Порог записи:", "Заставка", "Steam"])
                     && !panel.audioStateLabel.stringValue.isEmpty && !panel.askPermissionButton.isHidden && !panel.screensaverButton.isHidden
                     && panel.shown.steamLines == model.steamRowLines, panel.general.outline.joined(separator: " | "))
@@ -379,10 +408,10 @@ extension SelfTest {
         }
         // Our own rows are in one closed group at the end.
         let fps = details.optionRow(.fps)
-        let closed = !details.ownGroupOpen && details.ownGroupButton.title == "▸ Дополнительно (Mac)" && fps?.superview?.isHidden == true
+        let closed = !details.ownGroupOpen && details.ownGroupButton.label == "Дополнительно (Mac)" && !details.ownGroupButton.isOpen && fps?.superview?.isHidden == true
         await press(details.ownGroupButton)
         check(label + "our own rows (network, frame limit, engine) are in one group that is closed until it is clicked", closed && details.ownGroupOpen
-            && details.ownGroupButton.title == "▾ Дополнительно (Mac)" && fps?.superview?.isHidden == false && details.enginePopup.superview?.superview === fps?.superview,
+            && details.ownGroupButton.isOpen && details.ownGroupButton.image != nil && fps?.superview?.isHidden == false && details.enginePopup.superview?.superview === fps?.superview,
               details.ownGroupButton.title)
         await press(details.ownGroupButton)
         // A wallpaper whose properties come in groups: each group folds under its header.
@@ -400,9 +429,9 @@ extension SelfTest {
             await settle()
             let headers = details.groupButtons
             let glow = details.row(named: "glow"), tint = details.row(named: "tint")
-            let folded = headers.count == 2 && headers["light"]?.title == "▸ Свет" && glow?.isHidden == true && tint?.isHidden == true
+            let folded = headers.count == 2 && headers["light"]?.label == "Свет" && headers["light"]?.isOpen == false && glow?.isHidden == true && tint?.isHidden == true
             if let header = headers["light"] { await press(header) }
-            check(label + "a group of properties is closed until its header is clicked", folded && details.groupButtons["light"]?.title == "▾ Свет" && glow?.isHidden == false
+            check(label + "a group of properties is closed until its header is clicked", folded && details.groupButtons["light"]?.isOpen == true && glow?.isHidden == false
                 && tint?.isHidden == true && details.openGroupNames == ["light"], headers.values.map(\.title).sorted().joined(separator: ", "))
             check(label + "«Запись звука» is offered for a wallpaper that declares that it reads the sound", details.optionRow(.audio)?.isHidden == false
                 && window.grid.selectedItem?.id == grouped.id && model.settingsSubject?.declaresAudio == true, "")

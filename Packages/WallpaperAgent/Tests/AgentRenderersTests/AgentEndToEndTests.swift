@@ -401,7 +401,7 @@ struct AgentEndToEndTests {
         if AgentRules.otherAudioSupported { expected.append("other-audio") }
         expected += ["quality", "stop-play", "catalogue", "app-rules"]
         if HotkeyProbe.passed { expected.append("hotkeys") }
-        expected += ["profiles", "screensaver-displays", "image", "web-user-files", "reset-web-storage", "set-transition"]
+        expected += ["profiles", "screensaver-displays", "image", "web-user-files", "reset-web-storage", "set-transition", "pause-picture"]
         #expect(without == expected, "\(without)")
         #expect(failed.text.contains("the host of the scene engine \"mirage\" was not found"), "\(failed.text)")
         #expect(failed.text.contains(TestBinaries.buildDirectory.appendingPathComponent("driftglass-scenehost-mirage").path), "next to the agent executable: \(failed.text)")

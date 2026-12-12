@@ -190,6 +190,21 @@ public protocol WallpaperRenderer: AnyObject {
     /// default): the renderer draws the whole box.
     func ownPresentation(pane: Int) -> RendererPresentation?
 
+    /// 1.1.0 (contract rule 3, «sound wins over a covered desktop»): while `held` the wallpaper
+    /// plays on for its sound and nobody sees its picture (a rule with the action
+    /// `pause-picture` holds, and the wallpaper plays sound). The renderer may spend less on the
+    /// picture, never on the sound, and never with a gap in it (`PictureHold` says what each
+    /// kind does). Called only while the wallpaper plays; false gives it back its picture. The
+    /// default does nothing: the wallpaper plays on as it is.
+    func setPictureHeld(_ held: Bool)
+
+    /// 1.1.0 (review): true only while the picture really is held, that is while the renderer
+    /// spends less on it than it would (a scene host that takes a new frame rate while it runs
+    /// draws at most `PictureHold.sceneFrameRate` frames a second). The status reports a held
+    /// picture (`PlaybackRuleState.pictureHeldBy`, `renderer.scene.pictureHeld`) only then. The
+    /// default is false: a video or a page plays on as it is.
+    var holdsPicture: Bool { get }
+
     /// Ends everything the renderer started: players, pages, helper processes, timers. The
     /// renderer is useless afterwards. Must be safe to call more than once.
     func teardown()
@@ -213,6 +228,8 @@ extension WallpaperRenderer {
     public func setContentFiltersHandler(_ handler: @escaping @MainActor () -> Void) {}
     public func makeMirror() -> CALayer? { nil }
     public func ownPresentation(pane: Int) -> RendererPresentation? { nil }
+    public func setPictureHeld(_ held: Bool) {}
+    public var holdsPicture: Bool { false }
 }
 
 /// What the scene hosts are told about sound (docs/02-architecture.md, "Scenes"): the path of
@@ -268,6 +285,9 @@ public struct RenderTarget: Equatable, Sendable {
     /// Round 2 of 1.0.0 (capability `quality`): the quality rules a scene host is given with a
     /// load. Nil: none are given (a renderer made without rules).
     public var quality: SceneQualitySettings?
+    /// 1.1.1 touch-up: the most pictures a second the screen (every screen of a span) shows; a
+    /// scene is not drawn faster than that (`SceneFrameRate.effective`). Nil: not known.
+    public var displayMaximumFPS: Int?
 
     public init(pointWidth: Double, pointHeight: Double, scale: Double, frameRate: Int, sceneScale: Double = 1) {
         self.pointWidth = pointWidth
@@ -908,6 +928,14 @@ public struct SceneStatus: Codable, Equatable, Sendable {
     /// The scene reads sound and every look so far found one colour while it heard none: the
     /// picture stays `unchecked` until a look happens with sound.
     public var pictureWaitsForSound: Bool?
+
+    // Added in 1.1.0 (contract rule 3, capability `pause-picture`).
+
+    /// True while only the scene's picture is held (`WallpaperRenderer.setPictureHeld`) and the
+    /// host really draws at most `PictureHold.sceneFrameRate` frames a second for it, which needs
+    /// a host that takes a new rate while it runs (`frameRate` says the rate it was asked for).
+    /// Absent otherwise, also for a host that plays on at its own rate.
+    public var pictureHeld: Bool?
 
     public init(engine: String, engineVersion: String = "", hostPid: Int32 = 0, frames: Int64 = 0, fps: Double = 0,
                 gpuMs: Double = 0, footprintBytes: UInt64 = 0, issues: [String] = [], unresolved: [String] = [],

@@ -310,6 +310,22 @@ public final class AppModel {
         /// «Открывать страницу в Steam при подписке».
         case setOpenSteamPageOnSubscribe(Bool)
 
+        // 1.1.1: the row keeps itself (AppModel+RowKeeper.swift).
+        /// `--steam-row-reset`: the keeper found the row reset while the client runs.
+        /// `processForPanel`: the process was started only for the panel.
+        case steamRowReset(processForPanel: Bool)
+        /// «Перезапустить Steam» of the panel.
+        case rowPanelRestart
+        /// «Возвращать кнопку «ЗАПУСТИТЬ» в Steam»: the setting, then service install or remove.
+        case setSteamRowKeep(Bool)
+        /// «Когда Steam убирает кнопку «ЗАПУСТИТЬ»»: `ask`, `restart` or `nothing`.
+        case setSteamRowOnReset(String)
+        /// Asks the service for its state («Настройки → Общее»).
+        case steamRowServiceStatus
+        /// At the application's start: the service is installed when this is the installed
+        /// bundle, the setting is on and the row is installed.
+        case ensureSteamRowService
+
         // Increment 11, round 1: the tab «Мастерская» as a grid (AppModel+WorkshopGrid.swift).
         /// The first look at the tab: the stored filter, then page 1.
         case workshopOpen
@@ -332,6 +348,9 @@ public final class AppModel {
         case workshopSelect([String])
         /// «Подписаться» for these files (one: its page opens in the Steam client).
         case workshopSubscribe([String])
+        /// 1.1.0: «Подписаться на оба» — a preset and the wallpaper it needs, in one helper run. When
+        /// the one-click way falls back, the preset's page opens (Steam asks about the base there).
+        case workshopSubscribePreset(preset: String, base: String)
         /// «Отменить загрузку».
         case workshopCancelDownload(String)
         /// «Отписаться» (the window has asked first).
@@ -515,6 +534,19 @@ public final class AppModel {
         case setFadeTransition(Bool)
         /// The theme of the window: `system`, `light`, `dark`.
         case setTheme(String)
+        // 1.1.0 (AppModel+Look.swift, AppModel+FastWorkshop.swift, AppModel+OneClick.swift).
+        /// Shows or hides a side panel (`PanelKey`) and remembers it.
+        case togglePanel(String)
+        /// «Обычная», «Зимняя», «Авто по сезону» (`plain`, `winter`, `seasonal`).
+        case setWindowSkin(String)
+        /// «Падающий снег».
+        case setSnowfall(Bool)
+        /// The pointer rested 400 ms on a tile of «Мастерская»: its item page is asked ahead.
+        case workshopHover(String)
+        /// The thumbnails of the shown page have arrived: the next page may be asked ahead.
+        case workshopPrefetch
+        /// The tab «Мастерская» is on screen (true) or not: nothing is asked ahead while it is not.
+        case workshopVisibility(Bool)
     }
 
     /// A long piece of work with a count, for the progress bar.
@@ -535,6 +567,8 @@ public final class AppModel {
     public let library: LibraryService
 
     public internal(set) var agent: AgentStatus = .unknown
+    /// Review fix: why the last «Остановить» left the agent running, or nil (for launch.log).
+    public internal(set) var lastStopFailure: String?
     public private(set) var jobStatus: JobStatus?
     public private(set) var message: Message?
     public private(set) var loginItemEnabled: Bool
@@ -629,6 +663,12 @@ public final class AppModel {
     // The settings panel.
     /// What the library says about the wallpaper the panel shows; nil when the panel is empty.
     public internal(set) var settingsSubject: SettingsSubject?
+    /// 1.1.1 touch-up: the item pages of installed Workshop files the details have shown (author,
+    /// avatar, stars), by Workshop id; and the ids asked of Steam in this run.
+    public internal(set) var installedItemPages: [String: WorkshopItemDetails] = [:]
+    var installedItemPagesAsked: Set<String> = []
+    /// False in the tests and the self-test steps that count the Workshop's requests.
+    public var fetchesInstalledItemPages = true
     /// The wallpaper the panel was asked to show (its subject may still be on its way).
     public internal(set) var settingsItemID: String?
     var settingsGeneration = 0
@@ -661,6 +701,8 @@ public final class AppModel {
     /// Shows an address in the tab «Мастерская» (the window sets it): the item page, the
     /// author's files, the search for presets.
     public var showWorkshopAddress: (@MainActor (URL) -> Void)?
+    /// 1.1.1 touch-up: brings the tab «Мастерская» forward (its grid shows a related view).
+    public var showWorkshopPane: (@MainActor () -> Void)?
     /// Called after the quick look at the live level (`refreshAudioLevel`): only the levels are
     /// drawn again.
     public var onAudioLevel: (@MainActor () -> Void)?
@@ -741,6 +783,43 @@ public final class AppModel {
     public var steamExitTimeout: TimeInterval = 60
     public var steamExitPoll: TimeInterval = 0.5
 
+    // 1.1.1: the row keeps itself (AppModel+RowKeeper.swift).
+    /// The keeper's service (`driftglass-steamrow service …`): set by `main.swift` only for the
+    /// installed bundle with the real folders; the self-test and the tests put a scripted one in.
+    /// nil: the service is not managed from this build.
+    public var steamRowService: (any SteamRowServiceRunning)?
+    /// What the service said last (status, install or remove).
+    public internal(set) var steamRowServiceState: SteamRowServiceState?
+    /// `<support>/steamrow-settings.json` as last read or written.
+    public internal(set) var steamRowSettings = SteamRowSettings()
+    /// The panel of a reset row, while it is open.
+    public internal(set) var rowPanel: RowResetPanel?
+    /// Asks the Steam client to close as ⌘Q in Steam does (`NSRunningApplication.terminate` of
+    /// `com.valvesoftware.steam`): only from «Закрыть Steam» of the panel, on his click. The window
+    /// sets it; the self-test and the tests put a recording stand-in in. Nothing ever kills Steam.
+    public var terminateSteam: (@MainActor () -> Bool)?
+    /// Which applications the tail of the client's `content_log.txt` says run or update. nil: the
+    /// library's Steam root is read through LibraryKit (`SteamContentLog`).
+    public var appsRunningInSteam: (@Sendable () throws -> [Int])?
+    /// Called on the main actor when the panel has been closed (a process started only for the
+    /// panel ends then).
+    public var onRowPanelClosed: (@MainActor () -> Void)?
+    /// False in a process started only for the panel: the restart does not look at the Steam
+    /// folders afterwards (no Steam watch there).
+    public var lookAfterRestart = true
+    /// «Отмена» of the panel (offered with «Закрыть Steam» once the client has outlasted the wait).
+    var rowRestartCancelled = false
+    /// A request to end the application arrived while «Перезапустить Steam» ran (Steam's own
+    /// «ЗАКРЫТЬ» of Wallpaper Engine, which `steam://exit` causes, ⌘Q, a signal): it is held until
+    /// the restart has ended, because Steam was asked to quit on this click and is started again
+    /// first (`answerQuit`, `.afterSteamRestart`).
+    public internal(set) var quitHeldForRestart = false
+    /// The held quit waits for the panel of the restart to close (its result is read first).
+    public internal(set) var quitAfterRowPanel = false
+    /// Seconds a panel of its own process shows a restart that went well before the process ends
+    /// (tests shorten it).
+    public var rowPanelLinger: TimeInterval = 4
+
     // Increment 11, round 1: the tab «Мастерская» as a grid (AppModel+WorkshopGrid.swift).
     public internal(set) var workshop = WorkshopTabState()
     var workshopBrowseGeneration = 0
@@ -755,6 +834,35 @@ public final class AppModel {
     /// filter state is stored (650 ms and 1 s; tests shorten them).
     public var workshopSearchDelay: TimeInterval = 0.65
     public var workshopSaveDelay: TimeInterval = 1.0
+    // 1.1.0: the fast Workshop (AppModel+FastWorkshop.swift).
+    /// Seconds after the last click of a box, «Все», «Ничего» or the order before the query goes
+    /// (300 ms; tests shorten it).
+    public var workshopFilterDelay: TimeInterval = 0.3
+    var workshopFilterGeneration = 0
+    /// A box was clicked and its query has not gone yet.
+    var workshopFilterWaiting = false
+    /// The request of the page being loaded; a newer question cancels it.
+    var workshopLoadTask: Task<WorkshopBrowsePage, any Error>?
+    /// The next page asked ahead, and the query it was asked for.
+    var workshopPrefetchTask: Task<Void, Never>?
+    var workshopPrefetchedKey: String?
+    /// How many item pages were asked ahead for a resting pointer in this page view (at most
+    /// `workshopHoverLimit`), and the one in flight.
+    var workshopHoverCount = 0
+    var workshopHoverTask: Task<Void, Never>?
+    /// The tab «Мастерская» is on screen: only then is anything asked ahead.
+    public internal(set) var workshopVisible = false
+    /// One-click «Подписаться» (AppModel+OneClick.swift): the helper of the Steam client's own
+    /// Steamworks library; nil: today's Steam page. The window sets it in a bundle; tests give a
+    /// scripted runner.
+    public var steamUGC: SteamUGCClient?
+    /// What the client says about the files it fetches for a one-click subscription, by id.
+    public internal(set) var workshopProgress: [String: WorkshopDownloadProgress] = [:]
+    var workshopFollowTasks: [String: Task<Void, Never>] = [:]
+    /// Files whose subscription was ended in one click (the helper's UnsubscribeItem) while the
+    /// library waits for the client to drop them: a «Подписаться» before that must ask Steam again,
+    /// since Steam no longer holds the subscription. Kept for this run of the window only.
+    var oneClickUnsubscribed: Set<String> = []
     /// Today, for the age question (tests set a fixed day).
     public var today: @Sendable () -> Date = { Date() }
 
@@ -841,6 +949,7 @@ public final class AppModel {
         self.startTimeout = startTimeout
         self.loginItemEnabled = jobs.loginItemEnabled
         self.windowState = WindowState.load(from: paths.windowState)
+        seedPanels()
     }
 
     public var snapshot: AgentSnapshot? {
@@ -1011,8 +1120,10 @@ public final class AppModel {
             await executeWindows(action)
         case .cancelChanges, .acceptChanges, .setTargetDisplay, .restartSteam, .setOpenSteamPageOnSubscribe:
             await executeSkeleton(action)
+        case .steamRowReset, .rowPanelRestart, .setSteamRowKeep, .setSteamRowOnReset, .steamRowServiceStatus, .ensureSteamRowService:
+            await executeRowKeeper(action)
         case .workshopOpen, .workshopSearch, .workshopExactPhrase, .workshopSort, .workshopFilterBox, .workshopFilterAll, .workshopResetFilters,
-             .workshopAgeAnswer, .workshopAgeCancel, .workshopPage, .workshopReload, .workshopSelect, .workshopSubscribe, .workshopCancelDownload,
+             .workshopAgeAnswer, .workshopAgeCancel, .workshopPage, .workshopReload, .workshopSelect, .workshopSubscribe, .workshopSubscribePreset, .workshopCancelDownload,
              .workshopUnsubscribe, .workshopFavourite, .workshopCopyLink, .workshopOpenInSteam, .workshopShowSteamPages, .workshopToggleFilterPanel:
             await executeWorkshopGrid(action)
         case .installedToggleFilterPanel, .installedFilterBox, .installedFilterAll, .installedShowOnly, .installedResetFilters, .installedSort,
@@ -1039,6 +1150,10 @@ public final class AppModel {
         case .wizardFinish, .wizardSkip, .installedScreensaverMode, .screensaverMatchesWallpaper, .screensaverChoose, .openPicture, .setFileProperty,
              .resetSettings, .setFadeTransition, .setTheme:
             await executeRoundThree(action)
+        case .togglePanel, .setWindowSkin, .setSnowfall:
+            await executeLook(action)
+        case .workshopHover, .workshopPrefetch, .workshopVisibility:
+            await executeFastWorkshop(action)
         default:
             await executeLibrary(action)
         }
@@ -1059,6 +1174,8 @@ public final class AppModel {
         await readUpdateSettings()
         await readAutomation()
         await readWizardState()
+        // 1.1.1: the keeper's settings («Настройки → Общее»).
+        loadSteamRowSettings()
         if startIt {
             await startAgent(quiet: true)
         } else {
@@ -1078,6 +1195,10 @@ public final class AppModel {
         /// Held back while «Удалить Driftglass…» works: the application quits when it has ended
         /// (`onUninstalled` after a complete removal, `onQuitReady` after one that stopped).
         case afterRemoval
+        /// Held back while «Перезапустить Steam» runs (1.1.1): Steam was asked to quit on his click
+        /// and is started again before the application ends. `onQuitReady` is called when the
+        /// restart has ended, or, when its panel is open, when the panel has been closed.
+        case afterSteamRestart
     }
 
     /// True while files of the library are being copied or deleted, by an action of the window or
@@ -1118,6 +1239,14 @@ public final class AppModel {
                 say(Text.quitWaitsForUninstall)
             }
             return .afterRemoval
+        }
+        // Steam was asked to quit on this click (`steam://exit` also makes Steam end Wallpaper
+        // Engine, whose launcher then asks this window to close): the restart ends first, so that
+        // Steam is started again. A second request goes through.
+        if steamRestart != nil, !quitHeldForRestart {
+            quitHeldForRestart = true
+            say(Text.quitWaitsForSteamRestart)
+            return .afterSteamRestart
         }
         guard fileWorkRunning, !quitHeld else { return .now }
         quitHeld = true
@@ -1190,6 +1319,9 @@ public final class AppModel {
     private func apply(itemID: String, display: UInt32?) async {
         // The grid's list follows its filter; «Мониторы» offers every wallpaper (increment 7).
         applyOutcome = nil
+        // 1.1.1 touch-up: a wallpaper on another page or in a playlist (not on «Главная») is read
+        // from the library's whole list, as «Мастерская» does it.
+        if !items.contains(where: { $0.id == itemID }), !wallpaperChoices.contains(where: { $0.id == itemID }) { await loadWallpaperChoices() }
         guard let item = items.first(where: { $0.id == itemID }) ?? wallpaperChoices.first(where: { $0.id == itemID }) else {
             fail(Text.itemGone)
             applyOutcome = ApplyOutcome(item: itemID, applied: false, serial: messageSerial)
@@ -1523,6 +1655,7 @@ public final class AppModel {
     private func stopAgent() async {
         busyCount += 1
         defer { busyCount -= 1; changed() }
+        lastStopFailure = nil
         changed()
         let jobs = self.jobs
         let result = await Task.detached { () -> Result<Bool, AgentJobError> in
@@ -1537,12 +1670,15 @@ public final class AppModel {
         switch result {
         case .failure(let error):
             await refresh(includeJob: true)
+            lastStopFailure = error.description
             fail(error.description)
         case .success(let wasLoaded):
             let gone = wasLoaded ? await waitForAgent(running: false) : false
             await refresh(includeJob: true)
             if case .running(let snapshot) = agent {
-                fail(wasLoaded && !gone ? Text.agentStillAnswers : Text.agentOutsideLaunchdCannotStop(snapshot.pid))
+                let why = wasLoaded && !gone ? Text.agentStillAnswers : Text.agentOutsideLaunchdCannotStop(snapshot.pid)
+                lastStopFailure = why
+                fail(why)
             } else {
                 say(wasLoaded ? Text.agentStopped : Text.agentWasNotRunning)
             }

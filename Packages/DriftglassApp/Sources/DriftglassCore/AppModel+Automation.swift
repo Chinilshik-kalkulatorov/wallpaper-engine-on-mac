@@ -501,7 +501,9 @@ extension AppModel {
         }
         let running = (runningApplications?() ?? []).filter { $0.bundleIdentifier != ownBundleIdentifier }
         return AppRulesView(offered: offered, reason: reason, rows: rows, running: running, severalDisplays: displays.count > 1,
-                            wallpapers: wallpaperChoices.map { ($0.id, $0.title) }, playlists: savedPlaylistNames,
+                            // 1.1.1 touch-up (review fix): no phone wallpaper, unless a rule names it already.
+                            wallpapers: wallpaperChoices.filter { entry in !entry.isPortrait || automation.appRules.contains { $0.target == entry.id } }
+                                .map { ($0.id, $0.title) }, playlists: savedPlaylistNames,
                             profiles: automation.profiles.map(\.name), banner: appRuleBanner)
     }
 

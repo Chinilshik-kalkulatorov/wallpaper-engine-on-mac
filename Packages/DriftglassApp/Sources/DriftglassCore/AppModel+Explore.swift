@@ -21,7 +21,9 @@ extension AppModel {
             explore.opened = true
             await readBlockedAuthors()
             await readExploreRows()
-            for row in explore.rows.prefix(AppModel.exploreInitialRows) { await loadExploreRow(row.id, refresh: false) }
+            // 1.1.0: the rows are asked together (the page lane of the transport still keeps them
+            // a second apart; a row held on disk shows at once).
+            await loadExploreRows(explore.rows.prefix(AppModel.exploreInitialRows).map(\.id), refresh: false)
         case .exploreReload:
             explore.opened = true
             await readBlockedAuthors()
@@ -30,7 +32,7 @@ extension AppModel {
             explore.contents = [:]
             explore.failures = [:]
             changed()
-            for id in (asked.isEmpty ? explore.rows.prefix(AppModel.exploreInitialRows).map(\.id) : asked) { await loadExploreRow(id, refresh: true) }
+            await loadExploreRows(asked.isEmpty ? explore.rows.prefix(AppModel.exploreInitialRows).map(\.id) : asked, refresh: true)
         case .exploreLoadRow(let id):
             guard explore.contents[id] == nil, !explore.loading.contains(id) else { return }
             await loadExploreRow(id, refresh: false)
@@ -80,6 +82,15 @@ extension AppModel {
             explore.failure = Text.exploreNotRead(Text.failure(failure))
         }
         changed()
+    }
+
+    /// Several rows at once, each its own request.
+    func loadExploreRows(_ ids: [String], refresh: Bool) async {
+        await withTaskGroup(of: Void.self) { group in
+            for id in ids {
+                group.addTask { await self.loadExploreRow(id, refresh: refresh) }
+            }
+        }
     }
 
     /// One request for the row (held ten minutes by the catalogue): 20 of its files, the files

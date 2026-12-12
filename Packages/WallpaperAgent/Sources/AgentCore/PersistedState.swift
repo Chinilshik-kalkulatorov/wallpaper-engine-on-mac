@@ -67,6 +67,28 @@ public struct PersistedState: Codable, Equatable, Sendable {
     public var hotkeys: [HotkeySpec]?
     /// Round 3 (capability `profiles`): the profiles saved through the agent.
     public var profiles: [NamedProfile]?
+    /// 1.1.0 (contract rule 3, «sound wins over a covered desktop»): present once the saved
+    /// rules were moved to `AgentRules.soundDefaults` (`migrateSoundRules`), so that it happens
+    /// once and a choice the owner makes afterwards is kept. The value names the version that
+    /// did it.
+    public var soundRulesMigration: String?
+
+    /// The mark `migrateSoundRules` leaves.
+    public static let soundRulesMigrationMark = "1.1.0"
+
+    /// Moves saved rules to the defaults of 1.1.0 once: `whenFocused` run, `whenCovered` run,
+    /// `whenFullscreen` pause-picture; every other rule stays. Returns the names that changed
+    /// (empty when nothing did: no saved rules, they were the defaults already, or the
+    /// migration was done before). The mark is set in every case, so it never runs again.
+    @discardableResult
+    public mutating func migrateSoundRules() -> [String] {
+        guard soundRulesMigration == nil else { return [] }
+        soundRulesMigration = Self.soundRulesMigrationMark
+        guard let before = rules else { return [] }
+        let after = before.withSoundDefaults()
+        rules = after
+        return after.differences(from: before)
+    }
 
     public init(version: Int = 1, all: Entry? = nil, displays: [String: Entry] = [:],
                 sceneOutcomes: [String: SceneEngineOutcome]? = nil, rules: AgentRules? = nil) {

@@ -409,7 +409,7 @@ final class ScreensaverController {
     private func makeSession(for display: DisplayDescription, agent: AgentController) -> DisplaySession {
         let reasons = agent.globalPolicy.globalReasons.subtracting([.screensaver])
         let session = DisplaySession(display: display, level: presentation.level, frameRate: agent.rules.fps,
-                                     sceneScale: agent.rules.effectiveSceneScale, pauseWhenCovered: false, initialReasons: reasons,
+                                     sceneScale: agent.rules.effectiveSceneScale, coverAction: .run, initialReasons: reasons,
                                      ignoreOcclusion: true, log: log, role: "Screensaver", screensaverLook: look,
                                      makeRenderer: agent.rendererFactory())
         session.setQuality(agent.rules.quality)

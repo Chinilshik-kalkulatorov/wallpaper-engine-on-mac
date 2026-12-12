@@ -141,16 +141,30 @@ func catalogErrorNow(_ body: () throws -> Void) -> WorkshopCatalogError? {
 }
 
 @Suite struct WorkshopAddressTests {
+    /// 1.1.1 touch-up: every query for wallpapers leaves the portrait resolutions out.
+    static let portrait = WorkshopFilterDefaults.portraitResolutions.map { "&excludedtags%5B%5D=" + $0.replacingOccurrences(of: " ", with: "%20") }.joined()
+
+    @Test func noQueryForWallpapersAsksForPortraitOnes() {
+        #expect(WorkshopFilterDefaults.portraitResolutions == ["Portrait Standard Definition", "Portrait 720 x 1280", "Portrait 1080 x 1920",
+                                                               "Portrait 1440 x 2560", "Portrait 2160 x 3840"])
+        #expect(WorkshopQuery(sort: .topRated).address().contains(Self.portrait))
+        #expect(!WorkshopQuery(sort: .topRated, section: .collections).address().contains("Portrait"))
+        #expect(WorkshopQuery(childOf: "3900000101").address().contains(Self.portrait + "&childpublishedfileid=3900000101"))
+        // A tag the query excludes already is not named twice.
+        let twice = WorkshopQuery(sort: .topRated, excludedTags: ["Portrait 720 x 1280"]).address()
+        #expect(twice.components(separatedBy: "Portrait%20720%20x%201280").count == 2)
+    }
+
     @Test func theAddressIsTheContractsWithEveryValueEncoded() {
         let query = WorkshopQuery(sort: .trendMonth, page: 3, searchText: "paper boat", requiredTags: ["Approved", "Audio responsive"], excludedTags: ["Application", "Asset", "1920 x 1080"])
         #expect(query.address() == "https://steamcommunity.com/workshop/browse/?appid=431960&section=readytouseitems&browsesort=trend&days=30&p=3"
             + "&searchtext=paper%20boat&requiredtags%5B%5D=Approved&requiredtags%5B%5D=Audio%20responsive"
-            + "&excludedtags%5B%5D=Application&excludedtags%5B%5D=Asset&excludedtags%5B%5D=1920%20x%201080&l=english")
+            + "&excludedtags%5B%5D=Application&excludedtags%5B%5D=Asset&excludedtags%5B%5D=1920%20x%201080" + WorkshopAddressTests.portrait + "&l=english")
         // A sort without days names none; no text names no searchtext. Application and Asset are
         // excluded in every query for wallpapers, also one that names no tag.
         #expect(WorkshopQuery(sort: .topRated).address() == "https://steamcommunity.com/workshop/browse/?appid=431960&section=readytouseitems&browsesort=toprated&p=1"
-            + "&excludedtags%5B%5D=Application&excludedtags%5B%5D=Asset&l=english")
-        #expect(WorkshopQuery(sort: .subscriptions, page: 7).address().contains("browsesort=totaluniquesubscribers&p=7&excludedtags%5B%5D=Application&excludedtags%5B%5D=Asset&l=english"))
+            + "&excludedtags%5B%5D=Application&excludedtags%5B%5D=Asset" + WorkshopAddressTests.portrait + "&l=english")
+        #expect(WorkshopQuery(sort: .subscriptions, page: 7).address().contains("browsesort=totaluniquesubscribers&p=7&excludedtags%5B%5D=Application&excludedtags%5B%5D=Asset" + WorkshopAddressTests.portrait + "&l=english"))
         #expect(WorkshopQuery(sort: .topRated, section: .collections).address() == "https://steamcommunity.com/workshop/browse/?appid=431960&section=collections&browsesort=toprated&p=1&l=english")
     }
 
@@ -182,7 +196,7 @@ func catalogErrorNow(_ body: () throws -> Void) -> WorkshopCatalogError? {
         #expect(WorkshopQuery(childOf: "not an id").address().contains("childpublishedfileid") == false)
         #expect(WorkshopQuery(section: .collections).address().contains("section=collections"))
         let range = WorkshopQuery(sort: .topRated, createdFrom: 1_767_225_600, createdUntil: 1_798_761_600)
-        #expect(range.address().hasSuffix("&p=1&excludedtags%5B%5D=Application&excludedtags%5B%5D=Asset&created_date_range_filter_start=1767225600&created_date_range_filter_end=1798761600&l=english"))
+        #expect(range.address().hasSuffix("&p=1&excludedtags%5B%5D=Application&excludedtags%5B%5D=Asset" + WorkshopAddressTests.portrait + "&created_date_range_filter_start=1767225600&created_date_range_filter_end=1798761600&l=english"))
     }
 
     @Test func theOtherAddressesOfTheCatalogue() {
@@ -209,7 +223,7 @@ func catalogErrorNow(_ body: () throws -> Void) -> WorkshopCatalogError? {
         #expect(WorkshopFilter.Group.genre.knownTags.count == 25 && WorkshopFilter.Group.resolution.knownTags.count == 25)
         let query = filter.query(ageGateConfirmed: false)
         #expect(query.address() == "https://steamcommunity.com/workshop/browse/?appid=431960&section=readytouseitems&browsesort=trend&days=365&p=1"
-            + "&excludedtags%5B%5D=Application&excludedtags%5B%5D=Asset&excludedtags%5B%5D=Questionable&excludedtags%5B%5D=Mature&excludedtags%5B%5D=Unspecified&l=english")
+            + "&excludedtags%5B%5D=Application&excludedtags%5B%5D=Asset&excludedtags%5B%5D=Questionable&excludedtags%5B%5D=Mature&excludedtags%5B%5D=Unspecified" + WorkshopAddressTests.portrait + "&l=english")
     }
 
     @Test func anUncheckedBoxOfEveryGroupIsAnExcludedTag() {
@@ -282,7 +296,10 @@ func catalogErrorNow(_ body: () throws -> Void) -> WorkshopCatalogError? {
         // A sort only Steam serves is kept by name; the query falls back to the year's trend.
         #expect(filter.sortName == "my_favorites" && filter.sort == .trendYear)
         #expect(filter.requiredTags() == ["Approved"])
-        #expect(filter.excludedTags(ageGateConfirmed: true) == ["Application", "Asset", "Web", "Mature", "Anime", "A tag of tomorrow", "Portrait 720 x 1280"])
+        // The hidden Portrait boxes decide nothing (1.1.1 touch-up): every portrait resolution goes
+        // out with every query anyway (`sentExcludedTags`).
+        #expect(filter.excludedTags(ageGateConfirmed: true) == ["Application", "Asset", "Web", "Mature", "Anime", "A tag of tomorrow"])
+        #expect(filter.query(ageGateConfirmed: true).sentExcludedTags.suffix(5) == ArraySlice(WorkshopFilterDefaults.portraitResolutions))
         filter.set("Web", in: .type, on: true)
         let written = try #require(try JSONSerialization.jsonObject(with: Data(filter.json.utf8)) as? [String: Any])
         #expect((written["typetags"] as? [String: Bool])?["Web"] == true)
@@ -327,7 +344,7 @@ let handWrittenBrowsePage = #"""
     <!DOCTYPE html>
     <html class=" responsive" lang="en"><head><title>Steam Workshop::Wallpaper Engine</title></head><body>
     <div id="application_root"><div>Workshop</div></div>
-    <script type="application/json" id="valve-ssr-data" nonce="11111111-2222-3333-4444-555555555555">{"route":"/workshop/browse","cdn":"cdn.example.invalid","loaderData":["{\"steamid\":\"0\",\"bInsideModal\":false}","{\"app\":{\"appid\":431960},\"savedQuery\":{},\"serverQuery\":{\"appid\":431960,\"browse_sort\":\"trend\",\"section\":\"readytouseitems\",\"page\":1,\"num_per_page\":30,\"trend_days\":365,\"search_text\":\"\",\"search_text_target\":0,\"required_tags\":[\"Approved\"],\"excluded_tags\":[\"Application\",\"Asset\"],\"childpublishedfileid\":\"\",\"required_apps_preset\":0,\"admin_view\":false}}"],"renderContext":{"localizationSettings":{},"queryData":"{\"mutations\":[],\"queries\":[{\"state\":{\"data\":{\"appid\":431960},\"status\":\"success\"},\"queryKey\":[\"apphub\",431960],\"queryHash\":\"a\"},{\"state\":{\"data\":{\"eresult\":1,\"current_page\":1,\"total_pages\":2,\"total_count\":31,\"results\":[{\"publishedfileid\":\"3900000777\",\"creator\":\"76561190000000077\",\"consumer_appid\":431960,\"file_type\":0,\"preview_url\":\"https://images.steamusercontent.com/ugc/777000777000777/AA77AA77AA77/\",\"title\":\"Tide \\u0026 Lanterns\",\"short_description\":\"Slow water \\u003cb\\u003eat dusk\\u003c/b\\u003e.\",\"workshop_accepted\":false,\"flags\":0,\"reactions\":[],\"num_children\":4,\"children\":[],\"previews\":[],\"time_created\":1700000000,\"time_updated\":1700003600,\"file_size\":\"7340032\",\"tags\":[{\"tag\":\"Scene\",\"display_name\":\"Scene\"},{\"tag\":\"Approved\",\"display_name\":\"Approved\"},{\"tag\":\"Everyone\",\"display_name\":\"Everyone\"}],\"content_descriptorids\":[],\"subscriptions\":120,\"favorited\":7,\"lifetime_subscriptions\":150,\"lifetime_favorited\":9,\"lifetime_playtime_sessions\":\"0\",\"views\":900,\"num_comments_public\":3,\"hcontent_file\":\"7700000000000000001\",\"consumer_shortcutid\":0,\"star_rating\":4,\"total_votes\":55,\"link_tags\":[]}],\"next_cursor\":\"\",\"creator_player_link_details\":[{\"public_data\":{\"steamid\":\"76561190000000077\",\"visibility_state\":3,\"profile_state\":1,\"persona_name\":\"Marlow\",\"profile_url\":\"marlow\",\"content_country_restricted\":false},\"private_data\":{}}]},\"dataUpdateCount\":1,\"error\":null,\"status\":\"success\",\"fetchStatus\":\"idle\"},\"queryKey\":[\"workshop_browse\",{\"appid\":431960,\"browse_sort\":\"trend\"},1],\"queryHash\":\"b\"}]}"},"Config":{"LANGUAGE":"english"},"UserConfig":{"logged_in":false,"steamid":"0"}}</script>
+    <script type="application/json" id="valve-ssr-data" nonce="11111111-2222-3333-4444-555555555555">{"route":"/workshop/browse","cdn":"cdn.example.invalid","loaderData":["{\"steamid\":\"0\",\"bInsideModal\":false}","{\"app\":{\"appid\":431960},\"savedQuery\":{},\"serverQuery\":{\"appid\":431960,\"browse_sort\":\"trend\",\"section\":\"readytouseitems\",\"page\":1,\"num_per_page\":30,\"trend_days\":365,\"search_text\":\"\",\"search_text_target\":0,\"required_tags\":[\"Approved\"],\"excluded_tags\":[\"Application\",\"Asset\",\"Portrait Standard Definition\",\"Portrait 720 x 1280\",\"Portrait 1080 x 1920\",\"Portrait 1440 x 2560\",\"Portrait 2160 x 3840\"],\"childpublishedfileid\":\"\",\"required_apps_preset\":0,\"admin_view\":false}}"],"renderContext":{"localizationSettings":{},"queryData":"{\"mutations\":[],\"queries\":[{\"state\":{\"data\":{\"appid\":431960},\"status\":\"success\"},\"queryKey\":[\"apphub\",431960],\"queryHash\":\"a\"},{\"state\":{\"data\":{\"eresult\":1,\"current_page\":1,\"total_pages\":2,\"total_count\":31,\"results\":[{\"publishedfileid\":\"3900000777\",\"creator\":\"76561190000000077\",\"consumer_appid\":431960,\"file_type\":0,\"preview_url\":\"https://images.steamusercontent.com/ugc/777000777000777/AA77AA77AA77/\",\"title\":\"Tide \\u0026 Lanterns\",\"short_description\":\"Slow water \\u003cb\\u003eat dusk\\u003c/b\\u003e.\",\"workshop_accepted\":false,\"flags\":0,\"reactions\":[],\"num_children\":4,\"children\":[],\"previews\":[],\"time_created\":1700000000,\"time_updated\":1700003600,\"file_size\":\"7340032\",\"tags\":[{\"tag\":\"Scene\",\"display_name\":\"Scene\"},{\"tag\":\"Approved\",\"display_name\":\"Approved\"},{\"tag\":\"Everyone\",\"display_name\":\"Everyone\"}],\"content_descriptorids\":[],\"subscriptions\":120,\"favorited\":7,\"lifetime_subscriptions\":150,\"lifetime_favorited\":9,\"lifetime_playtime_sessions\":\"0\",\"views\":900,\"num_comments_public\":3,\"hcontent_file\":\"7700000000000000001\",\"consumer_shortcutid\":0,\"star_rating\":4,\"total_votes\":55,\"link_tags\":[]}],\"next_cursor\":\"\",\"creator_player_link_details\":[{\"public_data\":{\"steamid\":\"76561190000000077\",\"visibility_state\":3,\"profile_state\":1,\"persona_name\":\"Marlow\",\"profile_url\":\"marlow\",\"content_country_restricted\":false},\"private_data\":{}}]},\"dataUpdateCount\":1,\"error\":null,\"status\":\"success\",\"fetchStatus\":\"idle\"},\"queryKey\":[\"workshop_browse\",{\"appid\":431960,\"browse_sort\":\"trend\"},1],\"queryHash\":\"b\"}]}"},"Config":{"LANGUAGE":"english"},"UserConfig":{"logged_in":false,"steamid":"0"}}</script>
     </body></html>
     """#
 
@@ -400,8 +417,10 @@ let handWrittenBrowsePage = #"""
         #expect(try ignored(asked: WorkshopQuery(searchText: "pier"), served: WorkshopQuery()) == [WorkshopIgnoredParameter(name: "searchtext", asked: "pier", served: "")])
         #expect(try ignored(asked: WorkshopQuery(requiredTags: ["Approved", "Customizable"]), served: WorkshopQuery(requiredTags: ["Approved"]))
             == [WorkshopIgnoredParameter(name: "requiredtags[]", asked: "Approved, Customizable", served: "Approved")])
+        // (every query for files also leaves out the portrait resolutions, 1.1.1 touch-up)
+        let portrait = WorkshopFilterDefaults.portraitResolutions.joined(separator: ", ")
         #expect(try ignored(asked: WorkshopQuery(excludedTags: ["Anime", "MMD"]), served: WorkshopQuery())
-            == [WorkshopIgnoredParameter(name: "excludedtags[]", asked: "Application, Asset, Anime, MMD", served: "Application, Asset")])
+            == [WorkshopIgnoredParameter(name: "excludedtags[]", asked: "Application, Asset, Anime, MMD, " + portrait, served: "Application, Asset, " + portrait)])
         // The order of the tags is Steam's business.
         #expect(try ignored(asked: WorkshopQuery(excludedTags: ["Anime", "MMD"]), served: WorkshopQuery(excludedTags: ["MMD", "Anime"])).isEmpty)
         #expect(try ignored(asked: WorkshopQuery(childOf: "3900000101"), served: WorkshopQuery()).map(\.name) == ["childpublishedfileid"])
@@ -589,6 +608,9 @@ let handWrittenItemPage = """
     @Test func aPresetPageTypedByHandGivesItsBaseAndItsPlainText() throws {
         let page = try WorkshopItemPageParser.parse(Data(handWrittenItemPage.utf8), workshopID: "3900000555", now: Sample.now)
         #expect(page.workshopID == "3900000555" && page.title == "Kelp & Glass")
+        // 1.1.1 touch-up: the author's avatar, for the head of the installed details.
+        #expect(page.author?.avatarURL == "https://avatars.example.steamstatic.com/55_medium.jpg")
+        #expect(WorkshopItemDetails(page: page, fetchedAt: 0).authorAvatarURL == "https://avatars.example.steamstatic.com/55_medium.jpg")
         #expect(page.descriptionText == """
             Quite spare. Slow kelp.
 
@@ -606,7 +628,8 @@ let handWrittenItemPage = """
         #expect(page.tagGroups.map(\.name) == ["Miscellaneous", "Type", "Age Rating", "Category"])
         #expect(page.tags == ["Audio responsive", "Customizable", "Scene", "Everyone", "Preset"])
         // 76561197960265728 + 1839734327.
-        #expect(page.author == WorkshopItemPage.Author(name: "Brine & Co", steamID: "76561199800000055", profilePath: "id/brine"))
+        #expect(page.author == WorkshopItemPage.Author(name: "Brine & Co", steamID: "76561199800000055", profilePath: "id/brine",
+                                                       avatarURL: "https://avatars.example.steamstatic.com/55_medium.jpg"))
         #expect(page.fileSize == 2_719_000)
         // 14 Jul 2021 09:26 Pacific daylight time; 9 Nov (of the running year, 2026) 15:41 Pacific standard time.
         #expect(page.timeCreated == 1_626_279_960)
@@ -621,7 +644,10 @@ let handWrittenItemPage = """
         let page = try WorkshopItemPageParser.parse(Data(html.utf8), workshopID: "3900000101", now: Sample.now)
         #expect(page.title == expected.title && page.descriptionText == expected.descriptionText)
         #expect(page.previews == expected.previews)
-        #expect(page.tagGroups == expected.tagGroups && page.author == expected.author)
+        // The sample page gives every author the same avatar (1.1.1 touch-up).
+        var author = expected.author
+        author?.avatarURL = "https://avatars.example.steamstatic.com/0000_medium.jpg"
+        #expect(page.tagGroups == expected.tagGroups && page.author == author)
         #expect(page.requiredItems.isEmpty && !page.isPreset && page.presetBaseID == nil)
         // The page writes 6.412 MB and whole minutes.
         #expect(page.fileSize == 6_412_000)

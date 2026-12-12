@@ -49,7 +49,7 @@ extension AppModel {
         case .setTargetDisplay(let display):
             await setTargetDisplay(display)
         case .restartSteam:
-            await restartSteam()
+            await runSteamRestart(withPanel: false)
         case .setOpenSteamPageOnSubscribe(let on):
             windowState.openSteamPageOnSubscribe = on
             saveWindowState()
@@ -388,7 +388,8 @@ extension AppModel {
     /// Takes what a look at the client found. True when anything of it differs from the look before.
     func noteClient(_ look: ClientLook?) -> Bool {
         guard let look else { return false }
-        let differs = look != client || look.jobs != downloadJobs
+        let pruned = pruneOneClick(jobs: look.jobs)
+        let differs = look != client || look.jobs != downloadJobs || pruned
         client = look
         downloadJobs = look.jobs
         return differs
@@ -454,7 +455,7 @@ extension AppModel {
 
     /// The line at the bottom of the window.
     public var steamBar: SteamBar {
-        SteamBar.make(row: steamRow, client: client?.state, jobs: downloadJobs, restart: steamRestart, helperAvailable: steamRowHelper != nil)
+        SteamBar.make(row: steamRow, client: client?.state, jobs: presentedJobs, restart: steamRestart, helperAvailable: steamRowHelper != nil)
     }
 
     /// The lines of «Настройки → Общее» about the row.
@@ -465,14 +466,27 @@ extension AppModel {
     /// «Перезапустить Steam»: `steam://exit` on this click, wait until the client has ended (at
     /// most a minute), the helper's `patch`, then the client is started again. Without the helper
     /// nothing is asked of Steam at all.
-    private func restartSteam() async {
+    ///
+    /// 1.1.1: the same flow runs for the panel of a reset row (`withPanel`). Then the panel shows
+    /// its steps, a client still there after 60 s gets «Закрыть Steam» (his click only) instead of
+    /// the end of the flow, «already» from the helper (the keeper got there first) counts as done,
+    /// and the result is read back from the helper's `status` before Steam is started.
+    func runSteamRestart(withPanel: Bool) async {
         guard steamRestart == nil else { return }
+        if withPanel {
+            guard rowPanel != nil else { return }
+            rowPanel?.stage = .running
+            rowPanel?.note = nil
+            rowPanel?.result = nil
+            rowPanel?.resultIsError = false
+            rowRestartCancelled = false
+        }
         guard let helper = steamRowHelper else {
-            fail(Text.steamRowHelperMissing)
+            endRestart(withPanel: withPanel, failedStep: RowResetPanel.quitStep, Text.steamRowHelperMissing)
             return
         }
         guard let openAddress, let exit = URL(string: SteamClientAddresses.exit) else {
-            fail(Text.steamExitNotOpened)
+            endRestart(withPanel: withPanel, failedStep: RowResetPanel.quitStep, Text.steamExitNotOpened)
             return
         }
         busyCount += 1
@@ -480,43 +494,108 @@ extension AppModel {
             busyCount -= 1
             steamRestart = nil
             changed()
+            releaseQuitHeldForRestart()
         }
         let isRunning = library.environment.steamIsRunning
+        // 1.1.1 touch-up: the «Terminating» this restart causes must not stop the wallpapers.
+        let support = paths.supportDirectory
+        SteamRowAttach.beginRestart(in: support)
+        defer { SteamRowAttach.endRestart(in: support) }
         steamRestart = .quitting
+        setRowStep(RowResetPanel.quitStep, .active, withPanel)
         changed()
         if await Task.detached(operation: { isRunning() }).value {
             guard openAddress(exit) else {
-                fail(Text.steamExitNotOpened)
+                endRestart(withPanel: withPanel, failedStep: RowResetPanel.quitStep, Text.steamExitNotOpened)
                 return
             }
-            let deadline = Date().addingTimeInterval(steamExitTimeout)
+            var deadline = Date().addingTimeInterval(steamExitTimeout)
+            var watchingAfterCancel = false
             while await Task.detached(operation: { isRunning() }).value {
-                if Date() >= deadline {
+                if withPanel {
+                    if rowRestartCancelled, !watchingAfterCancel {
+                        // His «Отмена» (offered only with «Закрыть Steam»): Steam was already asked
+                        // to quit on this click and may still close. The panel stops offering and
+                        // watches once more as long: a client that ends now is followed by the
+                        // patch and Steam started again, as in 1.0.0.
+                        watchingAfterCancel = true
+                        deadline = Date().addingTimeInterval(steamExitTimeout)
+                        rowPanel?.offersCloseSteam = false
+                        rowPanel?.note = Text.rowResetCancelWatching(seconds: Int(steamExitTimeout))
+                        changed()
+                    } else if watchingAfterCancel {
+                        if Date() >= deadline {
+                            // The client outlasted that too: nothing was touched, Steam still runs.
+                            endRestart(withPanel: withPanel, failedStep: RowResetPanel.quitStep, Text.rowResetCancelled)
+                            return
+                        }
+                    } else if Date() >= deadline, rowPanel?.offersCloseSteam == false {
+                        // The panel offers «Закрыть Steam»; only his click asks the client to close.
+                        rowPanel?.offersCloseSteam = true
+                        rowPanel?.note = Text.rowResetNotQuit(seconds: Int(steamExitTimeout))
+                        changed()
+                    }
+                } else if Date() >= deadline {
                     fail(Text.steamDidNotQuit(seconds: Int(steamExitTimeout)))
                     return
                 }
                 try? await Task.sleep(nanoseconds: UInt64(max(0.01, steamExitPoll) * 1_000_000_000))
             }
         }
+        if withPanel {
+            rowPanel?.offersCloseSteam = false
+            rowPanel?.note = nil
+        }
+        setRowStep(RowResetPanel.quitStep, .done, withPanel)
+        setRowStep(RowResetPanel.patchStep, .active, withPanel)
         steamRestart = .patching
         changed()
         let outcome = await Task.detached { helper.run(.patch) }.value
         var problem: String?
+        var patchedBy: SteamRowReport.Result?
         switch outcome {
         case .report(let report):
             ownRowReport = OwnRowReport(report: report, at: Date())
             switch report.result {
-            case .ok, .already, .patched, .unpatched: break
+            // `already`: the keeper (or the agent) patched between the client's end and this run.
+            case .ok, .already, .patched, .unpatched: patchedBy = report.result
             default: problem = Text.steamRowResult(report.result.rawValue, detail: report.detail)
             }
         case .unreadable(let why):
             problem = Text.steamRowHelperUnreadable(why)
         }
+        // The panel's result is read back from the helper's `status`, before the client starts
+        // again (a started client may take Valve's record anew; the patch of the newest change holds).
+        var readBack: SteamRowReport?
+        if withPanel, problem == nil {
+            switch await Task.detached(operation: { helper.run(.status) }).value {
+            case .report(let report):
+                ownRowReport = OwnRowReport(report: report, at: Date())
+                readBack = report
+                if !(report.installed && report.patched) { problem = Text.rowResetStatusDisagrees(report) }
+            case .unreadable(let why):
+                problem = Text.rowResetStatusUnreadable(Text.steamRowHelperUnreadable(why))
+            }
+        }
+        setRowStep(RowResetPanel.patchStep, problem == nil ? .done : .failed, withPanel)
         // Steam was quit on this click: it is started again whatever the helper said.
         steamRestart = .starting
+        setRowStep(RowResetPanel.startStep, .active, withPanel)
         changed()
         let started = startSteam?() ?? false
-        await steamLook(.statusOnly, quiet: true)
+        setRowStep(RowResetPanel.startStep, started ? .done : .failed, withPanel)
+        if lookAfterRestart { await steamLook(.statusOnly, quiet: true) }
+        if withPanel {
+            var parts: [String] = []
+            if let problem {
+                parts.append(Text.steamRestartPatchFailed(problem))
+            } else {
+                parts.append(Text.rowResetDone(change: readBack?.changeNumber, keeperFirst: patchedBy == .already))
+            }
+            parts.append(started ? Text.rowResetSteamStarting : Text.steamNotStarted)
+            finishRowPanel(parts.joined(separator: " "), isError: problem != nil || !started)
+            return
+        }
         if let problem {
             fail([Text.steamRestartPatchFailed(problem), started ? Text.steamStarted : Text.steamNotStarted].joined(separator: " "))
         } else if started {
@@ -524,6 +603,45 @@ extension AppModel {
         } else {
             fail(Text.steamRestartDone + " " + Text.steamNotStarted)
         }
+    }
+
+    /// The restart has ended: a quit that was held for it (`answerQuit`, `.afterSteamRestart`) goes
+    /// on. With the panel open it goes on when the panel closes (the panel then ends as one of a
+    /// process started for it: by itself after a restart that went well, at «Закрыть» otherwise).
+    func releaseQuitHeldForRestart() {
+        guard quitHeldForRestart else { return }
+        quitHeldForRestart = false
+        if rowPanel != nil {
+            rowPanel?.standalone = true
+            quitAfterRowPanel = true
+            changed()
+            return
+        }
+        onQuitReady?()
+    }
+
+    /// His «ЗАПУСТИТЬ» (the reopen event) or `--show` while a quit is held for the restart: he wants
+    /// the window, so the held quit is dropped.
+    public func withdrawQuitHeldForRestart() {
+        quitHeldForRestart = false
+        quitAfterRowPanel = false
+    }
+
+    /// A step of the panel's restart; nothing without the panel.
+    private func setRowStep(_ index: Int, _ state: RowResetPanel.StepState, _ withPanel: Bool) {
+        guard withPanel, rowPanel != nil, index < (rowPanel?.steps.count ?? 0) else { return }
+        rowPanel?.steps[index].state = state
+    }
+
+    /// The restart stops before the record was touched: said in the window and, with the panel, as
+    /// its result with the step that failed.
+    private func endRestart(withPanel: Bool, failedStep: Int, _ text: String) {
+        guard withPanel else {
+            fail(text)
+            return
+        }
+        setRowStep(failedStep, .failed, true)
+        finishRowPanel(text, isError: true)
     }
 
     // MARK: - «Отписаться» from either grid
@@ -540,7 +658,9 @@ extension AppModel {
     public func unsubscribeQuestion(id: String) async -> UnsubscribeQuestion {
         var dependents: [String] = []
         if case .success(let found) = await library.run({ try $0.dependents(of: id) }) { dependents = found }
-        let entry = items.first { $0.id == id } ?? wallpaperChoices.first { $0.id == id }
+        var entry = items.first { $0.id == id } ?? wallpaperChoices.first { $0.id == id }
+        // Not in the grid's list (another page, a playlist): the library's own record.
+        if entry == nil, case .success(let found?) = await library.run({ try $0.entry(key: id) }) { entry = found }
         let shownTitle = entry?.title ?? workshop.tile(id)?.item.title ?? title(forKey: id) ?? id
         let hasCopy = entry?.isPresent ?? workshop.tile(id)?.mark.installed ?? false
         return UnsubscribeQuestion(title: Text.unsubscribeTitle(DisplayText.clean(shownTitle)),

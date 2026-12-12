@@ -244,21 +244,32 @@ final class RealLibraryLook {
         // all (its `cell` was nil while its entry existed). Such a tile is scrolled into view before its picture is checked, and
         // how many were out of view is written into the result, so the two causes stay apart.
         let outOfView = model.items.filter { cell($0) == nil }.map(\.title)
-        for item in model.items where cell(item) == nil {
-            if let index = model.items.firstIndex(where: { $0.id == item.id }) {
+        // 1.1.1 touch-up: the tiles fill the row now (Wallpaper Engine's grid), so they are larger
+        // and twenty may not stand in view at once: each tile is scrolled into view and looked at
+        // in turn, while it is made.
+        var notMade: [String] = []
+        var without: [String] = []
+        var shownWithPicture = Set<String>()
+        for (index, item) in model.items.enumerated() {
+            if cell(item) == nil {
                 window.grid.collectionView.scrollToItems(at: [IndexPath(item: index, section: 0)], scrollPosition: .nearestHorizontalEdge)
                 window.grid.collectionView.layoutSubtreeIfNeeded()
             }
-        }
-        for _ in 0..<200 {
-            if model.items.allSatisfy({ item in item.previewPath == nil || cell(item)?.thumbnail.image != nil }) { break }
-            try? await Task.sleep(nanoseconds: 50_000_000)
+            for _ in 0..<100 {
+                if item.previewPath == nil || cell(item)?.thumbnail.image != nil { break }
+                try? await Task.sleep(nanoseconds: 50_000_000)
+            }
+            if cell(item) == nil {
+                notMade.append(item.title)
+            } else if cell(item)?.thumbnail.image == nil {
+                without.append(item.title)
+            } else {
+                shownWithPicture.insert(item.id)
+            }
         }
         await settle()
-        let notMade = model.items.filter { cell($0) == nil }.map(\.title)
-        let without = model.items.filter { cell($0) != nil && cell($0)?.thumbnail.image == nil }.map(\.title)
         let gifs = model.items.filter { $0.previewPath?.lowercased().hasSuffix(".gif") == true }
-        let gifsShown = gifs.filter { cell($0)?.thumbnail.image != nil }
+        let gifsShown = gifs.filter { shownWithPicture.contains($0.id) }
         let viewNote = outOfView.isEmpty ? "" : " (out of view at first, scrolled to: \(outOfView.joined(separator: ", ")))"
         check("real library: every tile shows its preview", without.isEmpty && notMade.isEmpty,
               (without.isEmpty && notMade.isEmpty ? "20 of 20"
@@ -273,7 +284,7 @@ final class RealLibraryLook {
         if let program = model.items.first(where: { $0.kind == .application }) {
             let tile = cell(program)
             check("real library: the Windows program is marked in the grid",
-                  tile?.thumbnail.band == Text.cellWindowsOnly && (tile?.view.toolTip ?? "").contains(Text.windowsProgramNote),
+                  tile?.thumbnail.band == Text.cellWindowsOnly && (tile?.infoText ?? "").contains(Text.windowsProgramNote) && tile?.view.toolTip == nil,
                   "band «\(tile?.thumbnail.band ?? "none")» on «\(program.title)»")
         } else {
             check("real library: the Windows program is marked in the grid", false, "the library holds no item of the kind application")
@@ -282,28 +293,36 @@ final class RealLibraryLook {
         // so), not a remark: no tile says «есть замечание» for it, and the tile of the Windows
         // program, which has its band, has no second mark.
         let untyped = ["audiophile", "techno"].compactMap { entry(folder: $0) }
-        for item in untyped where cell(item) == nil {
-            if let index = model.items.firstIndex(where: { $0.id == item.id }) {
+        // Each tile is looked at while it is in view (they may not stand in view together).
+        var untypedClean: [Bool] = []
+        var marked: [LibraryEntry] = []
+        for (index, item) in model.items.enumerated() {
+            if cell(item) == nil {
                 window.grid.collectionView.scrollToItems(at: [IndexPath(item: index, section: 0)], scrollPosition: .nearestHorizontalEdge)
                 window.grid.collectionView.layoutSubtreeIfNeeded()
             }
+            let remark = cell(item)?.kindLabel.stringValue.contains(Text.cellHasProblem)
+            if remark == true { marked.append(item) }
+            if untyped.contains(where: { $0.id == item.id }) { untypedClean.append(item.note == nil && remark == false) }
         }
-        let marked = model.items.filter { cell($0)?.kindLabel.stringValue.contains(Text.cellHasProblem) == true }
         check("real library: a project without a type is not marked «есть замечание»",
-              untyped.count == 2 && untyped.allSatisfy { $0.note == nil && cell($0)?.kindLabel.stringValue.contains(Text.cellHasProblem) == false }
-                && !marked.contains { $0.kind == .application },
+              untyped.count == 2 && untypedClean == [true, true] && !marked.contains { $0.kind == .application },
               marked.isEmpty ? "no tile carries a remark" : "tiles with a remark: " + marked.map { "\($0.title) (\($0.note ?? "?"))" }.joined(separator: "; "))
         picture("grid-all-wallpapers")
 
         // An animated preview plays under the pointer, as with the test wallpapers.
         if let animated = gifs.first, let path = animated.previewPath {
-            _ = window.grid.hover(itemID: animated.id, inside: true)
-            for _ in 0..<160 where window.grid.animator.framesShown < 4 { try? await Task.sleep(nanoseconds: 50_000_000) }
-            check("real library: a real animated preview plays while the pointer is over its tile",
-                  window.grid.animator.playingItemID == animated.id && window.grid.animator.framesShown >= 4 && cell(animated)?.thumbnail.animationFrame != nil
+            if cell(animated) == nil, let index = model.items.firstIndex(where: { $0.id == animated.id }) {
+                window.grid.collectionView.scrollToItems(at: [IndexPath(item: index, section: 0)], scrollPosition: .nearestHorizontalEdge)
+                window.grid.collectionView.layoutSubtreeIfNeeded()
+                await settle()
+            }
+            // 1.1.1 touch-up: it plays by itself while its tile is in view.
+            for _ in 0..<160 where (cell(animated)?.animator.framesShown ?? 0) < 4 { try? await Task.sleep(nanoseconds: 50_000_000) }
+            check("real library: a real animated preview plays by itself while its tile is in view",
+                  (cell(animated)?.animator.framesShown ?? 0) >= 4 && cell(animated)?.thumbnail.animationFrame != nil
                     && window.grid.thumbnails.isCached(ThumbnailStore.animationKey(path)),
-                  "«\(animated.title)»: \(window.grid.animator.framesShown) frames drawn")
-            _ = window.grid.hover(itemID: animated.id, inside: false)
+                  "«\(animated.title)»: \(cell(animated)?.animator.framesShown ?? 0) frames drawn")
         }
         window.window.setContentSize(NSSize(width: 1200, height: 800))
         await settle()
@@ -322,7 +341,7 @@ final class RealLibraryLook {
               window.applyReasonLabel.stringValue)
         let panel = window.settingsPanel
         check("real library: the settings panel of the Windows program says what it is and offers no control",
-              panel.stateLabel.stringValue == Text.windowsProgramNote && panel.rows.isEmpty && panel.soundCheckbox.isHidden
+              panel.stateLabel.stringValue == Text.windowsProgramNote && panel.rows.isEmpty && panel.soundRow.isHidden
                 && panel.enginePopup.superview?.isHidden != false && OptionName.allCases.allSatisfy { panel.optionRow($0)?.isHidden == true },
               panel.stateLabel.stringValue)
         // A double-click goes the way of the button: the reason, and the agent is not asked.

@@ -1,4 +1,5 @@
 import Foundation
+import LibraryKit
 
 /// The state of the sheet «Удалить Driftglass» (increment 8).
 public struct UninstallState: Sendable, Equatable {
@@ -52,7 +53,10 @@ public struct UninstallView: Sendable, Equatable {
             return view
         }
         func mask(_ url: URL) -> String { LaunchFactsCollector.mask(url.path, identity: .current) }
-        // What goes.
+        // What goes. 1.1.1: the keeper's service first.
+        if survey.serviceManaged {
+            view.goes.append(Line(Text.uninstallServiceLine(survey.service?.label ?? SteamRowService.realLabel, loaded: survey.service?.loaded)))
+        }
         view.goes.append(Line(survey.jobLoaded ? Text.uninstallAgentLine(survey.jobLabel) : Text.uninstallAgentNotLoaded(survey.jobLabel)))
         view.goes.append(Line(Text.uninstallJobFilesLine(mask(survey.jobDirectory), Text.bytes(survey.bytes(.jobFiles)))))
         if let copy = survey.loginCopy {

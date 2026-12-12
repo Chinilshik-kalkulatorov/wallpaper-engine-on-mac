@@ -393,6 +393,12 @@ build that is installed); the first line of the agent's log says the same.
 - The reply to the test hook `menu-click` carries `opens` (`application` with `arguments`, or
   `url`): what the click would have opened.
 
+**Additions of 1.1.0** (docs/02-architecture.md, "Increment 12 contract", rule 3; capability
+`pause-picture`): sound wins over a covered desktop. The action `pause-picture` of `whenCovered`
+and `whenFullscreen` holds only the picture of a wallpaper that plays sound; the defaults are
+`whenFocused` run, `whenCovered` run, `whenFullscreen` pause-picture; saved rules are moved to
+them once. Section "1.1.0: sound wins over a covered desktop".
+
 **Additions of round 2 of increment 11** (docs/02-architecture.md, "Round 2: the window and the
 settings as Wallpaper Engine"). Message shapes stay version 2; the capabilities are
 `playlist-modes`, `playback-rules`, `other-audio`, `quality`, `stop-play` and `catalogue`.
@@ -2159,7 +2165,7 @@ false is `run`; it is taken and reported for one more version).
 | `lowPowerMode` | `keep`, `pause` | `keep` | `pause`: the same while Low Power Mode is on (reason `low-power`) |
 | `fps` | 10 to 120, whole | 30 | The default of the option `fps`: a wallpaper that never set its own follows it at once (loaded again where its renderer needs that, which `renderer.notes` says) |
 | `sceneScale` | 0.5 to 1 | 1 | The share of the display's pixels scenes are drawn with (a host that takes `scale` gets the share; any other draws smaller frames that the layer scales up) |
-| `pauseWhenCovered` | true, false | true | false: a covered window does not hold the wallpaper (`display.covered` still says it is covered) |
+| `pauseWhenCovered` | true, false | false since 1.1.0 (`whenCovered` `run`) | false: a covered window does not hold the wallpaper (`display.covered` still says it is covered); the old name of `whenCovered` |
 | `clicks` | true, false | true | false: clicks on the desktop are not forwarded, and no monitor for the mouse button is installed at all (capability `clicks`; section "Clicks on the desktop") |
 | `audio` | `on`, `off` (true and false are taken too) | `on` | `off`: nothing is captured, at once (not after the grace); audio listeners get 128 zeros once a second (capability `audio`; section "Audio response") |
 
@@ -2895,8 +2901,8 @@ All in `set-rules` and `state.rules`, next to the seven older rules.
 | Rule | Values | Default | Condition |
 |---|---|---|---|
 | `whenFocused` | `run`, `mute`, `pause` | `run` | another application is in front and has a normal window on the display. Finder, the Dock, the login window, Control Centre, Notification Centre, Spotlight and the program's own window do not count |
-| `whenCovered` | `run`, `mute`, `pause`, `stop` | `pause` | the wallpaper's window is covered, or on another Space (`display.covered`) |
-| `whenFullscreen` | `run`, `mute`, `pause`, `stop` | `pause` | a normal window of another application fills the display from edge to edge, the place of the menu bar included, while the wallpaper's window is covered |
+| `whenCovered` | `run`, `mute`, `pause-picture`, `pause`, `stop` | `run` (1.1.0; `pause` before) | the wallpaper's window is covered, or on another Space (`display.covered`) |
+| `whenFullscreen` | `run`, `mute`, `pause-picture`, `pause`, `stop` | `pause-picture` (1.1.0; `pause` before) | a normal window of another application fills the display from edge to edge, the place of the menu bar included, while the wallpaper's window is covered |
 | `whenOtherAudio` | `run`, `mute`, `pause` | `run` | another program plays sound. Only in an agent that announces `other-audio` |
 | `whenDisplayAsleep` | `pause`, `stop` | `pause` | the display sleeps |
 | `onBattery`, `lowPowerMode` | `keep`, `pause`, `stop` | `keep` | as before, with `stop` |
@@ -2940,6 +2946,8 @@ All in `set-rules` and `state.rules`, next to the seven older rules.
   screensaver: nothing is in front of it. For the same reason, while the screensaver shows a
   display's own wallpaper (source `current`), `focused` and `fullscreen` count as false for
   that display.
+- **`pause-picture`** (1.1.0): see "Sound wins over a covered desktop" below. A wallpaper that
+  plays sound plays on and only its picture is held; one that plays none is held as by `pause`.
 - **`stop`** holds the wallpaper and unloads its renderer (the scene host ends, the page and the
   player go); the wallpaper stays chosen (`wallpaper.source`, the playlist, the saved state) and
   is loaded again when the condition ends. `wallpaper.stopped` is `rule: <names>`, and
@@ -2952,8 +2960,11 @@ All in `set-rules` and `state.rules`, next to the seven older rules.
   and nothing is unloaded (`playback.stopHeldBack` names the rules); when the application ends
   while the condition still holds, the rule stops. `stop-playback` is not a rule and always stops.
 - **`state.displays[].playback`**: `conditions` (`focused`, `covered`, `fullscreen`,
-  `otherAudio`, `displayAsleep`), `mutedBy`, `stoppedBy`, `stopHeldBack` (rule names) and
-  `muted` (true during the 5 s too).
+  `otherAudio`, `displayAsleep`), `mutedBy`, `stoppedBy`, `stopHeldBack` (rule names),
+  `muted` (true during the 5 s too) and, since 1.1.0, `soundKeptBy` (the `pause-picture`
+  rules whose condition holds while the wallpaper plays sound, so that it plays on; absent when
+  none does) and `pictureHeldBy` (the same rules, only while the renderer really holds the
+  picture: a scene whose host draws at most 10 frames a second; absent otherwise).
 - **Where the conditions come from**, none of it behind a permission: the application in front
   from `NSWorkspace` and its notifications; the windows on screen from the window server's
   list (number, owner, level, bounds; no titles, nothing captured), read only when
@@ -3396,7 +3407,102 @@ or with `"transition":"none"`, a `set` loads as before. A fade needs a wallpaper
 visible window; otherwise the new one simply loads. `driftglassctl set <path> --transition fade
 [--transition-seconds <s>]`. The playlists' own transition is unchanged.
 
+## 1.1.0: sound wins over a covered desktop (capability `pause-picture`)
+
+docs/02-architecture.md, "Increment 12 contract", rule 3: a wallpaper that plays sound keeps
+playing its sound when another window covers it, when another application is focused, maximised
+or full screen; only the picture may pause. Message shapes stay version 2.
+
+- **The action `pause-picture`** of `whenCovered` and `whenFullscreen` (not of `whenFocused`,
+  `whenOtherAudio`, `whenDisplayAsleep`): while its condition holds, a wallpaper that *plays
+  sound* plays on and only its picture is held where the renderer can hold it
+  (`playback.soundKeptBy` names the rules, `playback.pictureHeldBy` names them only while the
+  picture really is held, no pause reason is given); a wallpaper that plays none is held exactly as by `pause` (reason
+  `occluded` or `fullscreen`). It never stops anything. `pauseWhenCovered` (the old name)
+  reports true for it.
+- **Plays sound** (`DisplaySession.playsSound`): its own switch is on, no rule silences it
+  (`mute`, `audioOutput` off, the 5 s after a mute), it is not the silent second copy of a
+  `clone` layout, and what it shows has sound of its own (`ShownWallpaper.hasSound`,
+  `WallpaperSound.audible`): nothing at a volume of 0 (the option `volume`), whatever the kind;
+  a video with an audio track; a scene whose description has a sound layer (an
+  object with `sound`, read once at `set` from the loose scene file or the package entry by
+  `SceneSound`; a description that cannot be read counts as having one); any web page (whether
+  a page will play sound cannot be known before it does); never a picture. When this changes
+  (the owner's `mute`/`unmute`, a rule's silence, the volume, another wallpaper) the cover and
+  the rules are looked at again at once.
+- **What "only the picture is held" does** (`WallpaperRenderer.setPictureHeld`, `PictureHold`),
+  chosen so that the sound has no gap:
+  - a **scene**: its host is *not* paused, because the engine's pause silences the scene's sound
+    as well and the scene-host protocol has no request that stops the drawing alone. The host
+    draws at most `PictureHold.sceneFrameRate` (10) frames a second while it takes a new rate
+    while it runs (`HostTake.fps`: `setOptions`, nothing is loaded again) and at its own rate
+    when the picture is free; `renderer.scene.pictureHeld` is true and `renderer.scene.frameRate`
+    is the rate asked for. A host that cannot change the rate live plays on as it is, and then
+    neither `renderer.scene.pictureHeld` nor `playback.pictureHeldBy` is reported
+    (`WallpaperRenderer.holdsPicture` is false).
+  - a **video** plays on as it is (`soundKeptBy` only, no `pictureHeldBy`): the decoder is in hardware, the window server does not
+    composite a covered window, and disabling the video track or hiding the layer could cost a
+    gap in the sound or a black frame when the desktop shows again.
+  - a **web page** plays on as it is (`soundKeptBy` only, no `pictureHeldBy`): WebKit itself stops `requestAnimationFrame` and slows
+    timers for a covered window, while media and Web Audio go on.
+- **Defaults** (Wallpaper Engine on Windows): `whenFocused` `run`, `whenCovered` `run`,
+  `whenFullscreen` `pause-picture`. With `whenCovered` `run` a covered wallpaper plays, sound or
+  not (videos and scenes at full cost; WebKit slows a covered page by itself); a playlist still
+  counts only the time its wallpaper is seen.
+- **His saved rules are moved once** at the agent's start (`PersistedState.migrateSoundRules`):
+  `whenFocused`, `whenCovered` and `whenFullscreen` take the defaults above, every other rule is
+  kept, and `agent-state.json` gets `"soundRulesMigration": "1.1.0"`, so a choice made
+  afterwards (for example `whenCovered=pause` again) is kept at every later start. The log says
+  `rules: moved once to the defaults of 1.1.0 …` with the names that changed. A state without
+  saved rules only gets the mark with its next save.
+- `driftglassctl set-rules whenFullscreen=pause-picture whenCovered=pause-picture`; `status` prints
+  `rules: the sound plays on; only the picture is held (at most 10 frames a second) (…)` for a
+  scene whose host slows down, and `rules: the sound plays on; the picture is not held, the
+  wallpaper plays on as it is (…)` for a video, a page or a host that cannot change its rate.
+- Tests: `SoundWinsTests` (AgentCore: the action, the outcome with and without sound, the cover,
+  the migration, `SceneSound`, `PictureHold`) and `SoundWinsEndToEndTests` (through the agent with
+  the engine-less test host, which makes no sound: a scene with a sound layer covered, with
+  another application focused and full screen keeps playing, host not paused, frames arriving,
+  switch, volume and `mutedByRule` unchanged, drawn at 10 frames a second while full screen;
+  muted or with `audioOutput` off it is held; a scene without one is held; the one-time move of
+  saved rules across two starts; review of 1.1.0: a scene and a web page at volume 0 are held as
+  a whole and play on again at a volume above 0, and a page reports `soundKeptBy` without
+  `pictureHeldBy`). No video or page with sound is played by a test (the page of the test has
+  no sound source).
+
+## 1.1.1: the rule `hideIcons`, and no scene faster than its screen
+
+- **The rule `hideIcons`** (asked by the owner: show the whole wallpaper). Off by default, saved
+  with the other rules, last in `AgentRules.names`: `driftglassctl set-rules hideIcons=true` (or
+  `false`); the window's command line `-control hideIcons|showIcons` sends it, and the menu-bar
+  menu has the switch «Скрыть значки рабочего стола» (`StatusMenu`) where «Помощь и FAQ» was.
+  - On, every wallpaper window of the agent's own displays sits at `kCGDesktopIconWindowLevel + 1`:
+    above the Finder's desktop icons and below every window of an application. The Finder, its
+    settings and its process are not touched (nothing of the Finder is written, nothing is
+    restarted).
+  - While covering, the windows take the clicks themselves, so nothing reaches the hidden icons; a
+    local event monitor hands them to a wallpaper that takes clicks (`DesktopClicks` decides
+    `own-window`). The wallpaper window is an `NSPanel` with `.nonactivatingPanel`, so a click on
+    the covered desktop does not activate the agent: the application in front keeps the front and
+    its menu bar.
+  - Windows that a test hides below the desktop picture (`DRIFTGLASS_TEST_HIDDEN_WINDOW=1`) never
+    move.
+- **A scene is never drawn faster than its screen shows pictures.** `RenderTarget.displayMaximumFPS`
+  is the display's `NSScreen.maximumFramesPerSecond` (for a span, the slowest screen of it), and the
+  scene's rate is capped by it: on a 60 Hz MacBook Air the old limit of 120 had the host and the
+  window server do twice the work for nothing.
+
 ## For whoever continues
+
+- **1.1.0, sound wins**: `RuleAction.pausePicture`, `AgentRules.soundDefaults`/`withSoundDefaults`
+  (`Rules.swift`); `PlaybackRules.outcome(…, audible:)`, `RuleOutcome.pictureHeldBy`,
+  `PlaybackRules.coverHolds`, `PlaybackRuleState.soundKeptBy`/`pictureHeldBy`/`reporting(pictureHeld:)`
+  (`PlaybackRules.swift`);
+  `PersistedState.migrateSoundRules` and the call at the top of `AgentController.start`;
+  `SoundWins.swift` (`PictureHold`, `SceneSound`, `WallpaperSound`);
+  `WallpaperRenderer.holdsPicture` (true only in `SceneRenderer`, while its host takes `fps`); in `DisplaySession`: `coverAction`,
+  `playsSound`, `holdsForCover`, `syncPictureHold`, `soundMayHaveChanged`/`onSoundChange`;
+  `ShownWallpaper.declaresSound`/`hasSound`; `SceneRenderer.setPictureHeld` and `wantedSize`.
 
 - **Increment 11, round 3**: the pure parts are in AgentCore: `AppRules.swift` (the rules, the
   match, `ActiveAppRuleState`), `Hotkeys.swift` (the hot keys, `HotkeyProbe`), `Profiles.swift`

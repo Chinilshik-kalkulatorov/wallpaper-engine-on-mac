@@ -131,7 +131,11 @@ public struct InstalledFilter: Sendable, Equatable {
     /// True when the state hides anything: a box that is off, or a utility tag that is asked for.
     /// (The window then writes «Фильтры (N из M)».) The order does not count.
     public var isFiltering: Bool {
-        Group.allCases.contains { self[$0].values.contains(false) } || utilitytags.values.contains { $0 != 0 }
+        // 1.1.1 touch-up (review fix): the hidden Portrait boxes hide nothing more (those wallpapers
+        // are never listed), so they do not make a filter.
+        Group.allCases.contains { group in
+            self[group].contains { name, on in !on && !(group == .resolutiontags && WorkshopFilterDefaults.isPortrait(name)) }
+        } || utilitytags.values.contains { $0 != 0 }
     }
 
     /// «Сбросить фильтры»: everything shown again; the order and its direction stay.
@@ -267,10 +271,38 @@ public struct InstalledFilter: Sendable, Equatable {
     }
 
     private static let nameLocale = Locale(identifier: "ru")
+    private static let nameOptions: String.CompareOptions = [.caseInsensitive, .diacriticInsensitive, .widthInsensitive, .numeric]
+
+    /// Hyphens, dashes and apostrophes, which the name order passes over (1.1.1 touch-up,
+    /// 2026-12-11), as the "word sort" of Windows does: «-Tomoe Rei» stands under «T», not
+    /// before every other name.
+    static let nameIgnored: Set<Unicode.Scalar> = ["\u{2D}", "\u{AD}", "\u{2010}", "\u{2011}", "\u{2012}", "\u{2013}", "\u{2014}",
+                                                   "\u{2015}", "\u{2212}", "\u{27}", "\u{2019}"]
+
+    /// The title as the name order reads it: without `nameIgnored`, without the spaces that
+    /// leaves at the ends.
+    static func sortingTitle(_ title: String) -> String {
+        var scalars = String.UnicodeScalarView()
+        let all = Array(title.unicodeScalars)
+        for (index, scalar) in all.enumerated() {
+            guard nameIgnored.contains(scalar) else {
+                scalars.append(scalar)
+                continue
+            }
+            // Between two digits the mark keeps them apart («1920-1080», «2026-12-11»), as a
+            // space, so that the numeric order does not read them as one number.
+            let before = scalars.last.map { CharacterSet.decimalDigits.contains($0) } ?? false
+            let after = all[(index + 1)...].first { !nameIgnored.contains($0) }.map { CharacterSet.decimalDigits.contains($0) } ?? false
+            if before && after { scalars.append(" ") }
+        }
+        return String(scalars).trimmingCharacters(in: .whitespaces)
+    }
 
     static func nameOrder(_ left: InstalledFacts, _ right: InstalledFacts) -> ComparisonResult {
-        let byTitle = left.title.compare(right.title, options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive, .numeric], range: nil, locale: nameLocale)
+        let byTitle = sortingTitle(left.title).compare(sortingTitle(right.title), options: nameOptions, range: nil, locale: nameLocale)
         if byTitle != .orderedSame { return byTitle }
+        let whole = left.title.compare(right.title, options: nameOptions, range: nil, locale: nameLocale)
+        if whole != .orderedSame { return whole }
         return left.key < right.key ? .orderedAscending : (left.key == right.key ? .orderedSame : .orderedDescending)
     }
 
@@ -347,6 +379,10 @@ extension InstalledFilter: Encodable {
 
 /// What the filter and the orders of «Установлено» need to know about one wallpaper.
 public struct InstalledFacts: Sendable, Equatable {
+    /// 1.1.1 touch-up: a wallpaper for a portrait display (one of the Portrait resolution tags);
+    /// «Установлено» does not list it (its files stay).
+    public var isPortrait: Bool { tags.contains(where: WorkshopFilterDefaults.isPortrait) }
+
     public var key: String
     public var title: String
     /// WEKit's kind: scene, video, web, application, preset, unknown.
@@ -453,13 +489,21 @@ public struct InstalledQuery: Sendable, Equatable {
     public var favouritesOnly = false
     /// Only the wallpapers of this collection.
     public var collection: String?
+    /// 1.1.1 touch-up (the owner's word: playlists are places): only the wallpapers of this saved
+    /// playlist.
+    public var playlist: String?
+    /// 1.1.1 touch-up: only the wallpapers that are in no saved playlist («Главная»: a wallpaper put
+    /// into a playlist leaves it).
+    public var outsidePlaylists = false
     /// Counted from 1. A page past the end is the last one.
     public var page = 1
     /// 50, 100 or 200.
     public var perPage = InstalledPageSize.standard
 
     public init(filter: InstalledFilter = InstalledFilter(), text: String? = nil, favouritesOnly: Bool = false, collection: String? = nil,
-                page: Int = 1, perPage: Int = InstalledPageSize.standard) {
+                playlist: String? = nil, outsidePlaylists: Bool = false, page: Int = 1, perPage: Int = InstalledPageSize.standard) {
+        self.playlist = playlist
+        self.outsidePlaylists = outsidePlaylists
         self.filter = filter
         self.text = text
         self.favouritesOnly = favouritesOnly
@@ -557,7 +601,7 @@ extension LibraryStore {
     }
 
     /// What the filter needs to know about every wallpaper of the library (of a collection).
-    public func installedFacts(collection: String? = nil) throws -> [InstalledFacts] {
+    public func installedFacts(collection: String? = nil, playlist: String? = nil, outsidePlaylists: Bool = false) throws -> [InstalledFacts] {
         try locked {
             var sql = """
                 SELECT i.key, i.title, i.kind, i.origin, i.content_rating, i.tags, i.files_present, i.size_bytes, i.added_at, i.updated_at,
@@ -571,16 +615,32 @@ extension LibraryStore {
                      LEFT JOIN items d ON d.key = i.dependency
                 """
             var parameters: [SQLValue] = []
+            var conditions: [String] = []
             if let collection {
                 let id = try collectionID(named: collection)
-                sql += " WHERE EXISTS (SELECT 1 FROM collection_items ci WHERE ci.item_key = i.key AND ci.collection_id = ?)"
+                conditions.append("EXISTS (SELECT 1 FROM collection_items ci WHERE ci.item_key = i.key AND ci.collection_id = ?)")
                 parameters.append(.integer(id))
             }
+            // 1.1.1 touch-up: a saved playlist as a place, and «Главная» (in no saved playlist).
+            if let playlist {
+                // By its id (a name is found with its case ignored); a playlist that is gone holds nothing.
+                conditions.append("EXISTS (SELECT 1 FROM playlist_items pi WHERE pi.item_key = i.key AND pi.playlist_id = ?)")
+                parameters.append(.integer(try findPlaylistID(named: playlist) ?? -1))
+            }
+            if outsidePlaylists {
+                conditions.append("""
+                    NOT EXISTS (SELECT 1 FROM playlist_items pi JOIN playlists p ON p.id = pi.playlist_id
+                                WHERE pi.item_key = i.key AND p.kind = 'saved')
+                    """)
+            }
+            if !conditions.isEmpty { sql += " WHERE " + conditions.joined(separator: " AND ") }
             return try database.query(sql + " ORDER BY i.key", parameters).map { row in
                 var tags = JSONText.strings(row.string("tags"))
                 let known = (row.int("meta_result") ?? 0) == 1
-                if known {
-                    for tag in JSONText.strings(row.string("meta_tags")) where !tags.contains(tag) { tags.append(tag) }
+                // A record of a file gone from the Workshop keeps its tags: its portrait mark still
+                // counts (1.1.1 touch-up, review fix: such a phone wallpaper stays hidden).
+                for tag in JSONText.strings(row.string("meta_tags")) where !tags.contains(tag) && (known || WorkshopFilterDefaults.isPortrait(tag)) {
+                    tags.append(tag)
                 }
                 let score = known ? row.double("star_rating").flatMap { $0 >= 0 ? $0 : nil } : nil
                 // The rating: the strictest of the wallpaper's own and the Workshop's, also of a
@@ -607,7 +667,9 @@ extension LibraryStore {
             guard InstalledPageSize.choices.contains(query.perPage) else {
                 throw LibraryError.invalid("a page holds \(InstalledPageSize.choices.map(String.init).joined(separator: ", ")) wallpapers")
             }
-            let all = try installedFacts(collection: query.collection)
+            // 1.1.1 touch-up: wallpapers for a portrait display are not listed (the owner's word).
+            let all = try installedFacts(collection: query.collection, playlist: query.playlist, outsidePlaylists: query.outsidePlaylists)
+                .filter { !$0.isPortrait }
             let found = try keysMatching(text: query.text)
             let shown = query.filter.ordered(all.filter { facts in
                 if query.favouritesOnly, !facts.isFavourite { return false }

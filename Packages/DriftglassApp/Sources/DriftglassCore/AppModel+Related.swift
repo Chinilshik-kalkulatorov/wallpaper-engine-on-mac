@@ -107,13 +107,16 @@ extension AppModel {
             switch related {
             case .author(let steamID, _, let sort):
                 let files = try await catalog.authorFiles(steamID: steamID, sort: sort, page: page, ageGateConfirmed: age, refresh: refresh)
-                items = files.items
+                // 1.1.1 touch-up (review fix): nothing for a portrait (phone) display here either.
+                items = files.items.filter { !$0.tags.contains(where: WorkshopFilterDefaults.isPortrait) }
                 paging = RelatedPaging(page: files.page, totalPages: max(1, files.totalPages), totalCount: files.totalCount)
                 if files.hiddenByAge > 0 { notes.append(Text.relatedHiddenByAge(files.hiddenByAge)) }
                 if files.sortLimited { notes.append(Text.relatedSortLimited(WorkshopAuthorFiles.sortLimit)) }
                 workshop.authorCounts[steamID] = files.totalCount
             case .collection(let id, _):
-                let read = try await catalog.collection(id: id, ageGateConfirmed: age, refresh: refresh)
+                var read = try await catalog.collection(id: id, ageGateConfirmed: age, refresh: refresh)
+                // 1.1.1 touch-up (review fix): no phone wallpapers, also not in «Загрузить все».
+                read.items.removeAll { $0.tags.contains(where: WorkshopFilterDefaults.isPortrait) }
                 collection = read
                 items = read.items
                 paging = RelatedPaging(page: 1, totalPages: 1, totalCount: read.childCount)
@@ -273,7 +276,8 @@ extension AppModel {
         guard let creator, WorkshopID.isSteamID(creator), workshop.authorCounts[creator] == nil, authorCountsAsked.insert(creator).inserted else { return }
         let catalog = library.catalog
         do {
-            let page = try await catalog.author(steamID: creator, page: 1, refresh: false)
+            // 1.1.0: after the details and their picture, behind what he looks at.
+            let page = try await catalog.author(steamID: creator, page: 1, policy: .normal, priority: .prefetch)
             if workshop.authorCounts[creator] == nil {
                 workshop.authorCounts[creator] = page.totalCount
                 changed()

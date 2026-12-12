@@ -385,7 +385,9 @@ extension AppModel {
                 choices.append(MonitorChoiceItem(choice: .playlist(name: playlist.name), title: Text.monitorChoicePlaylist(playlist.name, count: playlist.presentCount)))
             }
         }
-        for entry in wallpaperChoices {
+        // 1.1.1 touch-up (review fix): no phone wallpaper is offered, unless a display shows one now.
+        let inUse = Set(displays.compactMap { currentChoice(display: $0.id) })
+        for entry in wallpaperChoices where !entry.isPortrait || inUse.contains(.wallpaper(id: entry.id)) {
             choices.append(MonitorChoiceItem(choice: .wallpaper(id: entry.id), title: Text.monitorChoiceWallpaper(entry.title, kind: entry.kind)))
         }
         return choices
@@ -459,6 +461,8 @@ extension AppModel {
                 view.sourceElsewhere = URL(fileURLWithPath: path).lastPathComponent
             }
         }
+        // 1.1.1 touch-up (review fix): no phone wallpaper is offered, unless it is the one chosen.
+        view.choices = wallpaperChoices.filter { !$0.isPortrait || $0.id == view.sourceItemID }
         view.active = status.active
         let context = ScreensaverContext(pauseReasons: Set(snapshot.displays.flatMap(\.pauseReasons)))
         view.state = Text.screensaverState(status, context: context)
@@ -608,6 +612,8 @@ extension AppModel {
     /// sheets (the grid's list follows its filter; these do not).
     func loadWallpaperChoices() async {
         var filter = LibraryFilter()
+        // Every wallpaper, in a playlist or not (1.1.1 touch-up: playlists are places).
+        filter.place = .all
         filter.presence = .present
         filter.sort = .title
         let wanted = filter

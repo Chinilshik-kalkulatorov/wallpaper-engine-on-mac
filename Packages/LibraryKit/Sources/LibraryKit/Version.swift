@@ -7,7 +7,7 @@
 /// (Packages/DriftglassApp, Support.swift); tools/build-app.sh refuses a bundle whose programs
 /// disagree.
 public enum LibraryBuild {
-    public static let version = "1.0.0"
+    public static let version = "1.1.1"
     /// "r1", "r2", or "" for the release.
     public static let round = ""
 

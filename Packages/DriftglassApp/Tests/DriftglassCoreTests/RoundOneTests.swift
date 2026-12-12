@@ -84,6 +84,11 @@ func look(_ model: AppModel) async {
         #expect(unknown.show == nil && unknown.unknownPlace == "editor")
         #expect(LaunchRequest.parse(["--show"]).show == nil)
         #expect(LaunchRequest.parse(["--quit-window"]).quitWindow)
+        // 1.1.1 touch-up: Steam's «ЗАКРЫТЬ» (window closed, wallpapers stopped).
+        let close = LaunchRequest.parse(["--steam-close"])
+        #expect(close.steamClose && !close.quitWindow && close.bringsNothingForward && close.handOver == ["steam-close": "1"])
+        #expect(LaunchRequest.received(["steam-close": "1"]).steamClose && !LaunchRequest.received(["steam-close": "0"]).steamClose)
+        #expect(LaunchRequest.steamCloseArgument == "--steam-close" && !LaunchRequest.parse(["--show", "installed"]).bringsNothingForward)
         #expect(!LaunchRequest.parse(["--quit"]).quitWindow)
     }
 
@@ -312,24 +317,26 @@ func look(_ model: AppModel) async {
     @Test func theFilterPanelIsInWallpaperEnginesOrder() {
         let panel = WorkshopFilterPanel(WorkshopFilter.defaults)
         #expect(panel.sections.map(\.title).reduce(into: [String]()) { if $0.last != $1 { $0.append($1) } }
-            == ["Показать только", "Тип", "Обои / Пресет", "Возрастной рейтинг", "Разрешение", "Метки"])
+            == ["Показать только", "Тип", "Обои / Пресет", "Возрастной рейтинг", "Разрешение экрана", "Жанр"])
         #expect(!panel.isFiltered)
         let boxes = { (group: WorkshopFilter.Group) in panel.sections.filter { $0.group == group }.flatMap(\.boxes) }
-        #expect(boxes(.utility).map(\.title) == ["Одобренные", "Реагирует на звук", "Настраиваемые"] && boxes(.utility).allSatisfy { !$0.on })
+        #expect(boxes(.utility).map(\.title) == ["Рекомендованные", "Реагирует на звук", "Настраиваемые"] && boxes(.utility).allSatisfy { !$0.on })
         // Windows programs are never asked for: no box for them.
         #expect(boxes(.type).map(\.tag) == ["Scene", "Video", "Web"] && boxes(.type).allSatisfy(\.on))
         #expect(boxes(.category).map(\.title) == ["Обои", "Пресет"])
         #expect(boxes(.rating).map(\.tag) == ["Everyone", "Questionable", "Mature"] && boxes(.rating).map(\.on) == [true, false, false])
         // «Разрешение» in its five parts and the two that stand alone, each with «Все» / «Ничего».
         let parts = panel.sections.filter { $0.group == .resolution }
-        #expect(parts.map(\.subtitle) == ["Широкий экран", "Широкий экран «Ультра»", "Два монитора", "Три монитора", "Портретная ориентация экрана", "Другое"])
-        #expect(parts.map(\.boxes.count) == [6, 3, 4, 5, 5, 2] && parts.allSatisfy(\.hasAllNone))
+        // 1.1.1 touch-up: no part for portrait displays (those wallpapers are hidden everywhere).
+        #expect(parts.map(\.subtitle) == ["Широкий экран", "Широкий экран «Ультра»", "Два монитора", "Три монитора", "Другое"])
+        #expect(parts.map(\.boxes.count) == [6, 3, 4, 5, 2] && parts.allSatisfy(\.hasAllNone))
         #expect(boxes(.genre).count == 25 && boxes(.genre).last?.title == "Неопределенный жанр" && boxes(.genre).last?.on == false)
         #expect(panel.sections.last?.hasAllNone == true)
         var changed = WorkshopFilter.defaults
         changed.set("Anime", in: .genre, on: false)
         #expect(WorkshopFilterPanel(changed).isFiltered)
-        #expect(Text.workshopFiltersButton(filtered: true) == "Фильтры (Отфильтровано)")
+        // 1.1.1 touch-up: no counts or words on the button; a filter in force is its tint and tip.
+        #expect(Text.workshopFiltersButton(filtered: true) == "Фильтры" && Text.filtersButtonTip(filtering: true) == "Фильтры: часть обоев скрыта")
         #expect(Text.workshopTag("Ultrawide 3440 x 1440") == "3440 x 1440" && Text.workshopTag("A tag nobody knows") == "A tag nobody knows")
     }
 
@@ -704,6 +711,8 @@ func look(_ model: AppModel) async {
         try fixture.world.writeClientManifest(listed: ["100", "300"], installed: [])
         await fixture.model.start(startAgent: false)
         await look(fixture.model)
+        // Written before playlists were places (1.1.1 touch-up): the grid shows «Все обои».
+        await fixture.model.showEverything()
         #expect(fixture.entry("100")?.isSubscribed == true && fixture.entry("200")?.isSubscribed == false)
         await fixture.model.perform(.createPlaylist("Вечер", adding: ["100", "300"])).value
         await fixture.model.perform(.apply(itemID: "100", display: nil)).value
@@ -800,6 +809,8 @@ func look(_ model: AppModel) async {
         let fixture = try ModelFixture(catalog: stand.transport)
         fixture.model.workshopSearchDelay = 0.01
         fixture.model.workshopSaveDelay = 0.01
+        // 1.1.0: a box waits 300 ms for the next click; these steps look at one click at a time.
+        fixture.model.workshopFilterDelay = 0.01
         return fixture
     }
 
@@ -815,7 +826,8 @@ func look(_ model: AppModel) async {
         #expect(stand.browseQueries.count == 1)
         let query = try #require(stand.browseQueries.first)
         #expect(query.sort == .trendYear && query.page == 1 && query.searchText.isEmpty && query.requiredTags.isEmpty)
-        #expect(query.excludedTags == ["Application", "Asset", "Questionable", "Mature", "Unspecified"])
+        // 1.1.1 touch-up: the address also leaves out every portrait resolution (Steam echoes it).
+        #expect(query.excludedTags == ["Application", "Asset", "Questionable", "Mature", "Unspecified"] + WorkshopFilterDefaults.portraitResolutions)
         let state = fixture.model.workshop
         #expect(state.opened && !state.loading && state.failure == nil && state.tiles.count == 30 && state.emptyText == nil)
         // The Mature file is not among the 64 that are found.
@@ -874,7 +886,7 @@ func look(_ model: AppModel) async {
         defer { fixture.sandbox.remove() }
         await fixture.model.start(startAgent: false)
         await fixture.model.perform(.workshopOpen).value
-        fixture.model.workshopSaveDelay = 0.2
+        fixture.model.workshopSaveDelay = 1.0
         await fixture.model.perform(.workshopFilterBox(group: "tags", tag: "Anime", on: false)).value
         #expect(stand.browseQueries.last?.excludedTags.contains("Anime") == true && fixture.model.workshop.result?.totalCount == 32)
         #expect(fixture.model.workshopFilterPanel.isFiltered && fixture.model.workshopFilterUnsaved)

@@ -163,6 +163,15 @@ public struct WorkshopQuery: Codable, Sendable, Equatable, Hashable {
         return copy
     }
 
+    /// The excluded tags the address sends (and Steam echoes): the query's own, then, for files
+    /// (every query but one of collections), the portrait resolutions (1.1.1 touch-up, the owner's
+    /// word: no wallpaper for a portrait display is ever asked for). Of a normalized query.
+    public var sentExcludedTags: [String] {
+        let query = normalized
+        guard query.section == .items else { return query.excludedTags }
+        return query.excludedTags + WorkshopFilterDefaults.portraitResolutions.filter { !query.excludedTags.contains($0) }
+    }
+
     static func unique(_ tags: [String]) -> [String] {
         var seen: Set<String> = []
         return tags.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty && $0.utf8.count <= 96 && seen.insert($0).inserted }
@@ -188,7 +197,7 @@ public struct WorkshopQuery: Codable, Sendable, Equatable, Hashable {
         pairs.append(("p", String(query.page)))
         if !query.searchText.isEmpty { pairs.append(("searchtext", query.searchText)) }
         for tag in query.requiredTags { pairs.append(("requiredtags[]", tag)) }
-        for tag in query.excludedTags { pairs.append(("excludedtags[]", tag)) }
+        for tag in query.sentExcludedTags { pairs.append(("excludedtags[]", tag)) }
         if let child = query.childOf { pairs.append(("childpublishedfileid", child)) }
         if let from = query.createdFrom { pairs.append(("created_date_range_filter_start", String(from))) }
         if let until = query.createdUntil { pairs.append(("created_date_range_filter_end", String(until))) }
@@ -340,7 +349,9 @@ public struct WorkshopFilter: Sendable, Equatable {
     /// The boxes differ from a fresh installation's: «(Отфильтровано)».
     public var isFiltered: Bool {
         for group in Group.allCases {
-            for tag in Set(tags(of: group)).union(WorkshopFilter.defaults.tags(of: group)) where isOn(tag, in: group) != WorkshopFilter.defaults.isOn(tag, in: group) {
+            // 1.1.1 touch-up (review fix): the hidden Portrait boxes make no filter.
+            for tag in Set(tags(of: group)).union(WorkshopFilter.defaults.tags(of: group))
+            where isOn(tag, in: group) != WorkshopFilter.defaults.isOn(tag, in: group) && !(group == .resolution && WorkshopFilterDefaults.isPortrait(tag)) {
                 return true
             }
         }
@@ -363,8 +374,9 @@ public struct WorkshopFilter: Sendable, Equatable {
         var excluded = WorkshopFilter.alwaysExcluded
         for group in [Group.type, .category, .rating, .genre, .resolution] {
             let all = tags(of: group)
-            // For «Тип» the box Application decides nothing: it is always excluded.
-            let deciding = all.filter { !WorkshopFilter.alwaysExcluded.contains($0) }
+            // For «Тип» the box Application decides nothing: it is always excluded. The hidden
+            // Portrait boxes decide nothing either (1.1.1 touch-up: those are never asked for).
+            let deciding = all.filter { !WorkshopFilter.alwaysExcluded.contains($0) && !(group == .resolution && WorkshopFilterDefaults.isPortrait($0)) }
             guard deciding.contains(where: { isOn($0, in: group) }) else { continue }
             for tag in deciding where !isOn(tag, in: group) && !excluded.contains(tag) { excluded.append(tag) }
         }

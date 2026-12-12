@@ -407,6 +407,8 @@ extension WorkshopBrowseItem {
     public var isEveryoneWallpaper: Bool {
         tags.contains("Everyone") && tags.contains("Wallpaper") && !tags.contains("Preset")
             && !tags.contains { WorkshopQuery.alwaysExcludedTags.contains($0) }
+            // 1.1.1 touch-up: nothing for a portrait display.
+            && !tags.contains(where: WorkshopFilterDefaults.isPortrait)
     }
 
     /// A tile made from what the keyless API says about a file.

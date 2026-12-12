@@ -321,6 +321,23 @@ extension SelfTest {
         delegate.terminationInterceptor = interceptorBefore
         check(label + "a second start hands over its place; --quit-window ends the application and leaves the wallpapers playing", handed && quitSource != nil
             && model.snapshot != nil && shownPath() != nil, "handed the place: \(handed); quit asked for: \(quitSource ?? "no")")
+        // 1.1.1 touch-up: Steam's «ЗАКРЫТЬ» (--steam-close) that comes while the program itself
+        // restarts Steam (its marker in the support folder) closes nothing and stops nothing.
+        let marker = delegate.paths.supportDirectory.appendingPathComponent(AppModel.steamRestartMarkerName)
+        try? Data("1\n".utf8).write(to: marker)
+        var closeSource: String?
+        delegate.terminationInterceptor = { source in
+            closeSource = source
+            return false
+        }
+        let underWay = model.steamRestartUnderWay
+        delegate.handOver(LaunchRequest(steamClose: true))
+        _ = await waitUntil(seconds: 2) { closeSource != nil }
+        delegate.terminationInterceptor = interceptorBefore
+        try? FileManager.default.removeItem(at: marker)
+        check(label + "«ЗАКРЫТЬ» in Steam during the program's own restart of Steam closes nothing and stops nothing",
+              underWay && closeSource == nil && model.snapshot != nil && shownPath() != nil && !model.steamRestartUnderWay,
+              "restart seen: \(underWay); quit asked for: \(closeSource ?? "no")")
         // «Получение обоев» is a sheet under «Файл» now.
         window.showContent(nil)
         await settle()
@@ -340,12 +357,19 @@ extension SelfTest {
         _ = await waitUntil { !self.model.workshop.loading && self.model.workshop.result != nil }
         await settle()
         let first = model.workshop
-        check(label + "«Мастерская» is a native grid: one request for the first page, 30 tiles, no web view", first.tiles.count == 30 && panel.tiles.count == 30
-            && !panel.isHidden && window.workshopPanel.isHidden && window.workshopPanel.webView == nil && stand.browseQueries.count == requestsBeforeGrid + 1
+        // 1.1.0: after the thumbnails of the first page have arrived, page 2 is asked ahead.
+        let gridRequests = stand.browseQueries.suffix(from: requestsBeforeGrid)
+        check(label + "«Мастерская» is a native grid: one request for the first page (and page 2 asked ahead), 30 tiles, no web view",
+              first.tiles.count == 30 && panel.tiles.count == 30
+            && !panel.isHidden && window.workshopPanel.isHidden && window.workshopPanel.webView == nil && gridRequests.filter({ $0.page == 1 }).count == 1
+            && gridRequests.allSatisfy({ $0.page == 1 || $0.page == 2 }) && gridRequests.filter({ $0.page == 2 }).count <= 1
             && first.result?.totalPages == 3 && panel.pagerTitles == ["1", "2", "3"] && first.failure == nil,
               "\(panel.countLabel.stringValue); pager \(panel.pagerTitles); requests \(stand.browseQueries.count - requestsBeforeGrid), before \(requestsAtStart)")
         check(label + "the query is the stored filter: the year's trend, only «Для всех», no Windows programs", stand.browseQueries.last?.sort == .trendYear
-            && stand.browseQueries.last?.excludedTags == ["Application", "Asset", "Questionable", "Mature", "Unspecified"]
+            && Array(stand.browseQueries.last?.excludedTags.prefix(5) ?? []) == ["Application", "Asset", "Questionable", "Mature", "Unspecified"]
+            // 1.1.1 touch-up: then every portrait resolution (the owner's word: no phone wallpapers).
+            && stand.browseQueries.last?.excludedTags.dropFirst(5).count == 5
+            && stand.browseQueries.last?.excludedTags.dropFirst(5).allSatisfy({ $0.hasPrefix("Portrait") }) == true
             && panel.sortPopup.titleOfSelectedItem == "Популярные (Год)" && panel.boxes["ratingtags|Everyone"]?.state == .on && panel.boxes["ratingtags|Mature"]?.state == .off
             && panel.boxes["typetags|Application"] == nil && panel.filtersButton.title == "Фильтры", "\(stand.browseQueries.last?.excludedTags ?? [])")
         let disabled = panel.sortPopup.itemArray.filter { !$0.isEnabled }.map(\.title)
@@ -389,8 +413,8 @@ extension SelfTest {
             await act(box)
             _ = await waitUntil { !self.model.workshop.loading }
             await settle()
-            check(label + "an unchecked box excludes its tag, and the button says «(Отфильтровано)»", stand.browseQueries.last?.excludedTags.contains("Anime") == true
-                && (model.workshop.result?.totalCount ?? 0) < totalBefore && panel.filtersButton.title == "Фильтры (Отфильтровано)",
+            check(label + "an unchecked box excludes its tag, and the button says «Фильтры» with the filter in its tip", stand.browseQueries.last?.excludedTags.contains("Anime") == true
+                && (model.workshop.result?.totalCount ?? 0) < totalBefore && panel.filtersButton.title == "Фильтры" && panel.filtersButton.toolTip == Text.filtersButtonTip(filtering: true),
                   "\(totalBefore) → \(model.workshop.result?.totalCount ?? 0)")
             _ = await waitUntil { !self.model.workshopFilterUnsaved }
             let stored = await model.library.run { try $0.workshopFilterState().filter.isOn("Anime", in: .genre) }
@@ -422,12 +446,28 @@ extension SelfTest {
             await settle()
         }
         // The pager.
-        if let second = panel.pagerStack.arrangedSubviews.compactMap({ $0 as? NSButton }).first(where: { $0.title == "2" }) {
+        if let second = panel.pager.button(page: 2) {
             await act(second)
             _ = await waitUntil { !self.model.workshop.loading && self.model.workshop.page == 2 }
             await settle()
-            check(label + "the pager shows the page that was pressed", model.workshop.page == 2 && stand.browseQueries.last?.page == 2 && panel.tiles.count == 30
-                && panel.pagerStack.arrangedSubviews.compactMap { $0 as? NSButton }.first { $0.title == "2" }?.isEnabled == false, panel.countLabel.stringValue)
+            // 1.1.0: page 2 may have been asked ahead; then it shows from the catalogue without a request.
+            let shown = model.workshop.result?.query
+            check(label + "the pager shows the page that was pressed", model.workshop.page == 2 && shown?.page == 2 && panel.tiles.count == 30
+                // The stand-in reads the address back (with the portrait exclusions the address sends).
+                && stand.browseQueries.contains { $0.address() == shown?.address() }
+                && panel.pager.button(page: 2)?.isEnabled == false, panel.countLabel.stringValue)
+            model.perform(.workshopPage(1))
+            await settle()
+            _ = await waitUntil { !self.model.workshop.loading && self.model.workshop.page == 1 }
+            // The arrows of the pager: ‹ is grey on the first page, › steps to the next.
+            let previousOff = panel.pager.previousButton?.isEnabled == false
+            if let next = panel.pager.nextButton, next.isEnabled {
+                await act(next)
+                _ = await waitUntil { !self.model.workshop.loading && self.model.workshop.page == 2 }
+                await settle()
+            }
+            check(label + "the pager's arrows: ‹ grey on page 1, › goes to page 2", previousOff && model.workshop.page == 2
+                && panel.pager.previousButton?.isEnabled == true, "page \(model.workshop.page)")
             model.perform(.workshopPage(1))
             await settle()
         }

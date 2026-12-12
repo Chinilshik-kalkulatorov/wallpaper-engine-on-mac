@@ -19,6 +19,10 @@ public enum AudioRule: String, Codable, CaseIterable, Sendable {
 public enum RuleAction: String, Codable, CaseIterable, Sendable {
     case run
     case mute
+    /// 1.1.0 (contract rule 3, «sound wins over a covered desktop»): only the picture is held.
+    /// A wallpaper that plays sound goes on playing it (`PlaybackRules.outcome`, `pictureHeldBy`);
+    /// one that plays none is held as by `pause`. Offered for `whenCovered` and `whenFullscreen`.
+    case pausePicture = "pause-picture"
     case pause
     /// Held, and the renderer is unloaded; the wallpaper stays chosen and is loaded again when
     /// the condition ends.
@@ -29,8 +33,9 @@ public enum RuleAction: String, Codable, CaseIterable, Sendable {
         switch self {
         case .run: return 0
         case .mute: return 1
-        case .pause: return 2
-        case .stop: return 3
+        case .pausePicture: return 2
+        case .pause: return 3
+        case .stop: return 4
         }
     }
 }
@@ -107,6 +112,9 @@ public struct AgentRules: Codable, Equatable, Sendable {
     /// Forward clicks on the desktop to a wallpaper that takes them (capability `clicks`). With
     /// false the agent installs no monitor for the mouse button at all.
     public var clicks: Bool
+    /// 1.1.1: the wallpaper windows sit above the Finder's desktop icons (below every window of an
+    /// application), so the wallpaper is seen whole. The Finder and its settings are not touched.
+    public var hideIcons: Bool = false
     /// Audio response (capability `audio`): `on` lets wallpapers that read sound have it; `off`
     /// means no capture, and every consumer gets silence.
     public var audio: AudioRule
@@ -116,11 +124,13 @@ public struct AgentRules: Codable, Equatable, Sendable {
     /// «Другое приложение выбрано»: another application is in front and has a window on the
     /// display. `run`, `mute` or `pause` (reason `app-focused`).
     public var whenFocused: RuleAction
-    /// The wallpaper's window is covered, or on another Space. `run`, `mute`, `pause` (reason
-    /// `occluded`) or `stop`. It replaces `pauseWhenCovered`.
+    /// The wallpaper's window is covered, or on another Space. `run`, `mute`, `pause-picture`,
+    /// `pause` (reason `occluded`) or `stop`. It replaces `pauseWhenCovered`. Default `run`
+    /// since 1.1.0 (Wallpaper Engine's «Другое приложение развёрнуто: Продолжать работу»).
     public var whenCovered: RuleAction
     /// «Другое приложение в полный экран»: a window of another application fills the display.
-    /// `run`, `mute`, `pause` (reason `fullscreen`) or `stop`.
+    /// `run`, `mute`, `pause-picture`, `pause` (reason `fullscreen`) or `stop`. Default
+    /// `pause-picture` since 1.1.0: the picture is held, the sound plays on.
     public var whenFullscreen: RuleAction
     /// «Другое приложение проигрывает аудио»: `run`, `mute` or `pause` (reason `other-audio`).
     /// Only an agent that announces `other-audio` has it (`AgentRules.otherAudioSupported`).
@@ -155,7 +165,7 @@ public struct AgentRules: Codable, Equatable, Sendable {
     /// `pauseWhenCovered` is taken for one more version: true is `whenCovered` `pause`, false is `run`.
     public init(onBattery: PowerRule = .keep, lowPowerMode: PowerRule = .keep, fps: Int = 30, sceneScale: Double = 1,
                 pauseWhenCovered: Bool? = nil, clicks: Bool = true, audio: AudioRule = .on,
-                whenFocused: RuleAction = .run, whenCovered: RuleAction = .pause, whenFullscreen: RuleAction = .pause,
+                whenFocused: RuleAction = .run, whenCovered: RuleAction = .run, whenFullscreen: RuleAction = .pausePicture,
                 whenOtherAudio: RuleAction = .run, whenDisplayAsleep: RuleAction = .pause, audioOutput: Bool = true,
                 audioGain: Int = AgentRules.defaultAudioGain, audioThreshold: Double = 0, safeMode: Bool = true,
                 quality: SceneQualitySettings = SceneQualitySettings(), textureResolution: QualityTextureResolution = .full) {
@@ -165,6 +175,7 @@ public struct AgentRules: Codable, Equatable, Sendable {
         self.fps = fps
         self.sceneScale = sceneScale
         self.clicks = clicks
+        self.hideIcons = false
         self.whenFocused = whenFocused
         self.whenCovered = pauseWhenCovered.map { $0 ? .pause : .run } ?? whenCovered
         self.whenFullscreen = whenFullscreen
@@ -183,8 +194,24 @@ public struct AgentRules: Codable, Equatable, Sendable {
     }
 
     /// The old name of `whenCovered`, kept in `state.rules` for one more version: true while a
-    /// covered wallpaper is held (`pause` or `stop`).
-    public var pauseWhenCovered: Bool { whenCovered.weight >= RuleAction.pause.weight }
+    /// covered wallpaper is held (`pause-picture`, `pause` or `stop`; `pause-picture` holds the
+    /// picture only, and only of a wallpaper that plays sound).
+    public var pauseWhenCovered: Bool { whenCovered.weight >= RuleAction.pausePicture.weight }
+
+    /// 1.1.0 (contract rule 3): the defaults the owner's saved rules are moved to once
+    /// (`PersistedState.soundRulesMigration`): another application focused or covering the
+    /// desktop keeps the wallpaper running, full screen holds its picture and keeps its sound.
+    public static let soundDefaults: (whenFocused: RuleAction, whenCovered: RuleAction, whenFullscreen: RuleAction)
+        = (.run, .run, .pausePicture)
+
+    /// These rules with `soundDefaults` in their three places; everything else is kept.
+    public func withSoundDefaults() -> AgentRules {
+        var rules = self
+        rules.whenFocused = Self.soundDefaults.whenFocused
+        rules.whenCovered = Self.soundDefaults.whenCovered
+        rules.whenFullscreen = Self.soundDefaults.whenFullscreen
+        return rules
+    }
 
     /// The quality settings a scene host gets.
     public var quality: SceneQualitySettings {
@@ -201,7 +228,7 @@ public struct AgentRules: Codable, Equatable, Sendable {
     public static let qualityNames = SceneQualitySettings.names + ["textureResolution"]
     /// Every name a `set-rules` takes. `pauseWhenCovered` is the old spelling of `whenCovered`.
     public static let names = ["onBattery", "lowPowerMode", "fps", "sceneScale", "pauseWhenCovered", "clicks", "audio"]
-        + playbackNames + qualityNames
+        + playbackNames + qualityNames + ["hideIcons"]
     public static let fpsRange = 10...120
     public static let sceneScaleRange = 0.5...1.0
     public static let audioGainRange = 0...200
@@ -212,14 +239,14 @@ public struct AgentRules: Codable, Equatable, Sendable {
     public static func actions(of name: String) -> [RuleAction] {
         switch name {
         case "whenFocused", "whenOtherAudio": return [.run, .mute, .pause]
-        case "whenCovered", "whenFullscreen": return [.run, .mute, .pause, .stop]
+        case "whenCovered", "whenFullscreen": return [.run, .mute, .pausePicture, .pause, .stop]
         case "whenDisplayAsleep": return [.pause, .stop]
         default: return []
         }
     }
 
     enum CodingKeys: String, CodingKey {
-        case onBattery, lowPowerMode, fps, sceneScale, pauseWhenCovered, clicks, audio
+        case onBattery, lowPowerMode, fps, sceneScale, pauseWhenCovered, clicks, hideIcons, audio
         case whenFocused, whenCovered, whenFullscreen, whenOtherAudio, whenDisplayAsleep, audioOutput, audioGain, audioThreshold, safeMode
         case msaa, postprocessing, shadows, volumetrics, reflection, textureResolution
     }
@@ -242,6 +269,7 @@ public struct AgentRules: Codable, Equatable, Sendable {
         let scale = (try? container.decodeIfPresent(Double.self, forKey: .sceneScale)) ?? defaults.sceneScale
         sceneScale = Self.sceneScaleRange.contains(scale) ? scale : defaults.sceneScale
         clicks = (try? container.decodeIfPresent(Bool.self, forKey: .clicks)) ?? defaults.clicks
+        hideIcons = (try? container.decodeIfPresent(Bool.self, forKey: .hideIcons)) ?? defaults.hideIcons
         audio = (try? container.decodeIfPresent(AudioRule.self, forKey: .audio)) ?? defaults.audio
         let old = (try? container.decodeIfPresent(Bool.self, forKey: .pauseWhenCovered)) ?? nil
         whenCovered = container.contains(.whenCovered) ? action(.whenCovered, defaults.whenCovered)
@@ -273,6 +301,7 @@ public struct AgentRules: Codable, Equatable, Sendable {
         try container.encode(sceneScale, forKey: .sceneScale)
         try container.encode(pauseWhenCovered, forKey: .pauseWhenCovered)
         try container.encode(clicks, forKey: .clicks)
+        try container.encode(hideIcons, forKey: .hideIcons)
         try container.encode(audio, forKey: .audio)
         try container.encode(whenFocused, forKey: .whenFocused)
         try container.encode(whenCovered, forKey: .whenCovered)
@@ -300,6 +329,7 @@ public struct AgentRules: Codable, Equatable, Sendable {
         case "sceneScale": return ControlValue.number(sceneScale).displayText
         case "pauseWhenCovered": return String(pauseWhenCovered)
         case "clicks": return String(clicks)
+        case "hideIcons": return String(hideIcons)
         case "audio": return audio.rawValue
         case "whenFocused": return whenFocused.rawValue
         case "whenCovered": return whenCovered.rawValue
@@ -347,6 +377,7 @@ public struct RuleChanges: Equatable, Sendable {
     /// both are given.
     public var pauseWhenCovered: Bool?
     public var clicks: Bool?
+    public var hideIcons: Bool?
     public var audio: AudioRule?
     public var whenFocused: RuleAction?
     public var whenCovered: RuleAction?
@@ -367,7 +398,8 @@ public struct RuleChanges: Equatable, Sendable {
     public var resets: Set<String> = []
 
     public init(onBattery: PowerRule? = nil, lowPowerMode: PowerRule? = nil, fps: Int? = nil, sceneScale: Double? = nil,
-                pauseWhenCovered: Bool? = nil, clicks: Bool? = nil, audio: AudioRule? = nil, resets: Set<String> = []) {
+                pauseWhenCovered: Bool? = nil, clicks: Bool? = nil, hideIcons: Bool? = nil, audio: AudioRule? = nil, resets: Set<String> = []) {
+        self.hideIcons = hideIcons
         self.audio = audio
         self.onBattery = onBattery
         self.lowPowerMode = lowPowerMode
@@ -388,6 +420,7 @@ public struct RuleChanges: Equatable, Sendable {
         if resets.contains("sceneScale") { result.sceneScale = defaults.sceneScale }
         if resets.contains("pauseWhenCovered") || resets.contains("whenCovered") { result.whenCovered = defaults.whenCovered }
         if resets.contains("clicks") { result.clicks = defaults.clicks }
+        if resets.contains("hideIcons") { result.hideIcons = defaults.hideIcons }
         if resets.contains("audio") { result.audio = defaults.audio }
         if resets.contains("whenFocused") { result.whenFocused = defaults.whenFocused }
         if resets.contains("whenFullscreen") { result.whenFullscreen = defaults.whenFullscreen }
@@ -410,6 +443,7 @@ public struct RuleChanges: Equatable, Sendable {
         if let pauseWhenCovered { result.whenCovered = pauseWhenCovered ? .pause : .run }
         if let whenCovered { result.whenCovered = whenCovered }
         if let clicks { result.clicks = clicks }
+        if let hideIcons { result.hideIcons = hideIcons }
         if let audio { result.audio = audio }
         if let whenFocused { result.whenFocused = whenFocused }
         if let whenFullscreen { result.whenFullscreen = whenFullscreen }
@@ -483,6 +517,7 @@ public struct RuleChanges: Equatable, Sendable {
             changes.textureResolution = try choice("textureResolution", QualityTextureResolution.self).get()
             changes.pauseWhenCovered = try flag("pauseWhenCovered").get()
             changes.clicks = try flag("clicks").get()
+            changes.hideIcons = try flag("hideIcons").get()
             changes.audioOutput = try flag("audioOutput").get()
             changes.safeMode = try flag("safeMode").get()
             changes.reflection = try flag("reflection").get()
@@ -544,6 +579,7 @@ public struct RuleChanges: Equatable, Sendable {
         if let sceneScale { object["sceneScale"] = sceneScale }
         if let pauseWhenCovered { object["pauseWhenCovered"] = pauseWhenCovered }
         if let clicks { object["clicks"] = clicks }
+        if let hideIcons { object["hideIcons"] = hideIcons }
         if let audio { object["audio"] = audio.rawValue }
         if let whenFocused { object["whenFocused"] = whenFocused.rawValue }
         if let whenCovered { object["whenCovered"] = whenCovered.rawValue }

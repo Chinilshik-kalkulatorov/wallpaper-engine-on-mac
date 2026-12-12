@@ -3,12 +3,20 @@
 # new copy.
 #
 #   tools/app-install.sh [--source <bundle>] [--destination <folder>] [--label <launchd label>] [--dry-run]
+#                        [--keeper-label <label> --keeper-support <dir> --keeper-launch-agents <dir> --keeper-steam-root <dir>]
 #
 #   --source       the bundle to install (default: build/Driftglass.app of this project)
 #   --destination  the folder it goes into (default: /Applications)
 #   --label        the launchd job of the agent (default: local.driftglass.agent; another label is
 #                  for trying this script out and must start with "local.driftglass.agent.")
-#   --dry-run      say what would be done and change nothing
+#   --dry-run      say what would be done and change nothing (it reads the jobs of launchd, the
+#                  keeper's settings file and the row's app manifest; it starts nothing)
+#   --keeper-label the launchd job of the keeper of the Steam row (1.1.1; default
+#                  local.driftglass.steamrow). Another label is for trying this script out: it must
+#                  start with "local.driftglass.steamrow.test-" and needs the three folders below,
+#                  which are handed to `driftglass-steamrow service` as --support, --launch-agents
+#                  and --steam-root (folders of the test: never ~/Library/LaunchAgents, never the
+#                  application's support folder, never the Steam folder; the helper refuses them)
 #
 # What it does, in this order:
 #   1. checks the source: bundle identifier local.driftglass.app, a valid signature
@@ -34,7 +42,28 @@
 #      from (and into the "start at login" copy when there is one), without a restart rule, loads
 #      it again and waits until the agent answers. The agent restores its wallpaper itself.
 #      Then it asks that agent what it can do: only when it lists `restart-safe` is the restart
-#      rule (KeepAlive with SuccessfulExit false) written and the job loaded once more.
+#      rule (KeepAlive with SuccessfulExit false) written and the job loaded once more;
+#   8. (1.1.0) the bundle's date is touched and, in /Applications, LaunchServices is told to read it
+#      again (lsregister -f: registration only, nothing is opened), so that the Dock and Finder
+#      take the new icon; they may still show the old one for a while from their caches;
+#   9. (1.1.1, increment 13 contract, rule 4) the keeper of the Steam row, the launchd job
+#      local.driftglass.steamrow, through the new bundle's own helper
+#      (<bundle>/Contents/Helpers/driftglass-steamrow service ... --json), decided before anything
+#      changes from what the source's helper answers to `service status --json` (loaded, pid,
+#      program, and the settings of <support>/steamrow-settings.json: keep, onReset) and from the
+#      row's app manifest (steamapps/appmanifest_431960.acf: StateFlags with bit 4, install folder
+#      wallpaper_engine present; the definition of the helper's "installed"):
+#        - loaded: reloaded with the new bundle's helper (`service install --reload`), like the
+#          agent: the old keeper ends by TERM, the new one starts;
+#        - not loaded, «Возвращать кнопку «ЗАПУСТИТЬ» в Steam» (keep) on and the row installed:
+#          installed with the new bundle's helper (`service install`);
+#        - not loaded and keep off, or the row not installed: left as it is (nothing installed);
+#        - the real label with a destination other than /Applications: left alone (the real job
+#          is installed only by the helper inside /Applications).
+#      --dry-run says which. A keeper step that fails is said in a line that starts with
+#      "FAILED" and makes the exit status 1, but does not stop the agent's step 7; the window
+#      ensures the keeper itself at its next start. The step runs after the swap and before step 7.
+#      tools/app-install-check.sh tries it with test labels and throw-away folders.
 #
 # It never uses sudo. A destination this user cannot write to is refused with the reason (an
 # administrator account can write to /Applications; a standard account cannot). It starts no
@@ -50,10 +79,16 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUR_IDENTIFIER="local.driftglass.app"
 REAL_LABEL="local.driftglass.agent"
+REAL_KEEPER_LABEL="local.driftglass.steamrow"
+KEEPER_TEST_PREFIX="local.driftglass.steamrow.test-"
 SOURCE="$ROOT/build/Driftglass.app"
 DESTINATION="/Applications"
 LABEL="$REAL_LABEL"
 DRY_RUN=0
+KEEPER_LABEL="$REAL_KEEPER_LABEL"
+KEEPER_SUPPORT=""
+KEEPER_AGENTS=""
+KEEPER_ROOT=""
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -61,7 +96,11 @@ while [ "$#" -gt 0 ]; do
     --destination) DESTINATION="${2:?--destination needs a folder}"; shift 2 ;;
     --label) LABEL="${2:?--label needs a label}"; shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
-    *) echo "usage: tools/app-install.sh [--source <bundle>] [--destination <folder>] [--label <label>] [--dry-run]" >&2; exit 64 ;;
+    --keeper-label) KEEPER_LABEL="${2:?--keeper-label needs a label}"; shift 2 ;;
+    --keeper-support) KEEPER_SUPPORT="${2:?--keeper-support needs a folder}"; shift 2 ;;
+    --keeper-launch-agents) KEEPER_AGENTS="${2:?--keeper-launch-agents needs a folder}"; shift 2 ;;
+    --keeper-steam-root) KEEPER_ROOT="${2:?--keeper-steam-root needs a folder}"; shift 2 ;;
+    *) echo "usage: tools/app-install.sh [--source <bundle>] [--destination <folder>] [--label <label>] [--dry-run] [--keeper-label <label> --keeper-support <dir> --keeper-launch-agents <dir> --keeper-steam-root <dir>]" >&2; exit 64 ;;
   esac
 done
 
@@ -72,6 +111,17 @@ case "$LABEL" in
   "$REAL_LABEL") ;;
   "$REAL_LABEL".*) echo "$LABEL" | grep -Eq '^[A-Za-z0-9._-]+$' || refuse "the label \"$LABEL\" has characters a launchd label of ours never has" ;;
   *) refuse "the label must be $REAL_LABEL or start with \"$REAL_LABEL.\"; this script reloads no other job" ;;
+esac
+case "$KEEPER_LABEL" in
+  "$REAL_KEEPER_LABEL")
+    [ -z "$KEEPER_SUPPORT$KEEPER_AGENTS$KEEPER_ROOT" ] \
+      || refuse "--keeper-support, --keeper-launch-agents and --keeper-steam-root are for a test keeper label (\"$KEEPER_TEST_PREFIX...\"); the real keeper uses the real folders" ;;
+  "$KEEPER_TEST_PREFIX"?*)
+    echo "$KEEPER_LABEL" | grep -Eq '^[A-Za-z0-9._-]+$' || refuse "the keeper label \"$KEEPER_LABEL\" has characters a launchd label of ours never has"
+    [ -n "$KEEPER_SUPPORT" ] && [ -n "$KEEPER_AGENTS" ] && [ -n "$KEEPER_ROOT" ] \
+      || refuse "a test keeper label needs --keeper-support, --keeper-launch-agents and --keeper-steam-root"
+    [ -d "$KEEPER_ROOT" ] || refuse "the test Steam root $KEEPER_ROOT does not exist" ;;
+  *) refuse "the keeper label must be $REAL_KEEPER_LABEL or start with \"$KEEPER_TEST_PREFIX\"" ;;
 esac
 [ "$(id -u)" != "0" ] || refuse "run it as the user who owns the wallpaper, not as root"
 
@@ -169,7 +219,73 @@ fi
 LOGIN_COPY="$HOME/Library/LaunchAgents/$LABEL.plist"
 NEW_AGENT="$TARGET/Contents/Helpers/driftglass-agent"
 
+# The keeper of the Steam row (step 9), decided here, before anything changes.
+SOURCE_ROW_HELPER="$SOURCE/Contents/Helpers/driftglass-steamrow"
+NEW_ROW_HELPER="$TARGET/Contents/Helpers/driftglass-steamrow"
+KEEPER_ARGUMENTS=()
+KEEPER_STEAM_ROOT="$HOME/Library/Application Support/Steam"
+if [ "$KEEPER_LABEL" != "$REAL_KEEPER_LABEL" ]; then
+  KEEPER_ARGUMENTS=(--label "$KEEPER_LABEL" --support "$KEEPER_SUPPORT" --launch-agents "$KEEPER_AGENTS")
+  KEEPER_STEAM_ROOT="$KEEPER_ROOT"
+fi
+keeper_service() {  # $1 = helper, $2... = service arguments; one JSON line on standard output
+  local helper="$1"
+  shift
+  env -u DRIFTGLASS_STEAMROW_ALLOW_REAL -u DRIFTGLASS_STEAMROW_TEST_RUNNING -u DRIFTGLASS_STEAMROW_TEST_OPEN \
+    "$helper" service "$@" --json ${KEEPER_ARGUMENTS[@]+"${KEEPER_ARGUMENTS[@]}"} </dev/null
+}
+json_value() {  # $1 = JSON text, $2 = key path (a.b); prints the value, nothing for null or absent
+  printf '%s' "$1" | plutil -extract "$2" raw -o - - 2>/dev/null || true
+}
+row_installed() {  # $1 = Steam root: the app manifest of 431960 says installed (StateFlags bit 4) and the folder is there
+  local manifest="$1/steamapps/appmanifest_431960.acf" folder="$1/steamapps/common/wallpaper_engine" flags dir
+  [ -f "$manifest" ] && [ ! -L "$manifest" ] || return 1
+  flags="$(awk 'tolower($1) == "\"stateflags\"" { gsub(/"/, "", $2); print $2; exit }' "$manifest" 2>/dev/null)"
+  dir="$(awk 'tolower($1) == "\"installdir\"" { gsub(/"/, "", $2); print tolower($2); exit }' "$manifest" 2>/dev/null)"
+  [[ "$flags" =~ ^[0-9]+$ ]] && [ $((flags & 4)) -ne 0 ] && [ "$dir" = "wallpaper_engine" ] && [ -d "$folder" ] && [ ! -L "$folder" ]
+}
+KEEPER_PLAN="none"
+KEEPER_SAY=""
+if [ "$KEEPER_LABEL" = "$REAL_KEEPER_LABEL" ] && [ "$DESTINATION" != "/Applications" ]; then
+  KEEPER_PLAN="alone"
+  KEEPER_SAY="$KEEPER_LABEL is left alone: the real keeper is installed only by the helper inside /Applications, and the destination is $DESTINATION"
+elif [ ! -x "$SOURCE_ROW_HELPER" ]; then
+  KEEPER_PLAN="alone"
+  KEEPER_SAY="$KEEPER_LABEL is left alone: the source has no driftglass-steamrow"
+else
+  KEEPER_STATUS_CODE=0
+  KEEPER_STATUS="$(keeper_service "$SOURCE_ROW_HELPER" status)" || KEEPER_STATUS_CODE=$?
+  if [ -z "$(json_value "$KEEPER_STATUS" action)" ]; then
+    KEEPER_PLAN="alone"
+    KEEPER_SAY="$KEEPER_LABEL is left alone: the source's driftglass-steamrow has no service (a bundle before 1.1.1)"
+  elif [ "$KEEPER_STATUS_CODE" != "0" ] || [ "$(json_value "$KEEPER_STATUS" result)" != "ok" ]; then
+    refuse "the state of the keeper $KEEPER_LABEL cannot be read with the source's helper (exit $KEEPER_STATUS_CODE, result $(json_value "$KEEPER_STATUS" result): $(json_value "$KEEPER_STATUS" detail)); nothing was installed"
+  else
+    KEEP="$(json_value "$KEEPER_STATUS" settings.keep)"
+    ON_RESET="$(json_value "$KEEPER_STATUS" settings.onReset)"
+    KEEPER_SETTINGS="steamrow-settings.json: keep $KEEP, onReset $ON_RESET"
+    if [ "$(json_value "$KEEPER_STATUS" loaded)" = "true" ]; then
+      KEEPER_PLAN="reload"
+      pid="$(json_value "$KEEPER_STATUS" pid)"
+      KEEPER_SAY="$KEEPER_LABEL is loaded (${pid:+pid $pid, }runs $(json_value "$KEEPER_STATUS" program)); it will be reloaded with $NEW_ROW_HELPER (service install --reload); $KEEPER_SETTINGS"
+    elif [ "$KEEP" != "true" ]; then
+      KEEPER_SAY="$KEEPER_LABEL is not loaded and is not installed: «Возвращать кнопку «ЗАПУСТИТЬ» в Steam» is off ($KEEPER_SETTINGS)"
+    elif ! row_installed "$KEEPER_STEAM_ROOT"; then
+      KEEPER_SAY="$KEEPER_LABEL is not loaded and is not installed: the row of Wallpaper Engine is not installed in Steam (steamapps/appmanifest_431960.acf); $KEEPER_SETTINGS"
+    else
+      KEEPER_PLAN="install"
+      KEEPER_SAY="$KEEPER_LABEL is not loaded; keep is on and the row is installed: it will be installed with $NEW_ROW_HELPER (service install); $KEEPER_SETTINGS"
+    fi
+  fi
+fi
+
 say "source:      $SOURCE ($(version_of "$SOURCE")${SOURCE_ROUND:+-$SOURCE_ROUND})"
+helpers=""
+for helper in driftglass-agent driftglassctl driftglass-steamrow driftglass-steamugc driftglass-scenehost-mirage driftglass-scenehost-wm "Driftglass Audio.app"; do
+  [ -e "$SOURCE/Contents/Helpers/$helper" ] && helpers="$helpers, $helper" || helpers="$helpers, NO $helper"
+done
+say "helpers:     ${helpers#, }"
+[ -f "$SOURCE/Contents/Resources/build-info.txt" ] && say "$(grep -m1 '^icon: ' "$SOURCE/Contents/Resources/build-info.txt" | cut -c1-160 || echo "icon: (build-info.txt names none)")"
 if [ "$REPLACING" = "1" ]; then
   say "requirement: the same as the installed bundle's ($SOURCE_REQUIREMENT)"
 else
@@ -185,6 +301,7 @@ if [ "$JOB_LOADED" = "1" ]; then
 else
   say "agent job:   $LABEL is not loaded; nothing to reload (Driftglass starts its agent when it is opened)"
 fi
+say "keeper:      $KEEPER_SAY"
 if [ "$DRY_RUN" = "1" ]; then
   say "dry run: nothing was changed"
   exit 0
@@ -297,6 +414,32 @@ fi
 SWAPPED=1
 [ -d "$OUTGOING" ] && rm -rf "$OUTGOING"
 say "installed: $TARGET ($(version_of "$TARGET"))"
+# 8. The Dock and Finder read the icon again (registration only; nothing is opened).
+touch "$TARGET" 2>/dev/null || true
+LSREGISTER=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+if [ "$DESTINATION" = "/Applications" ] && [ -x "$LSREGISTER" ]; then
+  "$LSREGISTER" -f "$TARGET" >/dev/null 2>&1 && say "LaunchServices reads the bundle again (the Dock may show the old icon for a while)" \
+    || say "note: lsregister -f did not succeed; the Dock takes the new icon at its next look"
+fi
+
+# 9. The keeper of the Steam row, with the helper of the new bundle (decided above). A failure is
+# said and makes the exit status 1 at the end, but the agent's job below is loaded all the same.
+KEEPER_FAILED=0
+if [ "$KEEPER_PLAN" = "reload" ] || [ "$KEEPER_PLAN" = "install" ]; then
+  if [ "$KEEPER_PLAN" = "reload" ]; then KEEPER_VERB=(install --reload); else KEEPER_VERB=(install); fi
+  KEEPER_CODE=0
+  [ -z "$KEEPER_ROOT" ] || KEEPER_VERB+=(--steam-root "$KEEPER_ROOT")
+  KEEPER_DONE="$(keeper_service "$NEW_ROW_HELPER" "${KEEPER_VERB[@]}")" || KEEPER_CODE=$?
+  KEEPER_RESULT="$(json_value "$KEEPER_DONE" result)"
+  case "$KEEPER_CODE:$KEEPER_RESULT" in
+    0:installed|0:reloaded|0:already)
+      pid="$(json_value "$KEEPER_DONE" pid)"
+      say "keeper: $KEEPER_LABEL $KEEPER_RESULT (${pid:+pid $pid, }runs $(json_value "$KEEPER_DONE" program))" ;;
+    *)
+      KEEPER_FAILED=1
+      say "FAILED: the keeper $KEEPER_LABEL: service install$([ "$KEEPER_PLAN" = "reload" ] && echo " --reload") answered exit $KEEPER_CODE, result ${KEEPER_RESULT:-none}: $(json_value "$KEEPER_DONE" detail). Driftglass installs it again when it is opened" ;;
+  esac
+fi
 
 # 7. The job again, with the agent of the new bundle.
 if [ "$JOB_LOADED" = "1" ]; then
@@ -331,4 +474,5 @@ if [ "$JOB_LOADED" = "1" ]; then
   fi
   launchctl print "$JOB_TARGET" 2>/dev/null | awk '/^\targuments = \{/ { inside = 1; next } inside && /^\t\}/ { exit } inside { sub(/^\t\t/, "app-install: the job now runs "); print; exit }'
 fi
+[ "$KEEPER_FAILED" = "0" ] || { say "done, but the keeper's step FAILED (see above)"; exit 1; }
 say "done"

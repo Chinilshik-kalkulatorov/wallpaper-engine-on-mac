@@ -72,9 +72,13 @@ public struct DisplayDescription: Equatable, Sendable {
     public var builtin: Bool
     /// The real display this is, or is a part of: its sleep is read from that one.
     public var physicalID: UInt32
+    /// 1.1.1 touch-up: how many pictures a second the screen shows at most
+    /// (`NSScreen.maximumFramesPerSecond`); nil when it is not known. A scene is never drawn faster.
+    public var maximumFramesPerSecond: Int?
 
     public init(id: UInt32, uuid: String?, name: String, frame: DisplayFrame, backingScale: Double, panelPixels: PixelSize?,
-                main: Bool, builtin: Bool, physicalID: UInt32? = nil) {
+                main: Bool, builtin: Bool, physicalID: UInt32? = nil, maximumFramesPerSecond: Int? = nil) {
+        self.maximumFramesPerSecond = maximumFramesPerSecond
         self.id = id
         self.uuid = uuid
         self.name = name

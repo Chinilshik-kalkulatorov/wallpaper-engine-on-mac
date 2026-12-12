@@ -151,7 +151,7 @@ import Testing
         let data = output.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
         #expect(process.terminationStatus == 0)
-        #expect(String(decoding: data, as: UTF8.self) == "driftglass-scenehost-mirage 1.0.0 (mirage a0c3335+driftglass.3)\n")
-        #expect(MirageEngine.hostVersion == "1.0.0", "the release 1.0.0 (increment 11 contract, \"Versions\": both hosts are 1.0.0)")
+        #expect(String(decoding: data, as: UTF8.self) == "driftglass-scenehost-mirage 1.1.1 (mirage a0c3335+driftglass.3)\n")
+        #expect(MirageEngine.hostVersion == "1.1.1", "the release 1.1.1 (increment 13 contract; \"Versions\" of increment 11: both hosts say the release)")
     }
 }

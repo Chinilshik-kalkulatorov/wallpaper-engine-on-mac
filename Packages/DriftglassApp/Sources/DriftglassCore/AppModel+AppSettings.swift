@@ -1,4 +1,5 @@
 import Foundation
+import LibraryKit
 
 // Increment 11, round 2: the window «Настройки» as Wallpaper Engine has it. Three tabs:
 // «Производительность» (the playback lists and «Качество»), «Общее» and «О приложении». Every
@@ -64,6 +65,9 @@ public struct SettingsWindowView: Equatable, Sendable {
     /// Round 3: «Обновлять автоматически» and «Выцветание при смене обоев».
     public static let automaticUpdatesID = "automaticUpdates"
     public static let fadeID = "fadeTransition"
+    /// 1.1.1: «Возвращать кнопку «ЗАПУСТИТЬ» в Steam» and «Когда Steam убирает кнопку «ЗАПУСТИТЬ»».
+    public static let steamRowKeepID = "steamRowKeep"
+    public static let steamRowOnResetID = "steamRowOnReset"
 
     public var performance: [Section] = []
     public var general: [Section] = []
@@ -76,6 +80,8 @@ public struct SettingsWindowView: Equatable, Sendable {
     /// «Заставка»: one line about it.
     public var screensaverLine: String?
     public var steamLines: [String] = []
+    /// 1.1.1: the keeper's service, from `driftglass-steamrow service status --json`.
+    public var steamServiceLine = ""
     public var offersRestartSteam = false
     public var restartSteamEnabled = false
     public var canStopEngine = false
@@ -100,6 +106,13 @@ public struct SettingsBaseline: Equatable, Sendable {
     public var audioRule: String?
     public var loginItem = false
     public var openSteamPage = true
+    /// 1.1.0: «Внешний вид».
+    public var skin = WindowSkin.defaultChoice
+    public var theme = "system"
+    public var snowfall = true
+    /// 1.1.1: the keeper's two settings.
+    public var steamRowKeep = true
+    public var steamRowOnReset = SteamRowSettings.OnReset.ask
 }
 
 extension AppModel {
@@ -107,9 +120,10 @@ extension AppModel {
 
     private func settingsRow(_ setting: EngineSetting, rules: AgentRules, enabled: Bool, reason: String?) -> SettingsWindowView.Row {
         let playbackRules = snapshot?.can("playback-rules") ?? false
-        let value = rules.value(of: setting) ?? setting.standard
+        let pausePicture = offersPausePicture
+        let value = rules.value(of: setting) ?? setting.standard(pausePicture: pausePicture)
         let control: SettingsWindowView.Control
-        switch setting.kind(playbackRules: playbackRules) {
+        switch setting.kind(playbackRules: playbackRules, pausePicture: pausePicture) {
         case .choice(let words):
             control = .choice(words.map { SettingsWindowView.Choice(value: $0, title: Text.settingChoice(setting, $0)) })
         case .flag:
@@ -176,9 +190,21 @@ extension AppModel {
         if let line = view.screensaverLine { screensaver.lines.append(line) }
         var steam = SettingsWindowView.Section(id: "steam", title: Text.settingsSteamHeading)
         view.steamLines = steamRowLines
-        steam.lines = view.steamLines
+        // 1.1.1: the service's state next to the row's.
+        view.steamServiceLine = steamRowServiceLine
+        steam.lines = view.steamLines + [view.steamServiceLine]
         steam.rows.append(SettingsWindowView.Row(id: SettingsWindowView.openSteamPageID, setting: nil, label: Text.settingsOpenSteamPage, control: .toggle,
                                                  value: .bool(windowState.openSteamPageOnSubscribe), enabled: true, reason: nil))
+        // 1.1.1: the keeper's settings (`<support>/steamrow-settings.json`).
+        var keeper = SettingsWindowView.Section(id: "steamRow", title: Text.settingsSteamRowHeading)
+        keeper.rows.append(SettingsWindowView.Row(id: SettingsWindowView.steamRowKeepID, setting: nil, label: Text.checkboxSteamRowKeep, control: .toggle,
+                                                  value: .bool(steamRowSettings.keep), enabled: !isBusy, reason: nil))
+        keeper.rows.append(SettingsWindowView.Row(id: SettingsWindowView.steamRowOnResetID, setting: nil, label: Text.settingsSteamRowOnReset,
+                                                  control: .choice(SteamRowSettings.OnReset.allCases.map {
+                                                      SettingsWindowView.Choice(value: $0.rawValue, title: Text.steamRowOnResetTitle($0))
+                                                  }),
+                                                  value: .string(steamRowSettings.onReset.rawValue), enabled: !isBusy, reason: nil))
+        keeper.lines.append(Text.settingsSteamRowNote)
         // Round 3: «Обновления Мастерской» (the client downloads; the window shows and imports)
         // and the rest of the window («Выцветание», the rules for applications, the hot keys,
         // the block list, «Сбросить настройки»: their buttons are the window's).
@@ -197,7 +223,10 @@ extension AppModel {
         }
         view.offersAppRules = snapshot?.can(RoundThreeCapability.appRules) == true
         view.offersHotkeys = snapshot?.can(RoundThreeCapability.hotkeys) == true
-        view.general = [startup, sound, screensaver, steam, updatesSection, more] + (mouse.rows.isEmpty ? [] : [mouse])
+        // 1.1.0: «Внешний вид» (the skin, the appearance, the falling snow) comes first.
+        view.general = [appearanceSection] + [startup, sound, screensaver, steam, keeper, updatesSection, more] + (mouse.rows.isEmpty ? [] : [mouse])
+        if offersPausePicture { playback.lines.append(Text.settingsPausePictureLine) }
+        view.performance[0] = playback
         let bar = steamBar
         view.offersRestartSteam = bar.button == .restartSteam || bar.busy
         view.restartSteamEnabled = bar.button == .restartSteam && !bar.busy && !isBusy
@@ -214,7 +243,9 @@ extension AppModel {
 
     /// The values «Отмена» compares with.
     func currentBaseline() -> SettingsBaseline {
-        var baseline = SettingsBaseline(audioRule: snapshot?.rules?.audio, loginItem: loginItemEnabled, openSteamPage: windowState.openSteamPageOnSubscribe)
+        var baseline = SettingsBaseline(audioRule: snapshot?.rules?.audio, loginItem: loginItemEnabled, openSteamPage: windowState.openSteamPageOnSubscribe,
+                                        skin: windowState.skin, theme: windowState.theme, snowfall: windowState.snowfall,
+                                        steamRowKeep: steamRowSettings.keep, steamRowOnReset: steamRowSettings.onReset)
         if let rules = snapshot?.rules {
             for setting in offeredSettings(EngineSetting.allCases) {
                 if let value = rules.value(of: setting) { baseline.rules[setting.rawValue] = value }
@@ -233,6 +264,9 @@ extension AppModel {
             await applyQualityPreset(preset)
         case .settingsOpened:
             await refreshAgentState()
+            // 1.1.1: the keeper's settings as the file holds them, and the service's state.
+            loadSteamRowSettings()
+            await refreshSteamRowService()
             settingsBaseline = currentBaseline()
             changed()
         case .settingsAccepted:
@@ -276,7 +310,7 @@ extension AppModel {
             changed()
             return
         }
-        guard let accepted = setting.accepted(value, playbackRules: snapshot.can("playback-rules")) else {
+        guard let accepted = setting.accepted(value, playbackRules: snapshot.can("playback-rules"), pausePicture: offersPausePicture) else {
             fail(Text.settingRefused(setting))
             changed()
             return
@@ -320,6 +354,36 @@ extension AppModel {
             saveWindowState()
             restored += 1
         }
+        // 1.1.1: the keeper's settings (the service follows the switch again).
+        if baseline.steamRowOnReset != steamRowSettings.onReset {
+            await execute(.setSteamRowOnReset(baseline.steamRowOnReset.rawValue))
+            restored += 1
+        }
+        if baseline.steamRowKeep != steamRowSettings.keep {
+            await execute(.setSteamRowKeep(baseline.steamRowKeep))
+            restored += 1
+        }
+        // 1.1.0: «Внешний вид».
+        var lookChanged = false
+        if baseline.skin != windowState.skin {
+            windowState.skin = baseline.skin
+            restored += 1
+            lookChanged = true
+        }
+        if baseline.theme != windowState.theme {
+            windowState.theme = baseline.theme
+            restored += 1
+            lookChanged = true
+        }
+        if baseline.snowfall != windowState.snowfall {
+            windowState.snowfall = baseline.snowfall
+            restored += 1
+            lookChanged = true
+        }
+        if lookChanged {
+            saveWindowState()
+            onThemeChange?()
+        }
         if !failed { say(restored > 0 ? Text.settingsRestored(restored) : Text.settingsNothingToRestore) }
         changed()
     }
@@ -331,7 +395,7 @@ extension AppModel.Action {
     var queuesWithSettings: Bool {
         switch self {
         case .setEngineSetting, .applyQualityPreset, .settingsOpened, .settingsCancelled, .settingsAccepted, .setLoginItem, .setOpenSteamPageOnSubscribe,
-             .setRule:
+             .setRule, .setWindowSkin, .setSnowfall, .setTheme, .setSteamRowKeep, .setSteamRowOnReset:
             return true
         default:
             return false

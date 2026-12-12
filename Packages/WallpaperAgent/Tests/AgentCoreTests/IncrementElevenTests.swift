@@ -19,10 +19,10 @@ struct IncrementElevenProtocolTests {
 
     /// "Versions" of the contract: 1.0.0, and a round build says its round.
     @Test func theVersionIsOnePointZeroAndARoundBuildSaysItsRound() {
-        #expect(AgentBuild.version == "1.0.0")
-        // The release (round 3's bundle stage): no round, `--version` prints the plain 1.0.0.
+        #expect(AgentBuild.version == "1.1.1")
+        // The release 1.1.1 (contract of increment 13): no round, `--version` prints the plain 1.1.1.
         #expect(AgentBuild.round == "", "the release build carries no round")
-        #expect(AgentBuild.text == "1.0.0")
+        #expect(AgentBuild.text == "1.1.1")
     }
 
     @Test func snapshotIsARequestWithThreeActions() throws {

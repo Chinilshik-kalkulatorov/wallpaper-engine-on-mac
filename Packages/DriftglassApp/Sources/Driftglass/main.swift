@@ -1,6 +1,7 @@
 import AppKit
 import Darwin
 import DriftglassCore
+import LibraryKit
 
 // Driftglass: the window application. The wallpaper itself is drawn by the agent, a launchd job
 // that keeps running after this window is closed.
@@ -12,6 +13,9 @@ import DriftglassCore
 //                                   a running instance is handed the place and comes forward
 //   Driftglass --quit-window        a running instance closes its window and ends (the wallpapers keep
 //                                   playing); without one nothing is started
+//   Driftglass --steam-row-reset    1.1.1, the keeper's word: Steam took the button «ЗАПУСТИТЬ» away
+//                                   while the client runs. A running instance is handed it and comes
+//                                   forward; without one only the panel shows (no window, no agent)
 //   Driftglass -control <command>   Wallpaper Engine's command line: pause, play, stop, mute, unmute,
 //                                   nextWallpaper, closeWallpaper, openWallpaper -file, openPlaylist
 //                                   -playlist, openProfile -profile, applyProperties -properties
@@ -103,7 +107,7 @@ if !instanceLock.acquire() {
         AppDelegate.showNotification, object: appPaths.supportDirectory.path,
         userInfo: handOver, deliverImmediately: true)
     // Steam's «ЗАКРЫТЬ» must not bring the window forward on its way out.
-    if selfTestOutput == nil, !launchRequest.quitWindow, let holder, let running = NSRunningApplication(processIdentifier: holder) {
+    if selfTestOutput == nil, !launchRequest.bringsNothingForward, let holder, let running = NSRunningApplication(processIdentifier: holder) {
         running.activate(options: [.activateAllWindows])
     }
     exit(selfTestOutput == nil ? 0 : 1)
@@ -129,6 +133,29 @@ let libraryEnvironment = selfTestOutput == nil
     ? LibraryEnvironment.standard(paths: appPaths, environment: launchEnvironment)
     : SelfTestWorld.environment(paths: appPaths, liveWorkshop: launchEnvironment[SelfTest.workshopVariable] == "live")
 let agentSocket = SocketAgentClient(socketPath: appPaths.socket.path)
+// 1.1.1 touch-up: Steam's «ЗАКРЫТЬ» with no window open (the launcher stood for the wallpapers
+// alone): the wallpapers stop, nothing opens. Not while the program itself restarts Steam.
+if launchRequest.steamClose, selfTestOutput == nil {
+    // Review fix: Steam may end the launcher's whole group while it quits; the stop it began
+    // runs to its end, and the keeper starts the wallpapers again when it was Steam quitting.
+    signal(SIGTERM, SIG_IGN)
+    signal(SIGINT, SIG_IGN)
+    signal(SIGHUP, SIG_IGN)
+    if SteamRowAttach.restartUnderWay(in: appPaths.supportDirectory) {
+        launchLog.append([Text.logSteamCloseDuringRestart])
+    } else {
+        launchLog.append([Text.logSteamCloseNoWindow])
+        // Review fix: the mark only when wallpapers really play (a later quit of Steam must not
+        // start wallpapers he had stopped).
+        if jobManager.loaded()?.isRunning == true { SteamRowAttach.markCloseStopped(in: appPaths.supportDirectory) }
+        do {
+            _ = try jobManager.stop()
+        } catch {
+            launchLog.append([Text.logSteamCloseStopFailed("\(error)")])
+        }
+    }
+    exit(0)
+}
 // A self-test run talks to the bundled agent through a transport that can be switched to a
 // stand-in of the increment 4 contract (SelfTestAgent.swift); a normal run talks to the socket.
 let selfTestAgent: SelfTestAgent? = selfTestOutput == nil ? nil : SelfTestAgent(real: agentSocket)
@@ -164,7 +191,23 @@ if selfTestOutput == nil {
         let helper = ProcessSteamRowHelper(path: helperPath, supportDirectory: appPaths.supportDirectory, steamRoot: namedRoot)
         appModel.steamRowHelper = helper
         appModel.uninstallTarget?.rowHelper = helper
+        // 1.1.1: the keeper's service (`driftglass-steamrow service …`, the real label). Only the
+        // installed bundle (/Applications/<name>.app) with the real folders manages it; a build
+        // anywhere else never installs, removes or asks it.
+        if namedRoot == nil, !appPaths.isOverridden, SteamRowCommand.isInstalledHelper(helperPath) {
+            let service = ProcessSteamRowService(path: helperPath)
+            appModel.steamRowService = service
+            appModel.uninstallTarget?.rowService = service
+        }
     }
+}
+// 1.1.0: «Подписаться» and «Отписаться» in one click through the helper next to the application
+// (LibraryKit's driftglass-steamugc, which loads the Steam client's own Steamworks library). Only in
+// a bundle that carries it; a self-test run puts a scripted one in, and elsewhere Steam's page is
+// used as in 1.0.0.
+if selfTestOutput == nil, Bundle.main.bundleURL.pathExtension == "app",
+   FileManager.default.isExecutableFile(atPath: SteamUGCClient.helperURL(bundle: Bundle.main.bundleURL).path) {
+    appModel.steamUGC = SteamUGCClient.inBundle(Bundle.main.bundleURL)
 }
 let appDelegate = AppDelegate(paths: appPaths, model: appModel, log: launchLog, selfTestOutput: selfTestOutput)
 appDelegate.launchRequest = launchRequest

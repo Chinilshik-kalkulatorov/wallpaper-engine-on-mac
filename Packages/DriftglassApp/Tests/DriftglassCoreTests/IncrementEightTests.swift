@@ -258,7 +258,12 @@ struct UninstallWorld {
         let known = try UninstallGuard.knownNames(paths).get()
         #expect(known[.library] == ["library"])
         #expect(known[.jobFiles] == ["launchd"])
-        #expect(known[.socketsAndLocks] == ["agent.sock", "agent.lock", "app.lock"])
+        // 1.1.1: the keeper's one-keeper lock, its logs and its settings are the application's too.
+        #expect(known[.socketsAndLocks] == ["agent.sock", "agent.lock", "app.lock", "steamrow-watch.lock"])
+        #expect(UninstallGuard.category(of: "steamrow.log", known: known) == .logs)
+        #expect(UninstallGuard.category(of: "steamrow.log.1", known: known) == .logs)
+        #expect(UninstallGuard.category(of: "steamrow-launchd.log", known: known) == .logs)
+        #expect(UninstallGuard.category(of: "steamrow-settings.json", known: known) == .state)
         #expect(UninstallGuard.category(of: "agent.log.1", known: known) == .logs)
         #expect(UninstallGuard.category(of: "launch.log.1", known: known) == .logs)
         #expect(UninstallGuard.category(of: ".agent-state.json.123.tmp", known: known) == .state)

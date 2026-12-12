@@ -1018,3 +1018,246 @@ Each finding was confirmed by reading the code, fixed at its cause, and given a 
 - **The collections row did not exclude Application and Asset.** `ExploreRows.query` adds them for
   the collections section. `WorkshopQuery.normalized` still leaves a collections query alone,
   because the Workshop tab's own collections section is unchanged.
+
+## 1.1.0 as built (2026-12-09)
+
+The LibraryKit part of the increment 12 contract: the subscribe helper, the launcher that follows
+Steam's «ЗАКРЫТЬ», and the Workshop's speed. The research it stands on is in the coordinator's
+workflow record (steam and workshop stages, 2026-12-09) and in
+`content/reports/v110-steam` and `content/reports/v110-workshop`.
+
+### Shapes, and where they come from
+
+- **The flat API.** The 13 names and their C types are the research's list (the dylib's export table,
+  `nm -gU`), written as `@convention(c)` types from Valve's public `steam_api_flat.h` names. The
+  callback ids 1313 and 1315 and the 12-byte layout with 4-byte packing are from the public API
+  description; **no SubscribeItem or UnsubscribeItem has ever been called** (forbidden to the
+  research, and this stage did not run the helper against Steam). `SteamAPI_InitFlat` returning 0
+  in 0.16 s and 0.03 s, 716 subscriptions and state 0x5 come from the research's earlier probe runs.
+- **The signature requirement** is the one the research checked with `codesign -v -R`; here the
+  same check runs through Security's static code API. Tested on `/bin/ls` (satisfies `anchor apple`,
+  fails Valve's) and on unsigned files; not on Valve's library (not opened by this stage).
+- **The launcher text** is the research's candidate, byte for byte apart from the interpolated
+  values; its behaviour tests are the research's `run-tests.sh` cases moved into Swift Testing,
+  with the blocked-signal case spawned through `posix_spawn` with `POSIX_SPAWN_SETSIGMASK`.
+- **Range on the picture host**: one 206 with `Content-Range: bytes 0-65535/269428` from Akamai
+  Image Manager in the research's files; the frame-0 numbers (median end 30 KB, 88 of 93 within
+  64 KiB) are from his library's uploaded previews, measured offline by the research.
+
+### Decisions the contract leaves open
+
+- **`subscribed`** (the task's word) is `count` without ids and `state` with ids. `subscribe` and
+  `unsubscribe` take several ids in one Steam session (one «App Running» blip for a preset and its
+  base); one line per id, in order. The window's limit grows by 20 s per extra id.
+- **An unreadable process table is `steam-not-running`**: nothing is loaded next to a client
+  nobody can see. The interlock is decided by the library path: the real path needs the installed
+  helper or `DRIFTGLASS_STEAMUGC_ALLOW_REAL=1`; a stand-in path (tests, in-process only) does not.
+  No variable or option can name another library for the helper itself.
+- **The file is checked twice more**: its device and inode must be the same after the signature
+  check and after `dlopen`, so a file swapped in between is refused (`library-untrusted`).
+- **`interfacesPresent`** is a property of `SteamUGCLibrary` beside the design's list, and
+  `callFailureReason` a method: the accessors are asked after `InitFlat`, and a failed call says
+  its `ESteamAPICallFailure` in `detail`.
+- **A helper that cannot be started** is `library-missing` (so the window falls back to the Steam
+  page) with the reason in `detail`.
+- **`--follow`** stops at «installed, neither downloading nor pending» (the research's words); an
+  item that also needs an update is not waited for.
+- **Pictures: growing ranges.** The research said "the next 64 KiB"; the transport asks 64 KiB, then
+  twice the last each time (128, 256, … KiB) up to 2 MiB, so a 1 MB first frame is 5 requests, not
+  16. A picture that is not a GIF (JPEG, PNG, WebP) comes whole: after the first part the rest in
+  one request; a total over 8 MiB is refused.
+- **`picturePacingSeconds`** stays as a knob, now per host and 0 by default; `workshop check` keeps
+  its 1.5 s through it.
+- **Memory keeps its ten minutes**; the disk adds its own lifetimes. A page read from disk goes into
+  memory with the moment it was stored, so memory never makes it younger.
+- **`staleness`** is an optional field (old JSON decodes; a page asked now has nil).
+- **A shared request keeps the priority of its first caller.** A hover's `.prefetch` details
+  request joined by a click waits its prefetch turn in the page lane (at most a few seconds).
+- **`prefetch(_:)` and `pictures(_:purpose:priority:)`** are conveniences for the window; when to
+  call them (after the shown page's pictures, only while the window is visible, cancelled on any
+  change) is the window's rule.
+- **Disk cache**: the access time is moved with `utimensat` on every read (APFS does not move it by
+  itself); pages are also dropped by the trim when older than the longest usable lifetime (7 days);
+  a free space that cannot be read counts as too little; temporary files older than a minute are
+  removed by the trim.
+- **`workshop speed`** is new: the coordinator's and this stage's live measurement, at most 30
+  requests, Approved required, thumbnails of Everyone tiles only, nothing written unless `--cache`.
+- **Versions** stay 1.0.0 (`LibraryBuild`): the bundle compares every program's version, and the
+  version of 1.1.0 is the coordinator's step across all packages.
+
+### The live check of 2026-12-09 (this stage, 9 signed-out requests)
+
+`driftglass-library workshop speed --pictures 8 --requests 24 --cache <scratch>` (debug build, the
+fresh installation's filter plus Approved, trend; thumbnails of Everyone tiles only, kept in a
+scratch folder that was removed afterwards; none opened): the browse page 1053 ms; 8 thumbnails
+through the picture lane in 981 ms in all (347 to 980 ms each), **each in one `Range` request of
+64 KiB** (7 GIFs cut behind frame 0: 730 to 28,910 bytes; 1 JPEG of 18,443 bytes, whole); 9
+requests started. The same command again: page 1 ms from the disk cache, every picture 0 to 1 ms,
+0 requests. So Akamai answers `Range` on the thumbnail addresses with the `imw` parameters, and 6
+pictures in flight to one host were answered without a 429.
+
+### Not done here, for the next stages
+
+- `build-app.sh`: put `driftglass-steamugc` into `Contents/Helpers`, sign it with
+  `--options runtime --identifier local.driftglass.steamugc --entitlements
+  Packages/LibraryKit/Sources/driftglass-steamugc/steamugc.entitlements`, and let the entitlement
+  check allow exactly that key for exactly that helper (bundle colleague).
+- `AppPaths.workshopCacheDirectory` (`<support>/cache/workshop`) and passing a `WorkshopDiskCache`
+  into the catalogue's configuration; placeholders, the 300 ms filter delay, hover, prefetch and
+  the tile following the client (window colleague).
+- A real run of the helper against his client (state or count first, then one subscribe of a small
+  Everyone item at the sitting), and whether the helper's exit ends the row's «App Running» while a
+  row session runs (the research's open question; `gameprocess_log` was not read).
+
+## The review of 1.1.0 and what it changed (2026-12-09)
+
+- **A refused subscribe was followed for 30 minutes and then reported «ok».** `SteamUGCSession.run`
+  followed whatever the command's result was, and `SteamUGCClient.follow` returned the last line, an
+  `ok` line of an item that never arrived. Now the helper follows only after every line of the
+  command was `ok`; a follow that reaches its 30 minutes ends with a `timeout` line and exit 6; and
+  `follow` returns `ok` only for a settled state (a refused subscribe as it is; an unsettled end as
+  `timeout` or `failed`, with the state last seen). Tests: `OneOneZeroFollowReviewTests`.
+- **`prefetch` promised not to ask beyond the last page and did not check.** It now looks at the
+  page before the asked one, when held (memory or disk, fresh or stale), and throws `.unavailable`
+  without a request when that page is the last. When it is not held the catalogue cannot know; the
+  window's own guard (`currentPage < totalPages`) stays the first check.
+- **A page stored under a clock that was ahead** was called fresh by `cachedBrowse` (age clamped to
+  0) and stale by `browse(.normal)`, and trim never removed it. Now a disk file stamped more than 60 s
+  in the future is deleted when read or trimmed, and a page stored up to 60 s ahead is `.stale(age:
+  0)` for the cached forms too, so both paths ask again.
+- **Disk limits only every 64 writes.** Each folder now keeps a running byte count (set again by
+  every trim, a replaced file subtracted), and a write that takes the folder over its limit trims
+  that folder at once. The lifetimes sweep of every folder still runs when opened and every 64
+  writes. A deletion by a read does not lower the count; the next trim sets it right (at worst one
+  trim earlier than needed).
+
+## 1.1.1 as built (2026-12-09)
+
+The LibraryKit part of the increment 13 contract (rules 1 to 5): the lock, the keeper
+`driftglass-steamrow watch`, the service `driftglass-steamrow service`, the settings and log, and
+the content log's running applications. README, "1.1.1", has the commands, JSON, exit codes, test
+variables and the Swift names.
+
+### Shapes, and where they come from
+
+- **The content log's state lines.** The real `logs/content_log.txt` of this Mac was looked at for
+  the shape of its «AppID N state changed : …» lines only (digits masked, counted, nothing copied):
+  the states are comma lists such as «Fully Installed,App Running,», «…,Update Queued,Update
+  Running,», «…,App Running,Terminating,», sometimes followed by «(Update delayed for N secs)»; CR LF
+  line ends. The test logs are written by hand with invented ids and dates.
+- **The content log's size and line mix** (review of 1.1.1, looked at again the same way): about
+  a few MB, most of it Workshop and download lines («Workshop update changed», «scheduler update»,
+  chunk and server lines), a few dozen state lines in all, and one «Client version: N» line at
+  each start of the client (in the one case seen, an app that still ran got a new state line
+  after it).
+- **`launchctl print`** is read as the window's `AgentJob` reads it (one tab, `key = value`, the
+  arguments between `arguments = {` and `}`); the one real test job confirmed `program`, `pid` and
+  the arguments on macOS 26.5.2.
+
+### Decisions the contract leaves open
+
+- **The lock covers the whole run** of `patch` and `unpatch`, the removal of leftovers included (a
+  second patcher could otherwise delete the first one's temporary file). It is waited for at most
+  30 s (`lockTimeout`), then `failed` with nothing written; the lock file is never deleted. A refused
+  root (interlock; a support folder inside the Steam folder given or inside the account's; a test
+  root inside the account's Steam folder) is answered before the lock file exists.
+- **`status` and a file being written**: `format-changed` or `failed` with `changeNumber` null is
+  "retryable" (`SteamRowReport.isRetryable`, not in the JSON, so the eight names stay); the keeper
+  looks again 2 s later once per stamp, and then waits for the next change instead of reading a
+  broken file every 2 s.
+- **A client run** is the oldest `steam_osx` (smallest start time, then pid). A run that changes
+  identity without a gap is a new run (no repair in between, since a client runs). "5 s after a
+  client run starts" counts from when the keeper first saw it, so at the keeper's start during a run
+  there are two looks: at once and 5 s later.
+- **After the client ends** the next attempt is due at once unless the last attempt was less than
+  10 s ago; the 60 s of a failure do not hold back the attempt after a new client run ended.
+  `not-installed` ends the repair (no retry); `steam-running` (a client started between the look and
+  the write) is tried again after the 10 s.
+- **An unreadable process table** counts as a running client of unknown identity: no write, no run
+  starts or ends, logged once.
+- **Telling the window** happens once per run and change number even when `open` fails (the failure
+  is logged); `onReset` `nothing` is decided by the keeper, `ask` and `restart` by the window.
+- **A test root never starts the window** unless `DRIFTGLASS_STEAMROW_TEST_OPEN` names a program: a
+  keeper on a fake root next to the owner's real client (as in the measurement) would otherwise run
+  the real `/usr/bin/open`.
+- **One keeper per support folder** (`<support>/steamrow-watch.lock`); the second waits instead of
+  ending, so that the service is not lost when a manual keeper ends.
+- **The run loop** sits in the executable (`WatchLoop.swift`, not `main.swift`: closures there are
+  main-actor isolated and the signal handlers run on their own queue). TERM and INT are taken by a
+  dispatch source, so a patch under way finishes before the loop ends with 0.
+- **`service install`** with the job loaded with the same program but without a process (the keeper
+  ended with 0 when `keep` was off, which launchd does not restart) boots it out and loads it again
+  (`reloaded`); with a process it is `already` unless `--reload`. `--reload` is an addition, for
+  `tools/app-install.sh` after an update in place. The real label accepts a folder option only when it names
+  the real folder itself, and no `--steam-root`. A test label's job gets
+  `--steam-root <root> --support-dir <support>` after `watch`, so that it never watches the real
+  Steam folder; the real label's ProgramArguments are exactly the helper and `watch`.
+- **Exit 2 for `refused`** (service), so that a caller can tell "not allowed" from "launchctl failed"
+  (1). A refused answer looks at nothing: no launchctl, no file, no settings.
+- **`SteamContentLog`** includes 431960 itself; the window decides whether its own row counts. A
+  missing log is "nothing runs".
+### Review of 1.1.1, fixed (2026-12-09)
+
+- **The content log's tail was too short** (medium). 256 KiB of the log hold about 2,000 lines,
+  and a day of Workshop syncing writes ten times that, while a game's state line is written once:
+  a game started before such a burst was no longer seen, and «Перезапускать Steam сразу» would
+  have closed Steam under it. Now the whole log is read up to 16 MiB (`tailBytes`; a few MB today);
+  a larger log is read from its end only when the end holds a start of the client («Client
+  version: »), else the reader throws and the window asks. The lines are parsed as bytes so that a
+  large log stays cheap. Test: `aRunningAppIsFoundBehindABurstOfDownloadLines` (3 MB of invented
+  download lines after the game's line; the bound and the throw with a 64 KiB bound).
+- **A support folder inside the Steam root was accepted by `watch`** (medium): the keeper wrote
+  its lock and log there and retried a refused patch every 60 s. `SteamRowWatch.prepare` now
+  refuses (exit 1, nothing written) a support folder inside the root given, inside the account's
+  Steam folder or inside `~/Library/LaunchAgents`, and a test root inside the account's Steam
+  folder. `service` with a test label refuses `--support` and `--launch-agents` inside
+  `~/Library/LaunchAgents`, the application's support folder, the account's Steam folder or the
+  `--steam-root` given (containment, not only equality), and a `--steam-root` inside the account's
+  Steam folder. The gate itself (`requireWritableRoot`) now also refuses a support folder inside
+  the account's Steam folder and a test root inside it, so `patch` and `unpatch` of any caller are
+  covered. Tests: `aSupportFolderInsideASteamFolderOrTheLoginItemsIsRefusedBeforeAnythingIsWritten`
+  (in-process and the built program), the extended refusal list of the service, and
+  `aSupportFolderOrATestRootInsideTheAccountsSteamFolderIsNotWritten`.
+- **`service status` of the real label was refused outside /Applications** (low): status only
+  reads, so any helper may answer it now; `install` and `remove` stay with the installed helper.
+  The real folders come from `SteamRowCommand.Environment` (defaults: the account's), so that the
+  test reads folders of its own. Test: `statusOfTheRealLabelIsAnsweredFromAnyHelperAndWritesNothing`.
+  A refused answer still carries `false` and the default settings (not facts, as the README says);
+  the JSON types stay as the window decodes them.
+- **`install` replaced both files at every call** (low): now each is written only when missing or
+  different. Test: `installWritesAFileOnlyWhenItIsMissingOrDifferent` (inodes unchanged after
+  `already` and `--reload`; rewritten for another helper). Whether replacing an identical login
+  copy showed the background-item notice was not checked (nothing is written into
+  `~/Library/LaunchAgents` by a test).
+
+### Versions
+
+- **Versions** stay 1.1.0 (`LibraryBuild`): the version of 1.1.1 is the coordinator's step across
+  all packages, as in 1.1.0.
+
+### Measured
+
+`watch` on a synthetic fake root (patched) with the real process table, while the owner's client
+ran: resident 8.96 to 9.50 MB, CPU 0.06 s over 60 s (debug build; README, "Measured").
+
+### The one real launchd job
+
+`SteamRowServiceTests.aRealTestJobIsLoadedIntoTheSessionAndTakenOutAgain` ran once on 2026-12-09
+with `DRIFTGLASS_TEST_LAUNCHD=1`: label `local.driftglass.steamrow.test-launchd`, folders under
+`$TMPDIR`, a fake root; installed (loaded, a pid, the program the built helper), the keeper's log
+said `keeper started`, `status` saw the same pid, `remove` booted it out (the keeper logged `keeper
+ended: TERM`) and deleted both files; `launchctl print` of the label afterwards: not found. Without
+the variable the test is skipped, because macOS announces every new background job.
+
+### Not done here, for the next stages
+
+- The window: the hand-off of `--steam-row-reset`, the panel and its progress, the settings in
+  «Настройки → Общее» (`SteamRowSettings.write`), ensuring the service at its start (`service
+  install --json` from the installed bundle's helper), removing it when the setting goes off and in
+  «Удалить…», «Перезапускать Steam сразу» asking when `SteamContentLog.appsRunningOrUpdating` is not
+  empty.
+- `tools/app-install.sh`: reading the settings and `service status|install --reload`;
+  `tools/app-steamrow-check.sh` and `build-app.sh --selftest`: lines for `watch` (a fake root,
+  `DRIFTGLASS_STEAMROW_TEST_RUNNING` as a file, `DRIFTGLASS_STEAMROW_TEST_OPEN`,
+  `DRIFTGLASS_STEAMROW_TEST_TIME_SCALE`) and for the lock.
+- The version 1.1.1 in `LibraryBuild`.

@@ -46,13 +46,23 @@ public struct RuleOutcome: Equatable, Sendable {
     /// The names of rules whose `stop` is held back as a `pause` because the window application
     /// is open.
     public var stopHeldBack: [String]
+    /// 1.1.0 (contract rule 3): the names of the rules with the action `pause-picture` whose
+    /// condition holds while the wallpaper plays sound: its picture is held and its sound plays
+    /// on, so they give no reason in `holds`. (While it plays no sound such a rule holds it like
+    /// `pause` and is not named here.)
+    public var pictureHeldBy: [String]
 
-    public init(holds: Set<PauseReason> = [], mutedBy: [String] = [], stoppedBy: [String] = [], stopHeldBack: [String] = []) {
+    public init(holds: Set<PauseReason> = [], mutedBy: [String] = [], stoppedBy: [String] = [], stopHeldBack: [String] = [],
+                pictureHeldBy: [String] = []) {
         self.holds = holds
         self.mutedBy = mutedBy
         self.stoppedBy = stoppedBy
         self.stopHeldBack = stopHeldBack
+        self.pictureHeldBy = pictureHeldBy
     }
+
+    /// True while only the picture is held (`pictureHeldBy`).
+    public var holdsPictureOnly: Bool { !pictureHeldBy.isEmpty }
 
     public var mutes: Bool { !mutedBy.isEmpty }
     public var stops: Bool { !stoppedBy.isEmpty }
@@ -74,9 +84,16 @@ public enum PlaybackRules {
     /// `whenOtherAudio`): they say nothing while it holds, and its own action counts under the
     /// name `appRule` with the reason `app-rule`. The rules about the Mac itself (`onBattery`,
     /// `lowPowerMode`, `whenDisplayAsleep`) stay.
+    ///
+    /// 1.1.0 (contract rule 3, «sound wins over a covered desktop»): `audible` says that the
+    /// wallpaper plays sound now (its kind has sound, its own switch is on, nothing silences it;
+    /// `DisplaySession.playsSound`). A rule with the action `pause-picture` then holds only its
+    /// picture (`pictureHeldBy`) and the sound plays on; without sound, or while a rule mutes it,
+    /// it holds the wallpaper like `pause`.
     public static func outcome(rules: AgentRules, display: DisplayConditions, power: PowerState,
-                               windowAppOpen: Bool, appRule: RuleAction? = nil) -> RuleOutcome {
+                               windowAppOpen: Bool, appRule: RuleAction? = nil, audible: Bool = false) -> RuleOutcome {
         var outcome = RuleOutcome()
+        var pictureOnly: [(name: String, reason: PauseReason)] = []
         func apply(_ name: String, _ action: RuleAction, _ holds: Bool, _ reason: PauseReason) {
             guard holds else { return }
             switch action {
@@ -84,6 +101,9 @@ public enum PlaybackRules {
                 break
             case .mute:
                 outcome.mutedBy.append(name)
+            case .pausePicture:
+                // Decided below, once it is known whether another rule mutes the wallpaper.
+                pictureOnly.append((name, reason))
             case .pause:
                 outcome.holds.insert(reason)
             case .stop:
@@ -111,7 +131,24 @@ public enum PlaybackRules {
             }
         }
         apply("whenDisplayAsleep", rules.whenDisplayAsleep, display.displayAsleep, .displayAsleep)
+        // Sound wins: a wallpaper that plays sound keeps it and only its picture is held. One
+        // that plays none (or that a rule mutes now) has nothing to keep, and is held.
+        let keepsSound = audible && outcome.mutedBy.isEmpty
+        for entry in pictureOnly {
+            if keepsSound { outcome.pictureHeldBy.append(entry.name) } else { outcome.holds.insert(entry.reason) }
+        }
         return outcome
+    }
+
+    /// True when the action of the cover rule holds a covered wallpaper as a whole (its reason
+    /// `occluded` goes into the pause policy): `pause` and `stop` always, `pause-picture` only
+    /// while the wallpaper plays no sound.
+    public static func coverHolds(_ action: RuleAction, audible: Bool) -> Bool {
+        switch action {
+        case .run, .mute: return false
+        case .pausePicture: return !audible
+        case .pause, .stop: return true
+        }
     }
 
     /// True when a rule needs the frontmost application or the list of windows to be read: one
@@ -236,13 +273,34 @@ public struct PlaybackRuleState: Codable, Equatable, Sendable {
     public var stopHeldBack: [String]
     /// True while a rule silences the wallpaper, the 5 s after its condition ended included.
     public var muted: Bool
+    /// 1.1.0: the rules with the action `pause-picture` whose condition holds while the wallpaper
+    /// plays sound, so that it plays on for its sound instead of being held
+    /// (`RuleOutcome.pictureHeldBy`). Absent when none does, so that a reply reads as before.
+    public var soundKeptBy: [String]?
+    /// 1.1.0: the same rules, only while the renderer really holds the picture
+    /// (`WallpaperRenderer.holdsPicture`: a scene whose host draws at most
+    /// `PictureHold.sceneFrameRate` frames a second). Absent when nothing is held, also while a
+    /// video or a page plays on as it is under `soundKeptBy`.
+    public var pictureHeldBy: [String]?
 
+    /// `pictureHeldBy` is filled with the rules of `soundKeptBy`; the display session clears it
+    /// (`reporting(pictureHeld:)`) when its renderer does not hold the picture.
     public init(conditions: DisplayConditions, outcome: RuleOutcome, muted: Bool) {
         self.conditions = conditions
         mutedBy = outcome.mutedBy
         stoppedBy = outcome.stoppedBy
         stopHeldBack = outcome.stopHeldBack
         self.muted = muted
+        soundKeptBy = outcome.pictureHeldBy.isEmpty ? nil : outcome.pictureHeldBy
+        pictureHeldBy = soundKeptBy
+    }
+
+    /// The state as a display reports it: `pictureHeldBy` stays only while the picture really is
+    /// held (`WallpaperRenderer.holdsPicture`).
+    public func reporting(pictureHeld: Bool) -> PlaybackRuleState {
+        var copy = self
+        if !pictureHeld { copy.pictureHeldBy = nil }
+        return copy
     }
 }
 

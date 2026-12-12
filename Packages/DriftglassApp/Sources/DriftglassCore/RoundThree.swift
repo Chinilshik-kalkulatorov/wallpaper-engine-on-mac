@@ -37,6 +37,10 @@ public struct ExploreTabState: Sendable, Equatable {
     public var failures: [String: String] = [:]
     /// The marks of the tiles, by Workshop id.
     public var marks: [String: WorkshopMark] = [:]
+    /// 1.1.0: what the client says about files subscribed in one click, and which ids those are
+    /// (the same as on the tiles of «Мастерская»).
+    public var progress: [String: WorkshopDownloadProgress] = [:]
+    public var oneClick: Set<String> = []
     /// The selected tile and the row it is in; its details.
     public var selectionRow: String?
     public var selectionID: String?
@@ -49,7 +53,7 @@ public struct ExploreTabState: Sendable, Equatable {
     public var rowViews: [ExploreRowView] {
         rows.map { row in
             let content = contents[row.id]
-            let tiles = (content?.items ?? []).map { WorkshopTile(item: $0, mark: marks[$0.workshopID] ?? WorkshopMark()) }
+            let tiles = (content?.items ?? []).map { tile($0) }
             return ExploreRowView(row: row, tiles: tiles, loading: loading.contains(row.id), failure: failures[row.id],
                                   asked: content != nil || failures[row.id] != nil || loading.contains(row.id),
                                   hiddenByBlock: content?.hiddenByBlock ?? 0)
@@ -61,7 +65,17 @@ public struct ExploreTabState: Sendable, Equatable {
 
     public func tile(_ id: String) -> WorkshopTile? {
         guard let item = items.first(where: { $0.workshopID == id }) else { return nil }
-        return WorkshopTile(item: item, mark: marks[id] ?? WorkshopMark())
+        return tile(item)
+    }
+
+    private func tile(_ item: WorkshopBrowseItem) -> WorkshopTile {
+        let id = item.workshopID
+        var tile = WorkshopTile(item: item, mark: marks[id] ?? WorkshopMark())
+        if !tile.mark.installed {
+            tile.progress = progress[id]
+            tile.oneClick = oneClick.contains(id)
+        }
+        return tile
     }
 }
 

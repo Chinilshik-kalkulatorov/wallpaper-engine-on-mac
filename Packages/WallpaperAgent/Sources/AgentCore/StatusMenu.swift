@@ -11,15 +11,14 @@ public enum MenuText {
     public static let accessibilityName = appName
     /// The title of the menu-bar item when the symbol picture cannot be made.
     public static let fallbackTitle = "WE"
-    /// Wallpaper Engine's public help pages («Помощь и FAQ»), opened in the default browser.
-    public static let helpAddress = "https://help.wallpaperengine.io/"
 
     // The entries, in the order of the menu.
     public static let changeWallpaper = "Сменить обои"
     public static let changeScreensaver = "Изменить заставку"
     public static let openWorkshop = "Открыть Мастерскую"
     public static let settings = "Настройки"
-    public static let help = "Помощь и FAQ"
+    /// 1.1.1: a switch; with its tick the wallpaper covers the desktop icons (the rule `hideIcons`).
+    public static let hideIcons = "Скрыть значки рабочего стола"
     public static let soundOff = "Выкл. звук"
     public static let soundOn = "Вкл. звук"
     public static let pause = "Пауза"
@@ -144,7 +143,7 @@ public enum MenuText {
 /// a menu bar. The agent turns the entries into `NSMenuItem`s one to one.
 public struct MenuEntry: Codable, Equatable, Sendable {
     /// What a click does: `show-installed`, `show-screensaver`, `show-workshop`, `show-settings`
-    /// (the window of the application at that place), `help`, `sound-on`, `sound-off`, `pause`,
+    /// (the window of the application at that place), `hide-icons`, `show-icons`, `sound-on`, `sound-off`, `pause`,
     /// `resume`, `next`, `quit`; absent for a line that only informs, and for a separator.
     public var action: String?
     public var title: String
@@ -154,8 +153,8 @@ public struct MenuEntry: Codable, Equatable, Sendable {
     /// More about the entry, shown as its tooltip (for the grey line: every display in words,
     /// with the agent's own English text of an error).
     public var detail: String?
-    /// A switch: true shows a tick. Nil for an entry that is no switch (no entry is one since
-    /// increment 11; the field stays for clients that read it).
+    /// A switch: true shows a tick. Nil for an entry that is no switch («Скрыть значки рабочего
+    /// стола» is the one switch, since 1.1.1).
     public var checked: Bool?
     /// Round 2 of 1.0.0 (capability `catalogue`): the entries of a submenu. An entry that has
     /// them opens the submenu and does nothing itself. Absent for every other entry.
@@ -205,7 +204,6 @@ public enum StatusMenu {
 
     /// What a click on `action` opens, or nil for an action that opens nothing.
     public static func opening(action: String, appBundle: URL?) -> MenuOpening? {
-        if action == "help" { return MenuOpening(url: MenuText.helpAddress) }
         guard let place = places[action], let appBundle else { return nil }
         return MenuOpening(application: appBundle.path, arguments: ["--show", place])
     }
@@ -266,8 +264,8 @@ public enum StatusMenu {
     }
 
     /// The entries for this state, in Wallpaper Engine's order: our one grey line of state;
-    /// «Сменить обои»; «Изменить заставку»; —; «Открыть Мастерскую»; «Настройки»; —; «Помощь и
-    /// FAQ»; —; «Выкл. звук» or «Вкл. звук»; «Пауза» or «Возобновить»; «Следующие обои» (only
+    /// «Сменить обои»; «Изменить заставку»; —; «Открыть Мастерскую»; «Настройки»; —; «Скрыть значки
+    /// рабочего стола» (a switch, 1.1.1); —; «Выкл. звук» or «Вкл. звук»; «Пауза» or «Возобновить»; «Следующие обои» (only
     /// while a playlist that can step plays); —; «Выход».
     ///
     /// `appBundle` is the application the agent belongs to, when it runs from one: the entries
@@ -291,7 +289,9 @@ public enum StatusMenu {
         entries.append(window("show-workshop", MenuText.openWorkshop))
         entries.append(window("show-settings", MenuText.settings))
         entries.append(.line)
-        entries.append(MenuEntry(action: "help", title: MenuText.help, detail: MenuText.helpAddress))
+        // 1.1.1: in place of «Помощь и FAQ», the switch that shows the wallpaper whole.
+        let hidden = state.rules?.hideIcons ?? false
+        entries.append(MenuEntry(action: hidden ? "show-icons" : "hide-icons", title: MenuText.hideIcons, checked: hidden))
         entries.append(.line)
         let shown = state.displays.compactMap(\.wallpaper)
         if shown.isEmpty {

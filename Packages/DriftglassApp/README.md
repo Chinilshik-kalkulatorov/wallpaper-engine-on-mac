@@ -2,7 +2,7 @@
 
 The window application of Driftglass, seen on this Mac as «Wallpaper Engine» (increment 11): the
 thing the owner starts from the row of Wallpaper Engine in his Steam library («ЗАПУСТИТЬ») or from
-Finder. It has one main window. **The newest state is the section "Increment 11, round 3", then
+Finder. It has one main window. **The newest state is the section "1.1.1 touch-ups", then "1.1.1", then "1.1.0", then "Increment 11, round 3", then
 "round 2", then "round 1"; the sections of the increments before describe the parts that did not change, in the words of
 their time (where they say «Обои», «Получение обоев» as a tab, the tab «Плейлисты», the agent row
 or «Применить», read the newer section).** The wallpaper itself is
@@ -24,7 +24,7 @@ Always through the build lock (one build at a time on this Mac).
 
 ```sh
 cd Packages/DriftglassApp && ../../tools/with-build-lock.sh swift build -j 2     # debug
-tools/swift-test.sh Packages/DriftglassApp                                        # 537 unit tests
+tools/swift-test.sh Packages/DriftglassApp                                        # 590 unit tests
 tools/with-build-lock.sh tools/build-app.sh                                       # build/Driftglass.app
 tools/with-build-lock.sh tools/build-app.sh --selftest --artwork                  # plus proof, self-test and Steam artwork
 tools/app-install.sh --dry-run                                                    # what an installation would do
@@ -244,6 +244,275 @@ nothing and never uses `sudo`.
   refused; `--label` accepts only `local.driftglass.agent` and labels that start with it and a dot
   (for trying the script out with a throw-away job).
 
+## 1.1.1 touch-ups (10–12 December): playlists as places, ticks, phone and deleted wallpapers
+
+The owner's lists of 11 December, made against Wallpaper Engine's window on Windows. Still 1.1.1.
+
+### Playlists are places (`LibraryFilter.Place`, `MainWindowController`, `AppModel+Playlists.swift`)
+
+- The pop-up of «Установлено» (where the collections were) lists the places: «Главная» (the
+  default: the wallpapers that are in no saved playlist), «Все обои», and every saved playlist with
+  its number of wallpapers; below them «Новый плейлист…» and, for the playlist shown, «Включить «X»
+  на мониторе», rename and delete. `LibraryFilter.place` is `.main`, `.all` or `.playlist(name)`;
+  the library answers it with LibraryKit's `InstalledQuery.outsidePlaylists` and
+  `InstalledQuery.playlist`. A rename moves the place with it once it is made; a playlist that is
+  gone falls back to «Главная».
+- The box at the top right of a tile ticks it (shown under the pointer or while ticked). The tile
+  itself has no tool tip; its box and its marks keep theirs. A row over the playlist strip says «Отмечено: N» and offers «В плейлист ▾» (a new
+  playlist, every other saved playlist, «Плейлист монитора»: the display's own playlist, which
+  hides nothing), «Убрать из «X»» inside a playlist, and «Снять отметки». The ticks go once the
+  action is made, and ticks of removed wallpapers go with them.
+- A wallpaper can be in several playlists; one sent from a playlist to another stays in the first.
+  The tile menu's «В плейлист ▸» toggles a wallpaper in a saved playlist (it replaced the
+  collections there; their data stays in the library).
+- Paths that need a wallpaper outside the grid's current list (apply, the unsubscribe question,
+  «Плейлист монитора») read the library's whole list.
+
+### Phone wallpapers, deleted wallpapers, marks
+
+- Wallpapers made for a portrait (phone) display are shown nowhere: the Workshop is never asked for
+  them (LibraryKit's `WorkshopQuery.sentExcludedTags`), «Установлено» does not list them (their
+  files and records stay), and the author and collection views, «Рекомендации», «Мониторы»,
+  «Заставка» and the application rules leave them out unless one is already in use. The filter
+  columns have no Portrait boxes.
+- A Workshop file whose author deleted it (stored result 9, `LibraryEntry.isGoneFromWorkshop`)
+  carries a red mark on its tile (`icloud.slash.fill`) and a red line in the details; the copy here
+  is kept. The favourite heart is violet, the trophy green.
+
+### The window
+
+- Tiles are square and fill the row; corners are nearly sharp (`Look.cornerRadius`, 4 pt). Every
+  animated preview plays while the tab is shown and the window is seen.
+- The row of filters: «Поиск», «Фильтры» (no numbers; tinted, with a filled picture, while a filter
+  is in force; the counts are in its tip), the order and its direction, the places pop-up and the
+  page line («Показано … страница …»). A new page starts at its top.
+- The filter column shows the marks of «Показать только» left of their boxes.
+- Every property row is the name on the left (up to two lines, the full name as its tip) and the
+  control on the right, with Wallpaper Engine's small icons.
+- The author's name in the details opens the author's files in the grid of «Мастерская».
+- The vertical wheel scrolls «Рекомендации» over its horizontal rows.
+
+### Steam's «ЗАКРЫТЬ» and «ЗАПУСТИТЬ» (`main.swift`, `AppDelegate.swift`)
+
+- `--steam-close` (the launcher, when Steam ends the row) stops the wallpapers: a running window
+  stops the agent and closes; with no window the new process stops the agent and ends. It leaves
+  `<support>/steam-close.stopped` only when the agent was playing (LibraryKit's keeper tells Steam
+  quitting from the button by it), ignores TERM, INT and HUP, and during the window's start waits
+  for the window's own agent start first. A stop that fails is written to `launch.log`.
+- Steam's «ЗАПУСТИТЬ» while the window runs arrives as a reopen; a fresh
+  `<support>/steam-launch.request` (15 s, written by the launcher) makes it start stopped
+  wallpapers. A Dock click does not.
+
+## 1.1.1: the Steam row keeps itself (the window's part)
+
+Contract: docs/02-architecture.md, "Increment 13 contract: 1.1.1, the Steam row keeps itself",
+rules 3 and 4. LibraryKit's `driftglass-steamrow watch` (the keeper, launchd job
+`local.driftglass.steamrow`) repairs the row; the window answers its word and manages its service.
+`NOTES.md`, "1.1.1", says where this reads the contract and what is proven.
+
+### `--steam-row-reset` (`main.swift`, `AppDelegate.swift`, `LaunchRequest`)
+
+- The keeper starts `open -n -a <bundle> --args --steam-row-reset` when the row is installed but no
+  longer patched while the client runs. A process that finds a running instance hands it over
+  through the distributed notification (`steam-row-reset: "1"`, like `--show`), brings it forward and
+  ends.
+- A process started for it with no running instance (`AppDelegate.startPanelOnly`) shows **only the
+  panel**: no main window, no agent start, no Steam watch (`model.lookAfterRestart` false). It ends when
+  the panel closes, or 4 s after a restart that went well. His «ЗАПУСТИТЬ» (the reopen event) or a
+  `--show` meanwhile makes it the application as usual.
+- What happens is `<support>/steamrow-settings.json` → `onReset` (LibraryKit's `SteamRowSettings`):
+  - `ask` (default): the panel;
+  - `restart`: the restart at once with the panel's steps, unless `logs/content_log.txt` says an
+    application runs or updates (`SteamContentLog.appsRunningOrUpdating(steamRoot:)`: the whole log up
+    to 16 MiB, or the current client run of a larger one; any app, also Wallpaper Engine): then the
+    panel asks and says what runs. A log that cannot be read also makes it ask, with the reason;
+  - `nothing`: nothing (the keeper does not start the window then anyway).
+
+### The panel (`RowResetPanel.swift`, `AppModel+RowKeeper.swift`)
+
+- Text «Steam обновил данные Wallpaper Engine и убрал кнопку «ЗАПУСТИТЬ». Чтобы вернуть её, нужно
+  перезапустить Steam.», buttons [Перезапустить Steam] [Не сейчас], check box «Больше не спрашивать:
+  перезапускать Steam сразу» (ticked + «Перезапустить Steam» writes `onReset: restart`).
+- A sheet on the main window when it is on the screen and carries no other sheet («Настройки», a
+  question: AppKit would queue the panel unseen behind it), a panel of its own otherwise
+  (`RowResetPresenter.place(panelOpen:windowOnScreen:otherSheet:)`); the model holds it
+  (`AppModel.rowPanel`, `RowResetPanel`).
+- Another `--steam-row-reset` while the panel is open is never dropped unseen
+  (`AppModel.rowResetArrival`, a launch-log line each): a question is brought forward, the result of
+  an earlier restart is replaced by a new question, and during a restart the event is not needed (the
+  restart patches the newest change).
+- The restart is the 1.0.0 flow (`runSteamRestart(withPanel: true)`, AppModel+Skeleton.swift) with
+  its steps «Steam закрывается…», «Кнопка возвращена», «Steam запускается…» (waiting, active, done,
+  failed): `steam://exit`; the wait for the client (`library.environment.steamIsRunning`); after 60 s
+  «Закрыть Steam» (his click: `NSRunningApplication.terminate` of `com.valvesoftware.steam`,
+  `AppModel.terminateSteam`) and «Отмена»; `patch` («already» counts: the keeper was first); `status`
+  read back; Steam started through `NSWorkspace`; the result in the panel and the window's message.
+  Every failure is said in Russian (helper missing, exit not opened, cancelled, the helper's result,
+  status disagreeing or unreadable, Steam not started).
+- **Once `steam://exit` was sent, Steam is started again when the client ends** (review of 1.1.1):
+  - before the 60 s offer there is no «Отмена», and the panel's close button does nothing;
+  - «Отмена» (offered only with «Закрыть Steam») stops offering and watches the client once more as
+    long: a client that ends then gets the patch and Steam started again; one that outlasts that too
+    ends the flow untouched, with «Steam получил просьбу закрыться, но так и не закрылся…»;
+  - a request to end the application during any restart (Steam's own «ЗАКРЫТЬ» of Wallpaper Engine,
+    which `steam://exit` causes through the launcher's `--quit-window`; ⌘Q; the window's close
+    button; a signal) is held once (`AppModel.QuitAnswer.afterSteamRestart`): the window is hidden at
+    once, the panel becomes a panel of its own, and the application ends when the restart has finished
+    (with the panel: when the panel closes, by itself 4 s after a restart that went well). A second
+    request goes through; his «ЗАПУСТИТЬ» (the reopen event) meanwhile withdraws the held quit.
+
+### «Настройки → Общее»
+
+- Section «Steam»: the row's lines as before, then the service's line from
+  `driftglass-steamrow service status --json` («работает (процесс N)», «загружена, но сейчас не
+  работает», «не запущена (её файлы есть)», «не установлена», or that only the installed application
+  manages it).
+- Section «Кнопка «ЗАПУСТИТЬ» в Steam»: «Возвращать кнопку «ЗАПУСТИТЬ» в Steam» (on: the file, then
+  `service install --json`; off: the file, then `service remove --json`) and «Когда Steam убирает
+  кнопку «ЗАПУСТИТЬ»» (Спросить / Перезапускать Steam сразу / Ничего не делать), written to the file at
+  once. «Отмена» of «Настройки» puts both back.
+- The file is written only through `SteamRowSettings.write(supportDirectory:)`
+  (`{"keep":true,"onReset":"ask"}` with a trailing newline, atomically).
+
+### The service (`SteamRowKeeperClient.swift`)
+
+- `SteamRowServiceRunning` (`run(.install|.remove|.status) -> SteamRowServiceOutcome`), the real one
+  `ProcessSteamRowService(path:extraArguments:runner:)`: `<helper> service <verb> --json` through a
+  `CommandRunning` (40 s). `main.swift` makes it **only** for the installed bundle
+  (`SteamRowCommand.isInstalledHelper`), the real support folder and the real Steam root; never in a
+  self-test run. Tests and the self-test give scripted ones.
+- At the start (not in a process of the panel alone): after the first Steam look,
+  `.ensureSteamRowService` installs when the setting is on and the row is installed, else asks status.
+- «Удалить…»: `UninstallTarget.rowService`; `service remove` goes first, a failure stops everything;
+  the sheet's first line says so. The keeper's files of the support folder are the application's.
+
+### Self-test and tests
+
+```sh
+# Only 1.1.1: the contract stand-in, a scripted row helper and service, Steam a stand-in, the fake
+# Steam tree; no agent process, no launchd job, nothing on screen, no address opened.
+DRIFTGLASS_SELFTEST_ONLY=v111 Packages/DriftglassApp/.build/debug/Driftglass --selftest "$PWD/content/reports/<a folder>"
+```
+
+`SelfTestOneOneOne.swift` (also inside the whole self-test after 1.1.0): the hand-off, the panel's
+words, sheet or panel, «Не сейчас», the restart with «already» and the status read back, the check
+box writing `restart`, «Перезапускать Steam сразу» with and without something running, «Закрыть
+Steam» only on the click, «Ничего не делать», the review's steps (a panel of its own while another
+sheet is on the window; no «Отмена» and no close before the offer; a quit held during the restart;
+«Отмена» after the offer followed by the client's end, the patch, Steam started once, then the held
+quit), «Общее» (lines, switch, choice, the file), the service at the start, «Удалить…» taking the
+service first (a throw-away world with the launchd stand-in); five pictures. Unit tests: `Tests/DriftglassCoreTests/OneOneOneTests.swift`.
+
+## 1.1.0: the window as Wallpaper Engine on Windows, one click, the fast Workshop
+
+Contract: docs/02-architecture.md, "Increment 12 contract: 1.1.0, from the first sitting"; the UI,
+Steam and Workshop research of v110 (its JSON in the task of this stage). `NOTES.md`, "1.1.0", says
+where this reads the contract and what is proven.
+
+### The look (Look.swift, TabBarView.swift, Winter.swift, MainWindowController+Look.swift)
+
+- **Colours** (`Palette`): the accent is `NSColor.controlAccentColor` (never a hard-coded value);
+  the winter colours are our own (#142636 → #0B151E, panel #102030 at 0.82, stroke #BFE0F5 at 0.16).
+- **A symbol on every button.** `Look.decorate(view)` walks the window (and «Настройки») at every
+  redraw: a push button gets the SF Symbol of its title (`Look.symbolForTitle`, then title prefixes,
+  then words of the title, then `circle.dashed` as the last resort), a pull-down its face and items,
+  a segmented control each segment. Check boxes, radio buttons, page numbers and value pop-ups are
+  exempt; a symbol the code set itself stays. ☆ 👍 👎 🗑 × ✕ ▲ ▼ show the symbol alone with a tooltip.
+  The heart is `heart` / `heart.fill` (pink); `Text.buttonHeart` lost its ♡/♥.
+- **«Подписаться»** is an `AccentButton` (drawn by itself, so the blue shows in pictures made off
+  screen); «Отписаться…» is blue too, «Отменить загрузку» is the same control drawn plain.
+- **The tab bar** (`TabBarView`): «Установлено ▾», «Рекомендации», «Мастерская» with their symbols,
+  the accent's 3 pt underline under the selected tab. The chevron of «Установлено», a right click or
+  a press held 0.4 s opens «Настроить обои / Настроить заставку» (the current mode ticked); a click
+  on the active «Установлено» in the screensaver mode goes back to the wallpapers. No hover menu.
+  The segmented control `tabs` and the old «▾» pull-down stay as objects in no view (older self-test
+  steps set them); the bar follows `tabs.selectedSegment`.
+- **Side panels** («Фильтры» and the details, in «Установлено» and «Мастерская»): `PanelKey`
+  `installed.left|right`, `workshop.left|right`, remembered in `window-state.json` → `window.panels`
+  (missing key = default: only the filter column of «Установлено» starts hidden). The left ones by
+  «Фильтры», the right ones by the `sidebar.right` button at the right end of the row above the grid;
+  the main menu's new «Вид» (between «Правка» and «Обои») has «Скрыть/Показать фильтры» ⌃⌘S,
+  «Скрыть/Показать подробности» ⌃⌘I (disabled on «Рекомендации») and «Тема ▸». Animated 0.2 s
+  (none off screen and under «Уменьшение движения»); the grid's layout is computed again once.
+- **Thin overlay scroll bars**: every scroll view of the window app is a `ThinScrollView`
+  (`ThinScroller`: no slot, a 4 pt knob, 7 pt under the pointer; `scrollerStyle` always overlay,
+  also after a mouse is attached; a rounded frame instead of the bezel).
+- **Skins** (`window.skin`: `plain` «Обычная», `winter` «Зимняя», `seasonal` «Авто по сезону», the
+  default; `WindowSkin.effective` is winter from 1 December to the end of February) and
+  `window.winter.snowfall`. Settings → «Общее» begins with «Внешний вид» (Тема, Оформление окна —
+  disabled under winter, «Зимняя тема всегда тёмная» — and «Падающий снег»); «Отмена» of «Настройки»
+  puts them back. Re-evaluated at launch, when the window is shown, at `NSCalendarDayChanged`.
+  Winter: dark appearance for the main and settings windows, a transparent title bar of the top
+  colour, `WinterBackdropView` as the first subview of the content (gradient, a 140 pt frost band of
+  9 to 14 six-fold crystals, fern frost in both top corners, rime at the bottom, all drawn once per
+  size as 8-bit masks from seed 0x5EED), snow caps with icicles on the tabs and a thin cap on the
+  side panels, panels filled #102030. The falling snow: at most 60 layers from 3 prerendered
+  pictures (≤ 24 px), Core Animation at no more than 30 frames a second, no timer or drawing per
+  frame here; held still (speed 0) while the window is not seen (occlusion, miniaturized, hidden,
+  displays asleep), drawn still under reduced motion, in the energy-saving mode, with «Падающий
+  снег» off and in the self-test.
+- **A narrow window** (< 1240 pt, so also at the default 1200 pt): «Мониторы», «Настройки»,
+  «Добавить…», «Обновить» keep only their symbols (checked at every drawing and resize).
+
+### One click (AppModel+OneClick.swift)
+
+`AppModel.steamUGC` is LibraryKit's `SteamUGCClient` for `Contents/Helpers/driftglass-steamugc`,
+set by `main.swift` only in a bundle that carries the helper. «Подписаться»: the library starts
+waiting as before (`pending-subscribe`), then the helper subscribes (with a preset's base when he
+answered «Подписаться на оба?», which the window asks when the library has neither the base's
+files nor its subscription); the message says it, no Steam page opens, and one `--follow` run of
+the helper puts the client's state and share on the tile («Steam скачивает: 42 %»). A refusal
+(Access Denied …) drops the wait and says why; a missing Steam, library or interface, an init
+failure or a build that is not installed fall back to the Steam page of 1.0.0, with the reason.
+«Отписаться…» (the grid, the details, and with the helper also «Отписаться…» of the installed
+details) asks first, then the helper unsubscribes and the library waits for the client to drop the
+id as after his click in Steam; a refusal changes nothing. The follow ends when the window closes;
+one that ends before the client has the file leaves the state without a share.
+
+Ids subscribed in one click are remembered (`window-state.json` → `workshop.oneclick.subscribed`)
+until the library stops waiting for them: they are never «Ждут подписки в Steam» (list, Steam bar,
+tile), and their «Отменить загрузку» unsubscribes in Steam through the helper first. «Подписаться»
+after «Отписаться» (before the client dropped the file) asks Steam again through the helper.
+«Подписаться на оба» is its own action, `.workshopSubscribePreset(preset:base:)`.
+
+### The fast Workshop (AppModel+FastWorkshop.swift, the grid)
+
+- The catalogue keeps pages and pictures on disk: `AppPaths.workshopCacheDirectory`
+  (`<support>/cache/workshop`, LibraryKit's `WorkshopDiskCache` in its `v1` folder).
+- A page the catalogue holds shows at once (`cachedBrowse`) and is asked again only when stale; a page
+  held nowhere shows 30 placeholder tiles. A newer question cancels the older request.
+- Filter boxes, «Все», «Ничего», the order: the query goes 300 ms after the last click.
+- Thumbnails: the cells on screen at `.visible`, the rest of the page at `.prefetch`, the large preview
+  of the details at `.interactive` (purpose `.preview`); a picture that cannot be decoded is forgotten.
+- While the tab is on screen: after the page's thumbnails, the next page and its thumbnails are asked
+  ahead (one page); a pointer resting 400 ms on a tile asks its item page ahead (one at a time, 20 a
+  page view). Details held from before show at once; the author's count is asked at `.prefetch`.
+- «Рекомендации» asks its first rows together.
+
+### «Производительность»
+
+With an agent that lists `pause-picture`, «Другое приложение развёрнуто» and «…в полный экран» offer
+«Пауза изображения (звук продолжается)»; «Сбросить настройки» puts back covered «Продолжать работу»
+and full screen «Пауза изображения». Without the capability the lists are those of 1.0.0.
+
+### Self-test and tests
+
+```sh
+# Only 1.1.0: the contract stand-in, the Workshop in memory, a scripted helper, a recording opener;
+# no agent process, no launchd job, no network, nothing on screen.
+DRIFTGLASS_SELFTEST_ONLY=v110 Packages/DriftglassApp/.build/debug/Driftglass --selftest "$PWD/content/reports/<a folder>"
+```
+
+`SelfTestOneOneZero.swift` (also inside the whole self-test after round 3): the tab bar and its menu,
+symbols on every visible button of the three tabs and of «Настройки», thin overlay scroll views,
+«Внешний вид» and `pause-picture`, the panels (collapsed and back, remembered, «Вид»), five quick
+clicks as one request, the next page held after the thumbnails, a resting pointer, the placeholder
+tile, the real transport against a stand-in with the measured delays (cold page ≤ 1.5 s, every
+thumbnail ≤ 4 s, warm ≤ 0.3 s), one-click subscribe with progress, «Подписаться на оба?», the
+fallback without Steam, one-click unsubscribe, the accent's pixel in plain and winter, the snow cap
+and the frost band by pixels, the snow's budget, the narrow header; eight pictures (both skins).
+Every self-test run starts in the plain skin. Unit tests: `Tests/DriftglassCoreTests/OneOneZeroTests.swift`.
+
 ## Increment 11, round 3: the rest of one to one (1.0.0)
 
 Contract: `docs/02-architecture.md`, "Round 3: the rest of one to one, then 1.0.0", the bullets of
@@ -404,8 +673,8 @@ Driftglass -control applyProperties -properties 'RAW~({"rate":0.5,"schemecolor":
 - Exit codes: **0** done; **1** refused (the agent's or the window's reason on standard error);
   **2** the wallpapers do not run (nothing is started); **64** a usage error, found before the
   wallpapers are asked (also `-properties` that is not a JSON object with a value). `hideIcons` and
-  `showIcons` answer 64 with the reason (hiding the desktop icons needs the Finder setting, which a
-  binding rule leaves alone); `-playInWindow`, `-width`, `-height`, `-x`, `-y`, `-activate`,
+  `showIcons` answered 64 until 1.1.1; since then they send the agent's rule `hideIcons` (true or
+  false) through `set-rules` and answer 0, 1 or 2 like the others; `-playInWindow`, `-width`, `-height`, `-x`, `-y`, `-activate`,
   `-borderless` answer 64 (play in a window is not in 1.0.0).
 - The command opens no window, takes no instance lock, writes no launch log and starts no agent
   (`CommandLineJobs` refuses every launchd change).
@@ -2448,8 +2717,9 @@ the build; the restart step and the Russian-code step for an agent without `rest
 It writes numbered PNG pictures of the window content (drawn off screen; two of them are a whole
 panel at its full height: the getting-content panel and the settings panel), `selftest-result.json`,
 and copies of `launch.log` and `agent-launchd.log`. At the end it checks that no job is loaded and
-removes its directory. The test wallpapers come from the repository (`content/test-clips`,
-`content/test-items`, the scene fixture of `Packages/SceneHostMirage`), found upwards from the
+removes its directory. The test wallpapers come from the repository (`content/test-clips`, clips
+made with ffmpeg that this repository keeps out of git and the public repository carries;
+`content/test-items`; the scene fixture of `Packages/SceneHostMirage`), found upwards from the
 executable: the bundle in `build/` finds them, a copy elsewhere needs `DRIFTGLASS_TEST_CONTENT`
 for the clips and fails or skips the steps whose wallpapers it cannot find.
 
